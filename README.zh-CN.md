@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-更新日期：2026-11-13。
+更新日期：2026-12-06。版本 0.1.0。
 
 civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金版：只走游戏自己的菜单、按键和对话框。一个小 DLL 注入 `civ2.exe`，在游戏的界面线程里执行命令，经本机命名管道回答。命令行不读进程内存，也不改游戏数据，只请游戏去做一次点击或按键会做的事。
 
@@ -24,6 +24,12 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 - 编译需要 CMake 3.15 或更新，以及 32 位的 MSVC。游戏是 32 位的，DLL 和启动器必须用 `cmake -A Win32` 生成。
 
 内存布局依据 [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/Civ2-UI-Additions)（MIT）。那些 Pascal 源码没有抄进本仓库。
+
+## 版本
+
+产品版本是 **0.1.0**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
+
+这个号不是 DLL 和命令行之间的协议号。协议仍是 3，直到 `cli/civ2ctl.py` 和注入的 DLL 一起改。
 
 ## 目录
 

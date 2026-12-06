@@ -6,11 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDotenv } from "../../dotenv.mjs";
 import { runCli, type CliResult } from "./cli.js";
-import { readGame } from "./game.js";
+import { readGame, type ReadCursor } from "./game.js";
 import { commandFromLog, earlierUsage, freshTail, latestEvents, piecesFromRuntime, readActive, readAppended, readPlanBrief, readSession, type Tail } from "./follow.js";
-import { Gate, runMutation, whenIdle } from "./gate.js";
+import { Gate, runMutation } from "./gate.js";
+import { DEFAULT_PIPE, pipeRequest } from "./pipe.js";
 import { listenLines } from "./lan.js";
-import { clearLease, writeLease } from "./lease.js";
 import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, bindAllowed, cookieValue, createMcpHandler, mcpTools, pageAllowed, setCookie, type McpDeps } from "./mcp.js";
 import { actTimeoutMs, callArgs, loadPlayTools } from "./play.js";
 import { foldUsage, mergeRun, runChanged } from "./project.js";
@@ -36,6 +36,8 @@ export type DashboardOptions = {
   idleMs: number;
   /** civ2-play.mjs. Tests pass a short script so a run does not start the game. */
   runner?: string;
+  /** Named pipe of the injected DLL. Tests pass a pipe that is not the game. */
+  pipe?: string;
 };
 
 export type RunningDashboard = {
@@ -141,11 +143,55 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   const lan = options.host !== "127.0.0.1" && options.host !== "::1" && options.host !== "localhost";
   const playTools = await loadPlayTools(options.python, options.ctl, options.gamesDir);
   if (playTools.length === 0) console.error("没有读到 civ2ctl 工具表，代打工具未注册");
+  await rm(path.join(options.gamesDir, ".lease"), { force: true });
 
-  const gate = new Gate(options.idleMs, Date.now, holder => {
-    if (holder) writeLease(options.gamesDir, { pid: process.pid, lease: holder.lease, client: holder.client });
-    else clearLease(options.gamesDir);
-  });
+  const pipePath = options.pipe ?? DEFAULT_PIPE;
+  let syncedLease: string | null = null;
+  // The DLL refuses a new hold while an old lease is still on it, so releases go first and are retried.
+  const unreleased = new Set<string>();
+  let syncing: Promise<void> | null = null;
+
+  function leaseRequest(payload: Record<string, unknown>) {
+    return pipeRequest(payload, { path: pipePath, connectMs: 500, timeoutMs: 2000 });
+  }
+
+  async function syncOnce() {
+    for (const lease of [...unreleased]) {
+      const result = await leaseRequest({ op: "lease", action: "release", lease });
+      if (!result.ok) return;
+      unreleased.delete(lease);
+    }
+    const lease = gate.leaseId();
+    const client = gate.holderName();
+    if (stopped || !lease || !client || syncedLease === lease) return;
+    const result = await leaseRequest({ op: "lease", action: "hold", lease, client, idle_ms: options.idleMs });
+    if (result.ok && result.response.ok === true && gate.leaseId() === lease) syncedLease = lease;
+  }
+
+  let resync = false;
+  function syncLease(): Promise<void> {
+    if (syncing) {
+      resync = true;
+      return syncing;
+    }
+    syncing = (async () => {
+      do {
+        resync = false;
+        await syncOnce();
+      } while (resync);
+    })().finally(() => { syncing = null; });
+    return syncing;
+  }
+
+  function pushLease(holder: { lease: string; client: string } | null, released: string | null) {
+    if (released && released !== holder?.lease) {
+      unreleased.add(released);
+      if (syncedLease === released) syncedLease = null;
+    }
+    void syncLease();
+  }
+
+  const gate = new Gate(options.idleMs, Date.now, pushLease);
   const snapshot: Snapshot = {
     game: emptyGame(), session: null, gateway: { lan, holder: null, command: null, since: null, last: null, playing: null },
     run: null, earlier: null, prompt: "", thoughts: [], actions: [], commands: [],
@@ -168,7 +214,14 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   let playing = "";
   let runToken = 0;
   let runner: ChildProcess | null = null;
+  let cursor: ReadCursor = { tilesAt: 0, protocol: null };
+  let dirtyTiles = true;
   const runnerScript = options.runner ?? path.join(AGENT, "runner", "civ2-play.mjs");
+
+  function markWrite() {
+    dirtyTiles = true;
+    publish();
+  }
 
   function publish() {
     const view = gate.view();
@@ -309,15 +362,22 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   }
 
   async function followGame() {
-    const next = await whenIdle(
-      gate,
-      () => readGame(
-        options.python, options.ctl, snapshot.game.connected ? snapshot.game : null,
-        sessionEnv(options.gamesDir, gate.leaseId()),
-      ),
-      reason => ({ ...snapshot.game, busy: true, reason }),
+    const reason = gate.activity();
+    if (reason) {
+      showGame({ ...snapshot.game, busy: true, reason });
+      return;
+    }
+    const afterWrite = dirtyTiles;
+    dirtyTiles = false;
+    const read = await readGame(
+      pipePath, snapshot.game.connected ? snapshot.game : null, cursor, afterWrite,
     );
-    showGame(next);
+    cursor = read.cursor;
+    if (!read.view.connected) cursor = { tilesAt: 0, protocol: null };
+    if (afterWrite && !read.settled) dirtyTiles = true;
+    if (read.dllLease === false) syncedLease = null;
+    if (read.view.connected && (unreleased.size > 0 || (gate.leaseId() && syncedLease !== gate.leaseId()))) void syncLease();
+    showGame(read.view);
   }
 
   async function loops() {
@@ -352,7 +412,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     gate,
     playTools,
     readSnapshot: () => snapshot.game,
-    onActivity: publish,
+    onActivity: markWrite,
     gameDown,
   };
   const mcp = createMcpHandler(deps, options.token);
@@ -521,7 +581,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
         return runSession(options.python, options.session, options.gamesDir, ["checkpoint"], CHECKPOINT_MS, child);
       }
       return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args), sessionEnv(options.gamesDir, child));
-    }, publish);
+    }, markWrite);
     sendJson(res, 200, { ...result, holding: Boolean(lease) && gate.leaseId() === lease });
   }
 
@@ -745,7 +805,12 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     async close() {
       stopped = true;
       stopRunner();
-      clearLease(options.gamesDir);
+      const lease = gate.leaseId();
+      if (lease) {
+        unreleased.add(lease);
+        syncedLease = null;
+      }
+      if (unreleased.size > 0) await syncLease().catch(() => undefined);
       for (const client of clients) client.end();
       clients.clear();
       await mcp.close();

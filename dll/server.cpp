@@ -1,5 +1,7 @@
+#include "flow.h"
 #include "game.h"
 #include "jsonutil.h"
+#include "lease.h"
 #include "sysdlg.h"
 
 #include <windows.h>
@@ -28,6 +30,11 @@ struct Job {
   int id = 0;
   std::string op;
   ActArgs act;
+  bool tiles = true;
+  std::string lease;
+  std::string client;
+  std::string action;
+  int idle_ms = 0;
   int timeout_ms = 8000;
   std::string response;
   bool done = false;
@@ -92,7 +99,7 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     return;
   }
   if (job->op == "snapshot") {
-    FinishJob(job, WithId(job->id, GameSnapshotJson()));
+    FinishJob(job, WithId(job->id, GameSnapshotJson(job->tiles)));
     return;
   }
   if (job->op == "events") {
@@ -112,6 +119,8 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
   if (job->op == "act" || job->op == "end_turn") {
     g_abort_on_dialog = job->op == "end_turn" || !HandlesDialogs(job->act.name);
     std::string resp = job->op == "end_turn" ? GameBeginEndTurnJson() : GameActJson(job->act);
+    if (civ2::detail::g_flow)
+      g_abort_on_dialog = job->op == "end_turn" || !civ2::detail::g_flow->HandlesDialogs();
     if (resp.empty() && GamePendingActive()) return;
     g_abort_on_dialog = false;
     if (!IsDone(job)) FinishJob(job, WithId(job->id, resp));
@@ -444,6 +453,9 @@ class Parser {
         return false;
       }
       if (key == "op") job.op = v;
+      else if (key == "lease") job.lease = v;
+      else if (key == "client") job.client = v;
+      else if (key == "action") job.action = v;
       else if (key == "name") job.act.name = v;
       else if (key == "order") job.act.order = v;
       else if (key == "text") job.act.text = v;
@@ -477,6 +489,7 @@ class Parser {
         ++i_;
       }
       if (key == "windows") job.act.windows = val;
+      else if (key == "tiles") job.tiles = val;
       return true;
     }
     if (Peek() == 'n') {
@@ -505,6 +518,7 @@ class Parser {
     else if (key == "tax") job.act.tax = static_cast<int>(v);
     else if (key == "science") job.act.science = static_cast<int>(v);
     else if (key == "timeout_ms") job.timeout_ms = static_cast<int>(v);
+    else if (key == "idle_ms") job.idle_ms = static_cast<int>(v);
     return true;
   }
 };
@@ -552,6 +566,36 @@ void ServeLoop() {
         }
         if (job->op == "end-turn") job->op = "end_turn";
         if (job->op == "skip-intro") job->op = "skip_intro";
+        auto reply_now = [&](const std::string& body) {
+          std::string line = WithId(job->id, body) + "\n";
+          DWORD wrote = 0;
+          WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &wrote, nullptr);
+        };
+        const auto tick = static_cast<std::int64_t>(GetTickCount64());
+        if (job->op == "lease") {
+          LeaseDecision decision = job->action == "hold" ? TheLease().Hold(job->lease, job->client, job->idle_ms, tick)
+                                   : job->action == "release" ? TheLease().Release(job->lease, tick)
+                                                              : LeaseDecision{false, "illegal", "lease 的 action 只能是 hold 或 release", ""};
+          std::string body = "{\"ok\":true}";
+          if (!decision.ok) {
+            body = std::string("{\"ok\":false,\"error\":") + JsonString(decision.error) +
+                   ",\"reason\":" + JsonString(decision.reason);
+            if (!decision.holder.empty()) body += ",\"holder\":" + JsonString(decision.holder);
+            body += "}";
+          }
+          reply_now(body);
+          continue;
+        }
+        const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro";
+        if (write) {
+          LeaseDecision decision = TheLease().Check(job->lease, true, tick);
+          if (!decision.ok) {
+            std::string body = std::string("{\"ok\":false,\"error\":\"busy\",\"reason\":") + JsonString(decision.reason) +
+                               ",\"holder\":" + JsonString(decision.holder) + "}";
+            reply_now(body);
+            continue;
+          }
+        }
         if (job->op == "end_turn" && job->timeout_ms == 8000) job->timeout_ms = 120000;
         if (job->op == "skip_intro" && job->timeout_ms == 8000) job->timeout_ms = 60000;
         std::string resp;

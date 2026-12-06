@@ -69,21 +69,12 @@ test("a mutation without a lease is rejected, and an idle lease can be claimed a
   assert.notEqual(second.lease, first.lease);
 });
 
-test("a mutation waits out a status read instead of failing", async () => {
+test("a read does not block a mutation", async () => {
   const gate = new Gate(60_000, () => 0);
   const held = gate.claim("甲");
-  assert.equal(gate.beginObserve(), null);
-  let ran = false;
-  const pending = runMutation(gate, "resume_game", String(held.lease), async () => {
-    ran = true;
-    return { ok: true };
-  });
-  await new Promise(resolve => setTimeout(resolve, 80));
-  assert.equal(ran, false);
-  gate.endObserve();
-  const result = await pending;
+  const result = await runMutation(gate, "resume_game", String(held.lease), async () => ({ ok: true }));
   assert.equal(result.ok, true);
-  assert.equal(ran, true);
+  assert.equal(await whenIdle(gate, async () => "ran", reason => reason), "ran");
 });
 
 test("the same client gets its lease back, and a lost id can be given back by name", () => {
@@ -357,12 +348,7 @@ else console.log(JSON.stringify({ ok: true, args }));
     const claimed = await play(locked.url, pageCookie, { op: "claim", client: "观察页" });
     assert.equal(claimed.ok, true);
     assert.equal(typeof claimed.lease, "string");
-    let acted: { ok?: boolean; reason?: string } = {};
-    for (let i = 0; i < 20 && acted.ok !== true; i++) {
-      acted = await play(locked.url, pageCookie, { op: "act", lease: claimed.lease, tool: "end-turn", args: {} });
-      if (acted.reason !== "正在读取局面") break;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
+    const acted = await play(locked.url, pageCookie, { op: "act", lease: claimed.lease, tool: "end-turn", args: {} });
     assert.equal(acted.ok, true, JSON.stringify(acted));
   } finally {
     await locked.close();
@@ -436,6 +422,7 @@ function options(host: string, token: string, script: string, gamesDir: string):
     host, port: 0, token, python: process.execPath, ctl: script, session: script,
     gamesDir, webDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "web"),
     idleMs: 60_000,
+    pipe: "\\\\.\\pipe\\civ2agent-test-absent",
   };
 }
 

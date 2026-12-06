@@ -1,6 +1,6 @@
 # civ2agent 命令行接口
 
-日期：2026-11-14，协议 3
+日期：2026-12-06，协议 4
 
 agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent` 和它通信。agent 只调用命令行，不读进程内存，也不直接连管道。
 
@@ -36,8 +36,8 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 查看，不改变游戏：
 
-- `status`：`protocol`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window`。
-- `state`：当前局面，见「局面」。`--only 部分,部分` 只返回这几部分（`civ`、`units`、`foreign_units`、`cities`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice`、`dialog`），`turn`、`year` 等总是返回；`tiles` 很大，不看地形时不要取。`--out 文件` 另存一份。
+- `status`：`protocol`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window`、`lease`。`lease` 为 `null`，或 `{"client","idle_s"}`（当前持有者和已经空闲的秒数）。
+- `state`：当前局面，见「局面」。`--only 部分,部分` 只返回这几部分（`civ`、`units`、`foreign_units`、`cities`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice`、`dialog`），`turn`、`year` 等总是返回；`tiles` 很大，不看地形时不要取。`--out 文件` 另存一份。观察页直连管道时可以在 `snapshot` 上带 `"tiles": false`，这时 `tiles` 是空数组，调用方留着自己已有的地图。
 - `dialog`：`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，见「对话框」；没有对话框时为 `null`。主菜单和开局设置也是对话框。
 - `events`：取走并清空上次以来的事件，见「事件」。
 
@@ -259,7 +259,7 @@ npm start
 
 观察页的主操作是开局：写下怎么开、可选攻略、局数（1 到 20）和每局回合（1 到 500），然后「开局并玩」。它在跑游戏的电脑上按这个次数启动 `civ2-play.mjs`，一局结束再开下一局。正在进行的局可以用「接着玩这一局」。`停下` 结束这次安排并交回租约。单步操作收在折叠里：回答当前对话框、结束回合、存盘、走一步、改产、设定税率。`via` 为 `mouse` 的对话框仍移动跑游戏这台电脑的鼠标，游戏窗口留在那块屏幕上。
 
-同一时刻只有一局、一条变更。先 `claim`（参数 `client` 是调用方的名字，显示在观察页上）取得 `lease`。同一 `client` 再 `claim` 时交还它已经持有的那把。别人持有时返回 `busy`，并带上 `holder` 和当前 `lease`。开局、续玩、存盘、收尾和代打都要带上它。`release` 交回：有命令在跑时返回 `busy`；没有命令在跑时可以不带 `lease`，改用 `client` 交回持有者自己的那把。观察页的「交回」不带租约号，清掉当前空闲持有者。没有命令在跑、空闲超过 10 分钟（`GATE_LEASE_IDLE_MS`）时租约自动放开。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条变更立刻返回 `busy`，说明是谁在做什么，不排队。碰上正在读取局面时，会等这一次读完再执行。
+同一时刻只有一局、一条变更。先 `claim`（参数 `client` 是调用方的名字，显示在观察页上）取得 `lease`。同一 `client` 再 `claim` 时交还它已经持有的那把。别人持有时返回 `busy`，并带上 `holder` 和当前 `lease`。开局、续玩、存盘、收尾和代打都要带上它。`release` 交回：有命令在跑时返回 `busy`；没有命令在跑时可以不带 `lease`，改用 `client` 交回持有者自己的那把。观察页的「交回」不带租约号，清掉当前空闲持有者。没有命令在跑、空闲超过 10 分钟（`GATE_LEASE_IDLE_MS`）时租约自动放开。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条变更立刻返回 `busy`，说明是谁在做什么，不排队。读取局面不占住写操作。
 
 管理工具：
 
@@ -269,7 +269,7 @@ npm start
 
 代打工具来自 `civ2ctl.py tools`，启动网关时注册：
 
-- `status`、`state`、`dialog` 不需要租约。锁被占用时不另发命令，返回 `busy` 和上一份快照。`state` 的 `tiles` 很大，说明与命令行相同。
+- `status`、`state`、`dialog` 不需要租约。有命令正在改局面时不另发命令，返回 `busy` 和上一份快照。`state` 的 `tiles` 很大，说明与命令行相同。
 - `events` 以及 `respond`、`activate`、`move`、`goto`、`order`、`found-city`、`produce`、`close-city`、`rates`、`end-turn` 需要租约。
 - `respond` 的部分对话框会移动运行网关的这台机器的鼠标。操作期间游戏窗口留在屏幕上，不要动鼠标。
 
@@ -277,7 +277,7 @@ npm start
 
 每个工具的返回内容是命令行的那一行 JSON。`ok` 不为 true 时，MCP 结果标为错误。
 
-管道没有身份校验。租约在手里时，观察页把 `games/.lease` 写成自己的 pid、lease 和调用方名字。`civ2ctl.py` 和 `civ2session.py` 在碰管道之前读这个文件：pid 已经不在就忽略；环境变量 `CIV2AGENT_LEASE` 与文件里的 lease 一致才放行；否则返回 `busy`。观察页拉起的命令带上当前 lease。没人持有租约时不写这个文件，本机 runner 和以前一样。空闲过期或 `release` 时删掉文件。
+管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免观察页退出后游戏一直被锁住。观察页领取和交回时发这两条；游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
 ## 让 agent 玩
 

@@ -319,26 +319,18 @@ class Lease(unittest.TestCase):
             os.environ["CIV2AGENT_LEASE"] = self.old_lease
         self.tmp.cleanup()
 
-    def write(self, pid, lease="held"):
-        Path(self.tmp.name, ".lease").write_text(
-            json.dumps({"pid": pid, "lease": lease, "client": "甲"}), encoding="utf-8")
-
-    def test_a_live_lease_blocks_until_the_same_lease_or_a_dead_pid(self):
-        self.write(os.getpid())
-        code, out = run_cli(["status", "--timeout", "0.2"])
-        self.assertEqual((code, out[0]["error"]), (1, "busy"))
-        self.assertIn("甲", out[0]["reason"])
-        code, out = run_cli(["tools"])
-        self.assertEqual(code, 0)
+    def test_the_lease_is_sent_on_the_pipe_and_a_lease_file_does_not_block(self):
+        self.assertEqual(civ2ctl.with_lease({"op": "hello"}), {"op": "hello"})
         os.environ["CIV2AGENT_LEASE"] = "held"
+        self.assertEqual(civ2ctl.with_lease({"op": "act", "name": "move"}),
+                         {"op": "act", "name": "move", "lease": "held"})
+        self.assertEqual(civ2ctl.with_lease({"op": "act", "lease": "other"}),
+                         {"op": "act", "lease": "other"})
+        Path(self.tmp.name, ".lease").write_text(
+            json.dumps({"pid": os.getpid(), "lease": "held", "client": "甲"}), encoding="utf-8")
         code, out = run_cli(["status", "--timeout", "0.2"])
         self.assertEqual(out[0]["error"], "not_connected")
-        os.environ.pop("CIV2AGENT_LEASE", None)
-        finished = subprocess.Popen([sys.executable, "-c", "pass"])
-        finished.wait()
-        self.write(finished.pid)
-        code, out = run_cli(["status", "--timeout", "0.2"])
-        self.assertEqual(out[0]["error"], "not_connected")
+        self.assertEqual(code, 3)
 
 
 class DotEnv(unittest.TestCase):

@@ -120,12 +120,39 @@ def lock_path():
     return ctl.games_dir() / ".active"
 
 
-def take_lock(path, session):
+def live_lock():
+    """The lock whose directory is still there. A lock pointing nowhere is removed."""
     active = ctl.active_session()
-    if active and Path(active["dir"]).resolve() != path:
-        raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
-    lock_path().parent.mkdir(parents=True, exist_ok=True)
-    write_json(lock_path(), {"id": session["id"], "dir": str(path), "since": now()})
+    if not active:
+        return None
+    directory = active.get("dir")
+    if isinstance(directory, str) and Path(directory).is_dir():
+        return active
+    lock_path().unlink(missing_ok=True)
+    return None
+
+
+def take_lock(path, session):
+    """Create the lock exclusively. The same game may take it again; a lock
+    whose directory is gone is replaced."""
+    path = Path(path).resolve()
+    lock = lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    record = {"id": session["id"], "dir": str(path), "since": now()}
+    for _ in range(3):
+        try:
+            with lock.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+            return
+        except FileExistsError:
+            active = live_lock()
+            if active is None:
+                continue
+            if Path(active["dir"]).resolve() == path:
+                write_json(lock, record)
+                return
+            raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
+    raise SessionError("illegal", "游戏局的锁正在被占用，先 close")
 
 
 def require_active():
@@ -160,10 +187,8 @@ def game_root():
 
 def launch():
     """Start civ2.exe through the launcher (it returns once the DLL is in) and
-    wait for the main menu."""
-    blocked = ctl.lease_block()
-    if blocked:
-        raise SessionError(blocked["error"], blocked["reason"])
+    wait for the main menu. The DLL, not a file beside the games, is what
+    refuses a second writer once the game is up."""
     if not LAUNCHER.is_file():
         raise SessionError("game_fault", f"没有 {LAUNCHER}；先编译 civ2agent")
     root = game_root()
@@ -966,7 +991,7 @@ def cmd_new(args):
     spec = read_spec(args.spec) if args.spec is not None else None
     if spec is not None:
         check_spec(spec)
-    active = ctl.active_session()
+    active = live_lock()
     if active:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
     title = args.title or (spec or {}).get("title") or (args.request or "")[:30] or "文明 II"
@@ -1001,7 +1026,7 @@ def setup(path):
         raise SessionError("usage", f"没有 {spec_file}")
     spec = read_spec(str(spec_file))
     check_spec(spec)
-    active = ctl.active_session()
+    active = live_lock()
     own = bool(active and Path(active["dir"]).resolve() == path)
     if active and not own:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
@@ -1080,7 +1105,7 @@ def cmd_resume(args):
         raise SessionError("illegal", "这局还没开局成功；用 setup")
     if session["status"] == "ended":
         raise SessionError("illegal", "这局已经结束")
-    active = ctl.active_session()
+    active = live_lock()
     if active and Path(active["dir"]).resolve() != path:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
     if args.guide:

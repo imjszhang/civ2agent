@@ -4,8 +4,16 @@ Product versions follow Semantic Versioning. During 0.x, an incompatible change
 increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub
 Release of the same name.
 
-This number is not the DLL/CLI protocol. That contract stays at protocol 3 until
+This number is not the DLL/CLI protocol. That contract is protocol 4.
 `cli/civ2ctl.py` and the injected DLL change together.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-06
+
+- The dashboard reads the game over the named pipe. It asks for the map again when the turn changes, a write has just finished, or the last map is five seconds old. A read no longer makes a write wait.
+- Leases live in the injected DLL. A write carries `lease`; a read does not. The dashboard tells the DLL when a lease is taken or given back, releases the previous lease before taking a new one, and retries a hand-back the pipe was too busy to accept. `games/.active` is created so two matches cannot take it at once, and a lock whose directory is gone is dropped.
+- One command runs at a time. A command that finishes inside a nested game loop no longer clears the next command.
 
 ## [0.1.0] - 2026-12-06
 

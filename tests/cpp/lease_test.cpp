@@ -1,0 +1,57 @@
+#include "lease.h"
+
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+
+int g_failed = 0;
+
+void Expect(bool ok, const char* what) {
+  if (ok) return;
+  std::cerr << "FAIL " << what << "\n";
+  ++g_failed;
+}
+
+}  // namespace
+
+int main() {
+  LeaseTable table;
+  Expect(table.Check("", true, 0).ok, "a write with nobody holding is allowed");
+  Expect(!table.View(0).held, "that write does not take a lease");
+
+  Expect(table.Check("aaa", true, 10).ok, "the first leased write adopts the lease");
+  Expect(table.View(10).held, "the adopted lease is visible");
+  auto foreign = table.Check("bbb", true, 20);
+  Expect(!foreign.ok && foreign.error == "busy" && foreign.holder == "别人", "a different lease is busy");
+  Expect(table.Check("", false, 30).ok, "a read is allowed while a lease is held");
+  Expect(table.View(30).held, "a read does not drop the lease");
+
+  Expect(table.Hold("aaa", "甲", 1000, 40).ok, "the same lease can be held again");
+  Expect(table.View(40).client == "甲", "hold records the client");
+  auto other = table.Hold("bbb", "乙", 1000, 50);
+  Expect(!other.ok && other.holder == "甲", "a second hold is busy");
+  Expect(!table.Release("bbb", 60).ok, "the wrong lease cannot release");
+  Expect(table.Release("aaa", 70).ok, "the holder can release");
+  Expect(!table.View(70).held, "release clears the lease");
+
+  Expect(table.Hold("aaa", "甲", 1000, 1000).ok, "hold again");
+  Expect(table.View(1999).held, "just inside the idle window");
+  Expect(table.View(1999).idle_s == 0, "idle under a second stays 0");
+  Expect(!table.View(2000).held, "the idle window drops the lease");
+  Expect(!table.Release("aaa", 2000).ok, "a dropped lease is already gone");
+  Expect(table.Check("", true, 2000).ok, "a write is free after the lease drops");
+
+  Expect(table.Hold("aaa", "甲", 5000, 3000).ok, "hold for a touch test");
+  Expect(table.Check("aaa", true, 7000).ok, "the holder's write is allowed");
+  Expect(table.View(7000).idle_s == 0, "the write refreshes the idle timer");
+  Expect(table.Check("aaa", false, 11000).ok, "the holder's read is allowed");
+  Expect(table.View(12000).held, "the matching read refreshes the timer");
+  Expect(!table.View(16000).held, "idle is measured from the last touch");
+
+  if (g_failed) {
+    std::cerr << g_failed << " failed\n";
+    return 1;
+  }
+  return 0;
+}

@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-constexpr int kProtocolVersion = 3;
+constexpr int kProtocolVersion = 4;
 
 // One act request. Strings are UTF-8 from the pipe; -1 means not given.
 struct ActArgs {
@@ -67,7 +67,9 @@ bool GameUnregisteredLock();
 
 std::string GameHelloJson();
 std::string GameMenuJson();
-std::string GameSnapshotJson();
+// tiles false skips the map. The tiles array is then empty; a caller that
+// asked for false keeps the map it already has.
+std::string GameSnapshotJson(bool tiles = true);
 std::string GameEventsJson();
 std::string GameActJson(const ActArgs& args);
 // end_turn and the unit acts post the game's own menu command or key and

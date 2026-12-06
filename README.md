@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-06. Version 0.1.0.
+Updated 2026-12-06. Version 0.2.0.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -27,9 +27,9 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 ## Version
 
-The product version is **0.1.0**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
+The product version is **0.2.0**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
-This number is not the DLL/CLI protocol. That contract remains protocol 3 until `cli/civ2ctl.py` and the injected DLL change together.
+This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl.py` and the injected DLL change together.
 
 ## Layout
 
@@ -78,7 +78,7 @@ Outputs, both under `build/bin/`:
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
 
-`build/` is not in git. After a protocol change, rebuild and inject again. A DLL and a command line on different protocol versions return `protocol_mismatch`. The current protocol is 3.
+`build/` is not in git. After a protocol change, rebuild and inject again. A DLL and a command line on different protocol versions return `protocol_mismatch`. The current protocol is 4.
 
 ## Start the game
 
@@ -211,9 +211,9 @@ MCP still wants `Authorization: Bearer <token>`. The page and `/events` do not a
 
 The page lists past games under 历史记录. `GET /pack/<id>` downloads that game's zip, and `POST /pack` uploads one in the same shape. The user's pre-game backup is left out. An existing game, and the game in progress, are not overwritten.
 
-One match and one mutating call at a time. `claim` (with a `client` name shown on the page) returns a `lease`. The same name claimed again gets the lease it already holds. A claim that finds someone else gets `busy` plus the holder name and the current lease. Start, resume, checkpoint, close, and play commands carry that lease. `release` gives it back. With no command in progress it can name the holder instead of the lease id, and the page's release button clears whoever is idle. The lease drops after 10 idle minutes (`GATE_LEASE_IDLE_MS`). When the game is not running and no command is in progress, the next claim from someone else takes an idle lease. A second mutation returns `busy` immediately and does not queue. A command that meets a status read waits for that read to finish. While the lease is held, `games/.lease` records the dashboard process. `civ2ctl.py` and `civ2session.py` return `busy` for any pipe call unless `CIV2AGENT_LEASE` is that lease, so the local runner yields the pipe. A dead process id does not keep the lock.
+One match and one mutating call at a time. `claim` (with a `client` name shown on the page) returns a `lease`. The same name claimed again gets the lease it already holds. A claim that finds someone else gets `busy` plus the holder name and the current lease. Start, resume, checkpoint, close, and play commands carry that lease. `release` gives it back. With no command in progress it can name the holder instead of the lease id, and the page's release button clears whoever is idle. The lease drops after 10 idle minutes (`GATE_LEASE_IDLE_MS`). When the game is not running and no command is in progress, the next claim from someone else takes an idle lease. A second mutation returns `busy` immediately and does not queue. The lease is kept in the injected DLL. The page sends `lease` `hold` when it claims and `release` when it gives the lease back; if the game is not open yet it remembers the lease and sends `hold` once the pipe answers. Commands the page starts carry `CIV2AGENT_LEASE`, and the command line puts that on every request. The DLL refuses a write (a move, an end of turn, skipping the intro) that does not carry the held lease. A read is not refused. When nobody holds a lease, the first write that carries one adopts it, so a game started by that process, or a DLL injected again, still honors the lease. The same idle limit drops the lease inside the DLL. Until the game is running there is no DLL to stop another process from starting it; if two starts race, the write that connects second gets `busy`.
 
-`list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either; while the lock is held they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway; use `checkpoint`, `resume_game`, and `close_game`.
+`list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either; while a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway; use `checkpoint`, `resume_game`, and `close_game`.
 
 ## Tests
 
@@ -223,6 +223,7 @@ Unit tests do not need the game:
 python -m unittest discover -s tests -p "test_*.py"
 cd runner && npm test
 cd dashboard && npm test
+ctest --test-dir build -C Release
 ```
 
 `tests/smoke_hello.py` and `tests/session_check.py` start the real game. Run them only when you mean to, with no other match active. `session_check.py` quits the game itself and checks that the install's saves and `.DAT` files are unchanged.
@@ -236,7 +237,7 @@ cd dashboard && npm test
 | `CIV2AGENT_GAME` | Directory that contains `civ2.exe`. The process value wins, then `.env`, then `game.json`. |
 | `CIV2AGENT_GAMES_DIR` | Where match folders live. Default `games/`. |
 | `CIV2AGENT_PYTHON` | Python used by the runner and the dashboard. |
-| `CIV2AGENT_LEASE` | Set by the dashboard on its own commands so they may use the pipe while `games/.lease` is held. |
+| `CIV2AGENT_LEASE` | Set by the dashboard on its own commands. The command line sends it on each pipe request, and the DLL allows writes that carry it. |
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |
 | `DASHBOARD_TOKEN` | Required when the bind is not loopback. |

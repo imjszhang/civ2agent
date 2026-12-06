@@ -1,0 +1,91 @@
+import net from "node:net";
+
+/** The pipe the injected DLL serves. One instance, so each call connects and leaves. */
+export const DEFAULT_PIPE = "\\\\.\\pipe\\civ2agent";
+
+export type PipeResponse = { ok: true; response: Record<string, unknown> };
+export type PipeFailure = {
+  ok: false;
+  error: "not_connected" | "busy" | "timeout" | "cli_fault";
+  reason: string;
+};
+export type PipeResult = PipeResponse | PipeFailure;
+
+export type PipeRequestOptions = {
+  path?: string;
+  /** How long to wait for the pipe to accept the connection. */
+  connectMs?: number;
+  /** How long to wait for one JSON line, including the connect. */
+  timeoutMs?: number;
+};
+
+/**
+ * One request, one connection. The DLL accepts a single client, so holding
+ * the socket would block civ2ctl. ENOENT means the game is not running;
+ * any other connect failure means another client holds the pipe.
+ */
+export function pipeRequest(payload: Record<string, unknown>, options: PipeRequestOptions = {}): Promise<PipeResult> {
+  const path = options.path ?? DEFAULT_PIPE;
+  const connectMs = options.connectMs ?? 2000;
+  const timeoutMs = options.timeoutMs ?? 8000;
+  return new Promise(resolve => {
+    let settled = false;
+    let opened = false;
+    let buf = "";
+    const socket = new net.Socket();
+    const finish = (result: PipeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(connectTimer);
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({
+      ok: false,
+      error: opened ? "timeout" : "busy",
+      reason: opened ? "管道没有在时限内回答" : "管道正被占用",
+    }), timeoutMs);
+    const connectTimer = setTimeout(() => {
+      if (!opened) finish({ ok: false, error: "busy", reason: "管道正被占用" });
+    }, connectMs);
+    const take = () => {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const line = buf.slice(0, nl).replace(/\r$/, "");
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          finish({ ok: false, error: "cli_fault", reason: "游戏返回的不是 JSON" });
+          return;
+        }
+        const response = parsed as Record<string, unknown>;
+        delete response.id;
+        finish({ ok: true, response });
+      } catch {
+        finish({ ok: false, error: "cli_fault", reason: "游戏返回的不是 JSON" });
+      }
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      opened = true;
+      clearTimeout(connectTimer);
+      socket.write(`${JSON.stringify(payload)}\n`);
+    });
+    socket.on("data", (chunk: string) => {
+      buf += chunk;
+      take();
+    });
+    socket.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") finish({ ok: false, error: "not_connected", reason: "游戏没有开" });
+      else finish({ ok: false, error: "busy", reason: "管道正被占用" });
+    });
+    socket.on("close", () => {
+      if (settled) return;
+      finish(opened
+        ? { ok: false, error: "not_connected", reason: "游戏没有响应就断开了连接" }
+        : { ok: false, error: "busy", reason: "管道正被占用" });
+    });
+    socket.connect(path);
+  });
+}

@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-更新日期：2026-12-06。版本 0.1.0。
+更新日期：2026-12-06。版本 0.2.0。
 
 civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金版：只走游戏自己的菜单、按键和对话框。一个小 DLL 注入 `civ2.exe`，在游戏的界面线程里执行命令，经本机命名管道回答。命令行不读进程内存，也不改游戏数据，只请游戏去做一次点击或按键会做的事。
 
@@ -27,9 +27,9 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 ## 版本
 
-产品版本是 **0.1.0**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
+产品版本是 **0.2.0**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
 
-这个号不是 DLL 和命令行之间的协议号。协议仍是 3，直到 `cli/civ2ctl.py` 和注入的 DLL 一起改。
+这个号不是 DLL 和命令行之间的协议号。当前协议是 4，`cli/civ2ctl.py` 和注入的 DLL 一起改。
 
 ## 目录
 
@@ -78,7 +78,7 @@ cmake --build build --config Release
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
 
-`build/` 不进 git。协议变了就要重新编译再注入。DLL 和命令行的协议版本不一致时返回 `protocol_mismatch`。当前协议是 3。
+`build/` 不进 git。协议变了就要重新编译再注入。DLL 和命令行的协议版本不一致时返回 `protocol_mismatch`。当前协议是 4。
 
 ## 启动游戏
 
@@ -211,9 +211,9 @@ MCP 仍然要 `Authorization: Bearer <令牌>`。页面和 `/events` 用浏览�
 
 观察页的「历史记录」列出各局。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个包。不含开局前替用户备份的文件。已经存在的局和正在进行的局不会被覆盖。
 
-同一时刻只有一局、一次会改局面的调用。`claim`（`client` 是显示在观察页上的名字）返回 `lease`。同一名字再领一次，交还它已经持有的那把；别人持有时返回 `busy`，并带上持有者名字和当前租约号。开局、续玩、存盘、收尾和代打都带上它。`release` 交回。没有命令在跑时，可以不带租约号，用持有者名字交回；观察页的「交回」直接清掉当前空闲持有者。空闲 10 分钟后租约放开（`GATE_LEASE_IDLE_MS`）。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条改动立刻返回 `busy`，不排队。碰上正在读取局面时，会等这一次读完再执行。租约在手里时，`games/.lease` 记下观察页进程。`civ2ctl.py` 和 `civ2session.py` 在碰管道之前，除非环境变量 `CIV2AGENT_LEASE` 就是这张租约，否则返回 `busy`。本机 runner 因此把管道让出来。进程已经不在时，这把锁不作数。
+同一时刻只有一局、一次会改局面的调用。`claim`（`client` 是显示在观察页上的名字）返回 `lease`。同一名字再领一次，交还它已经持有的那把；别人持有时返回 `busy`，并带上持有者名字和当前租约号。开局、续玩、存盘、收尾和代打都带上它。`release` 交回。没有命令在跑时，可以不带租约号，用持有者名字交回；观察页的「交回」直接清掉当前空闲持有者。空闲 10 分钟后租约放开（`GATE_LEASE_IDLE_MS`）。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条改动立刻返回 `busy`，不排队。租约记在注入的 DLL 里。观察页领取时向管道发 `lease` `hold`，交回时发 `release`；游戏还没开就先记下，连上后再补发。观察页拉起的命令带上 `CIV2AGENT_LEASE`，命令行把它放进每次请求。DLL 只拦住别人的写操作（移动、结束回合、跳过开场）；读局面不受租约限制。没人持有时，带租约的第一次写操作会采用这张租约，所以游戏由持有租约的进程启动、或 DLL 重新注入之后，租约仍然有效。空闲超过同一时限后，DLL 里的租约自动失效。游戏还没启动时 DLL 不在，挡不住另一个进程抢先开局；两边同时开局时，后连上的写操作会看到 `busy`。
 
-`list_games`、`game_status`、`read_game` 不需要租约。`status`、`state`、`dialog` 也不需要；锁被占用时它们返回 `busy` 和上一份快照，不再发命令。`respond`、`move` 这类代打需要租约。网关上没有 `save-game`、`load-game`、`quit-game`，用 `checkpoint`、`resume_game`、`close_game`。
+`list_games`、`game_status`、`read_game` 不需要租约。`status`、`state`、`dialog` 也不需要；有命令正在改局面时它们返回 `busy` 和上一份快照，不再发命令。`respond`、`move` 这类代打需要租约。网关上没有 `save-game`、`load-game`、`quit-game`，用 `checkpoint`、`resume_game`、`close_game`。
 
 ## 测试
 
@@ -223,6 +223,7 @@ MCP 仍然要 `Authorization: Bearer <令牌>`。页面和 `/events` 用浏览�
 python -m unittest discover -s tests -p "test_*.py"
 cd runner && npm test
 cd dashboard && npm test
+ctest --test-dir build -C Release
 ```
 
 `tests/smoke_hello.py` 和 `tests/session_check.py` 会启动真正的游戏。只在打算这么做时运行，并且不要有另一局还开着。`session_check.py` 自己会退出游戏，并核对安装目录里的存档和 `.DAT` 与开局前一致。
@@ -236,7 +237,7 @@ cd dashboard && npm test
 | `CIV2AGENT_GAME` | 含有 `civ2.exe` 的目录。进程里的值优先，然后是 `.env`，然后是 `game.json`。 |
 | `CIV2AGENT_GAMES_DIR` | 各局目录放在哪里。默认 `games/`。 |
 | `CIV2AGENT_PYTHON` | runner 和观察页用来跑命令行的 Python。 |
-| `CIV2AGENT_LEASE` | 观察页给自己拉起的命令带上，这样 `games/.lease` 还在时它们仍能用管道。 |
+| `CIV2AGENT_LEASE` | 观察页给自己拉起的命令带上。命令行把它放进每次管道请求，DLL 据此放行写操作。 |
 | `DASHBOARD_HOST` | 监听地址。默认 `127.0.0.1`。 |
 | `DASHBOARD_PORT` | 默认 `4732`。 |
 | `DASHBOARD_TOKEN` | 监听地址不是回环时必须设置。 |

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -199,6 +200,44 @@ class Lifecycle(unittest.TestCase):
                 code, out = run(argv)
                 self.assertEqual(out["error"], error)
                 self.assertEqual(code, 2 if error == "usage" else 1)
+
+    def test_the_lock_is_exclusive_and_a_missing_directory_is_stale(self):
+        games = Path(self.tmp.name)
+        first = games / "one"
+        second = games / "two"
+        first.mkdir()
+        second.mkdir()
+        session.take_lock(first, {"id": "one"})
+        self.assertEqual(session.ctl.active_session()["id"], "one")
+        session.take_lock(first, {"id": "one"})
+        with self.assertRaises(session.SessionError) as caught:
+            session.take_lock(second, {"id": "two"})
+        self.assertEqual(caught.exception.response["error"], "illegal")
+        (games / ".active").write_text(json.dumps({"id": "old", "dir": str(games / "missing")}), encoding="utf-8")
+        session.take_lock(second, {"id": "two"})
+        self.assertEqual(session.ctl.active_session()["id"], "two")
+        (games / ".active").unlink()
+        barrier = threading.Barrier(2)
+        won = []
+        failed = []
+
+        def grab(folder, sid):
+            barrier.wait()
+            try:
+                session.take_lock(folder, {"id": sid})
+                won.append(sid)
+            except session.SessionError as exc:
+                failed.append(exc.response["error"])
+
+        threads = [threading.Thread(target=grab, args=(folder, sid))
+                   for folder, sid in ((first, "one"), (second, "two"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(won), 1, (won, failed))
+        self.assertEqual(len(failed), 1, (won, failed))
+        self.assertEqual(session.ctl.active_session()["id"], won[0])
 
     def test_a_second_game_waits_for_the_first(self):
         Path(self.tmp.name, ".active").write_text(json.dumps({"id": "x", "dir": self.tmp.name}), encoding="utf-8")

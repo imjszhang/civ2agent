@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(civ2agent VERSION 0.1.0 LANGUAGES CXX)
+project(civ2agent VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "civ2agent must be built as 32-bit (cmake -A Win32)")
@@ -21,6 +21,18 @@ add_library(civ2agent SHARED
   dll/game.cpp
   dll/server.cpp
   dll/sysdlg.cpp
+  dll/lease.cpp
+  dll/state.cpp
+  dll/mem.cpp
+  dll/text.cpp
+  dll/windows.cpp
+  dll/dialog.cpp
+  dll/modal.cpp
+  dll/snapshot.cpp
+  dll/actions.cpp
+  dll/produce.cpp
+  dll/rates.cpp
+  dll/flow.cpp
 )
 target_include_directories(civ2agent PRIVATE dll)
 target_compile_options(civ2agent PRIVATE /W3 /EHa /utf-8)
@@ -32,3 +44,32 @@ target_compile_definitions(civ2agent-launch PRIVATE UNICODE _UNICODE)
 target_compile_options(civ2agent-launch PRIVATE /W3 /utf-8)
 target_link_options(civ2agent-launch PRIVATE /ENTRY:wmainCRTStartup)
 target_link_libraries(civ2agent-launch PRIVATE kernel32 user32)
+
+enable_testing()
+add_executable(lease_test tests/cpp/lease_test.cpp dll/lease.cpp)
+target_include_directories(lease_test PRIVATE dll)
+target_compile_options(lease_test PRIVATE /W3 /utf-8)
+add_test(NAME lease COMMAND lease_test)
+
+add_executable(logic_test
+  tests/cpp/logic_test.cpp
+  dll/game.cpp
+  dll/server.cpp
+  dll/sysdlg.cpp
+  dll/lease.cpp
+  dll/state.cpp
+  dll/mem.cpp
+  dll/text.cpp
+  dll/windows.cpp
+  dll/dialog.cpp
+  dll/modal.cpp
+  dll/snapshot.cpp
+  dll/actions.cpp
+  dll/produce.cpp
+  dll/rates.cpp
+  dll/flow.cpp
+)
+target_include_directories(logic_test PRIVATE dll)
+target_compile_options(logic_test PRIVATE /W3 /EHa /utf-8)
+target_link_libraries(logic_test PRIVATE advapi32 user32 kernel32)
+add_test(NAME logic COMMAND logic_test)

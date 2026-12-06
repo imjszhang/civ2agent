@@ -25,13 +25,15 @@ export class Gate {
   private holder: Holder | null = null;
   private current: Current | null = null;
   private last: GateLast | null = null;
-  private observers = 0;
   private published: string | null = null;
 
   constructor(
     private readonly idleMs: number,
     private readonly now: () => number = Date.now,
-    private readonly onHolder: (holder: { lease: string; client: string } | null) => void = () => {},
+    private readonly onHolder: (
+      holder: { lease: string; client: string } | null,
+      released: string | null,
+    ) => void = () => {},
   ) {}
 
   private stamp(): string {
@@ -41,8 +43,9 @@ export class Gate {
   private publishHolder(): void {
     const next = this.holder?.lease ?? null;
     if (next === this.published) return;
+    const released = next === null ? this.published : null;
     this.published = next;
-    this.onHolder(this.holder ? { lease: this.holder.lease, client: this.holder.client } : null);
+    this.onHolder(this.holder ? { lease: this.holder.lease, client: this.holder.client } : null, released);
   }
 
   private expire(): void {
@@ -63,7 +66,6 @@ export class Gate {
       const label = LABELS[this.current.command];
       return label ? `${this.current.client} 正在${label}` : `${this.current.client} 正在执行 ${this.current.command}`;
     }
-    if (this.observers > 0) return "正在读取局面";
     return "网关正忙";
   }
 
@@ -152,7 +154,7 @@ export class Gate {
   begin(command: string, lease: string): CliResult {
     this.expire();
     if (!this.holder || this.holder.lease !== lease) return { ok: false, error: "illegal", reason: "没有这张租约，先 claim" };
-    if (this.current || this.observers > 0) return { ok: false, error: "busy", reason: this.busyReason() };
+    if (this.current) return { ok: false, error: "busy", reason: this.busyReason() };
     this.holder.touched = this.now();
     this.current = { command, client: this.holder.client, since: this.stamp() };
     return { ok: true };
@@ -165,20 +167,6 @@ export class Gate {
     this.last = { command, ok: result.ok === true, reason };
   }
 
-  /**
-   * Reserve the pipe for a read. A mutation already in progress returns its reason
-   * and does not count an observer, so the caller must not spawn a command.
-   */
-  beginObserve(): string | null {
-    this.expire();
-    if (this.current) return this.busyReason();
-    this.observers += 1;
-    return null;
-  }
-
-  endObserve(): void {
-    this.observers = Math.max(0, this.observers - 1);
-  }
 }
 
 export async function runMutation(
@@ -188,12 +176,7 @@ export async function runMutation(
   run: () => Promise<CliResult>,
   onActivity?: () => void,
 ): Promise<CliResult> {
-  const deadline = Date.now() + 8_000;
-  let begun = gate.begin(command, lease);
-  while (begun.ok !== true && begun.reason === "正在读取局面" && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 50));
-    begun = gate.begin(command, lease);
-  }
+  const begun = gate.begin(command, lease);
   if (begun.ok !== true) return begun;
   onActivity?.();
   let result: CliResult;
@@ -207,12 +190,9 @@ export async function runMutation(
   return result;
 }
 
+/** Run a read unless a mutation holds the pipe. A read does not block a later write. */
 export async function whenIdle<T>(gate: Gate, read: () => Promise<T>, skipped: (reason: string) => T): Promise<T> {
-  const reason = gate.beginObserve();
+  const reason = gate.activity();
   if (reason) return skipped(reason);
-  try {
-    return await read();
-  } finally {
-    gate.endObserve();
-  }
+  return read();
 }

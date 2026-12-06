@@ -1,0 +1,161 @@
+"""Back up the install, put it back, and checkpoint through the game menu."""
+import json
+import re
+import shutil
+from pathlib import Path
+
+from civ2lib.dialogs import current_dialog, load_game, save_game
+from civ2lib.pipe import transact
+from civ2lib.setup_flow import game_root
+from civ2lib.store import SessionError, append_jsonl, load, now, read_jsonl, require_active, save, sha256, write_json
+
+DAT_FILES = ("CIV2.DAT", "HALLFAME.DAT")
+KEEP_RECENT = 10  # turn saves kept besides every tenth turn
+SNAPSHOT_EVERY = 10
+
+def root_saves():
+    return sorted(p for p in game_root().glob("*.SAV") if p.is_file())
+
+
+def backup(path):
+    """Copy what a game can change in the game folder into backup/, with hashes."""
+    folder = path / "backup"
+    folder.mkdir(exist_ok=True)
+    files = {}
+    root = game_root()
+    for src in [root / name for name in DAT_FILES] + root_saves():
+        if src.is_file():
+            shutil.copy2(src, folder / src.name)
+            files[src.name] = {"sha256": sha256(src), "bytes": src.stat().st_size}
+    write_json(folder / "manifest.json", {"time": now(), "root": str(root), "files": files})
+    return sorted(files)
+
+
+def reconcile(path, session, restore_dat):
+    """Put the user's files back as they were before the game. A root save this
+    game changed is kept in saves/ first; new root saves named like this game's
+    autosaves move into saves/; other new files are only reported."""
+    folder = path / "backup"
+    try:
+        files = json.loads((folder / "manifest.json").read_text(encoding="utf-8")).get("files") or {}
+    except (OSError, ValueError):
+        return {"note": "没有备份清单，什么也没动"}
+    restored, moved, left = [], [], []
+    for name, info in files.items():
+        live = game_root() / name
+        if (name in DAT_FILES and not restore_dat) or (live.is_file() and sha256(live) == info["sha256"]):
+            continue
+        if live.is_file() and name not in DAT_FILES:
+            shutil.copy2(live, path / "saves" / f"root-{name}")
+        shutil.copy2(folder / name, live)
+        restored.append(name)
+    prefix = session.get("prefix")
+    for live in root_saves():
+        if live.name in files:
+            continue
+        if prefix and live.name.startswith(prefix + "_"):
+            shutil.move(str(live), str(path / "saves" / live.name))
+            moved.append(live.name)
+        else:
+            left.append(live.name)
+    return {"restored": restored, "moved": moved, "left": left}
+
+
+# --- checkpoints ------------------------------------------------------------
+
+def turn_line(state):
+    civ = state.get("civ") or {}
+    return {"time": now(), "turn": state.get("turn"), "year": state.get("year"), "gold": civ.get("gold"),
+            "tax": civ.get("tax_rate"), "science": civ.get("science_rate"), "lux": civ.get("lux_rate"),
+            "government": civ.get("government"), "research": civ.get("research_name"),
+            "techs": len(civ.get("techs") or []), "units": len(state.get("units") or []),
+            "cities": [{"name": c.get("name"), "size": c.get("size"), "building": c.get("building_name")}
+                       for c in state.get("cities") or []],
+            "foreign_cities": len(state.get("foreign_cities") or []), "diplomacy": state.get("diplomacy")}
+
+
+def prune(path, session):
+    """Turn saves this game made: keep the last KEEP_RECENT and every tenth turn."""
+    mine = sorted(n for n in session.get("saves", []) if re.fullmatch(r"T\d{4}\.SAV", n))
+    keep = set(mine[-KEEP_RECENT:]) | {n for n in mine if int(n[1:5]) % 10 == 0}
+    removed = [n for n in mine if n not in keep]
+    for name in removed:
+        (path / "saves" / name).unlink(missing_ok=True)
+    session["saves"] = [n for n in session.get("saves", []) if n not in removed]
+    return removed
+
+
+def archive_strategy(path):
+    """Keep the strategy the agent wrote for one turn. checkpoint runs at the
+    start of the next turn, while strategy.md still holds the previous turn."""
+    src = path / "agent" / "strategy.md"
+    if not src.is_file():
+        return None
+    text = src.read_text(encoding="utf-8")
+    if not text.strip():
+        return None
+    found = re.search(r"第\s*(\d+)\s*回合", text)
+    if not found:
+        return None
+    name = f"T{int(found.group(1)):04d}.md"
+    folder = path / "agent" / "strategy"
+    folder.mkdir(exist_ok=True)
+    dest = folder / name
+    if dest.exists():
+        return None
+    dest.write_text(text, encoding="utf-8")
+    return name
+
+
+def checkpoint(path=None, session=None):
+    """Save this turn into saves/ through the game's menu, one line in
+    turns.jsonl, a snapshot every tenth turn. The first time, the save is also
+    loaded back: the game then writes its own autosaves into saves/ too."""
+    if path is None:
+        path, session = require_active()
+    status = transact({"op": "hello"}, connect_s=5)
+    if not status.get("ok"):
+        raise SessionError(status.get("error", "not_connected"), status.get("reason", "连不上游戏"), status=status)
+    if not status.get("in_game"):
+        raise SessionError("not_in_game", "游戏不在对局中", status=status)
+    if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
+        raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
+                           city_window=status.get("city_window"), tax_window=status.get("tax_window"))
+    state = transact({"op": "snapshot"}, connect_s=10)
+    if not state.get("in_game"):
+        raise SessionError("not_in_game", "读不到局面", state=state)
+    turn = state["turn"]
+    result = {"ok": True, "turn": turn, "year": state.get("year"), "strategy": archive_strategy(path)}
+    if not session.get("redirected"):
+        start = path / "saves" / "start.SAV"
+        saved = save_game(start, overwrite=True)
+        if not saved.get("ok"):
+            raise SessionError(saved.get("error", "game_fault"), "开局存档失败：" + saved.get("reason", ""), save=saved)
+        loaded = load_game(start)
+        if not loaded.get("ok"):
+            raise SessionError(loaded.get("error", "game_fault"), "读回开局存档失败：" + loaded.get("reason", ""),
+                               load=loaded)
+        session["redirected"] = True
+        session["root_files"] = reconcile(path, session, restore_dat=False)
+        result["redirected"] = True
+        result["root_files"] = session["root_files"]
+    target = path / "saves" / f"T{turn:04d}.SAV"
+    result["saved"] = None
+    if not target.exists():
+        saved = save_game(target)
+        if not saved.get("ok"):
+            raise SessionError(saved.get("error", "game_fault"), "存档失败：" + saved.get("reason", ""), save=saved)
+        session.setdefault("saves", []).append(target.name)
+        result["saved"] = target.name
+    turns = path / "turns.jsonl"
+    if not any(t.get("turn") == turn for t in read_jsonl(turns)[-3:]):
+        append_jsonl(turns, turn_line(state))
+    snap = path / "snapshots" / f"T{turn:04d}.json"
+    if (turn == 1 or turn % SNAPSHOT_EVERY == 0) and not snap.exists():
+        snap.parent.mkdir(exist_ok=True)
+        write_json(snap, state)
+    result["pruned"] = prune(path, session)
+    session.update(turn=turn, year=state.get("year"), latest_save=target.name, updated=now())
+    save(path, session)
+    return result
+

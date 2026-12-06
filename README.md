@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-06. Version 0.2.0.
+Updated 2026-12-06. Version 0.3.0.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -27,7 +27,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 ## Version
 
-The product version is **0.2.0**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
+The product version is **0.3.0**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
 This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl.py` and the injected DLL change together.
 
@@ -37,9 +37,11 @@ This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl
 | --- | --- |
 | `cli/civ2ctl.py` | One player action or one observation per call. |
 | `cli/civ2session.py` | One match in its own folder: start, checkpoint, resume, close. |
+| `cli/civ2lib/` | Code shared by the two scripts above: config, pipe, dialogs, command table, saves. |
 | `dll/` | `civ2agent.dll`, injected into the game. |
 | `launch/main.cpp` | `civ2agent-launch.exe`. Starts the game through Civ2UIA, or injects into a game that is already running. |
 | `protocol.md` | Command reference: arguments, the state object, dialogs, errors. |
+| `protocol/schema.json` | Op and field names of the protocol. Tests check the DLL, the CLI and the dashboard against it. |
 | `runner/` | Plays a stretch of turns by starting an agent CLI in the match folder. |
 | `runner/guides/` | Optional strategy texts and `registry.json`. |
 | `dashboard/` | Local observation page and an MCP gateway on `/mcp`. |
@@ -62,7 +64,7 @@ If none of these yields a directory with `civ2.exe`, startup stops and says so.
 { "game": "D:\\Games\\Civilization II" }
 ```
 
-`civ2session.py` passes the chosen directory to the launcher as `--game`. Running the launcher by itself, with no `--game`, uses `CIV2AGENT_GAME`, then `CIV2AGENT_GAME` in a `.env` found by walking up from the executable, then a `game.json` found the same way, then the same upward search for `civ2.exe`. Both file walks in the launcher binary are in `launch/main.cpp`. A launcher built before a given file was added still accepts `--game`, which is what `civ2session.py` sends. The binary reads `.env` only after it is rebuilt.
+`civ2session.py` passes the chosen directory to the launcher as `--game`. Running the launcher by itself, with no `--game`, uses only the `CIV2AGENT_GAME` environment variable. It does not read `.env` or `game.json`, and it does not search upward for `civ2.exe`. `python cli\civ2ctl.py config` prints the directory the command line resolved, and the directory where matches are stored.
 
 ## Build
 

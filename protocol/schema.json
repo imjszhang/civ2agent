@@ -1,0 +1,39 @@
+{
+  "protocol": 4,
+  "ops": {
+    "hello": { "write": false, "fields": [] },
+    "snapshot": { "write": false, "fields": ["tiles", "windows"] },
+    "events": { "write": false, "fields": [] },
+    "menu": { "write": false, "fields": [] },
+    "act": {
+      "write": true,
+      "fields": ["name", "unit", "x", "y", "order", "text", "option", "edits", "edit", "file", "item", "item_id", "city", "tax", "science", "windows"]
+    },
+    "end_turn": { "write": true, "fields": [] },
+    "skip_intro": { "write": true, "fields": [] },
+    "end-turn": { "write": false, "fields": [] },
+    "skip-intro": { "write": false, "fields": [] },
+    "lease": { "write": false, "fields": ["action", "client", "idle_ms"] }
+  },
+  "common": ["op", "id", "lease", "timeout_ms"],
+  "local_ops": ["save_game", "load_game", "quit_game", "config"],
+  "local_fields": ["file", "exit"],
+  "acts": ["activate", "move", "goto", "order", "found_city", "produce", "close_city", "respond", "rates", "revolt"],
+  "responses": {
+    "hello": ["ok", "error", "reason", "protocol", "exe_hash", "uia_loaded", "in_game", "limits_ok", "multi_type", "dialog_open", "city_window", "tax_window", "lease", "client", "idle_s"],
+    "snapshot": {
+      "top": ["ok", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit", "move_unit", "civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy", "city_window", "tax_window", "notice", "dialog", "lease"],
+      "civ": ["name", "leader", "title", "gold", "tax_rate", "science_rate", "lux_rate", "government", "research", "research_name", "beakers", "research_cost", "future_techs", "techs"],
+      "units": ["index", "id", "x", "y", "type", "name", "role", "moves_left", "orders", "hp_lost", "veteran", "att", "def", "home"],
+      "cities": ["index", "id", "name", "x", "y", "size", "building", "building_name", "food", "shields", "improvements"],
+      "foreign_units": ["civ", "x", "y", "type", "name", "orders", "automated", "stacked", "health"],
+      "foreign_cities": ["owner", "name", "x", "y", "size"],
+      "tiles": ["x", "y", "t", "f"],
+      "diplomacy": ["civ", "name", "status", "embassy"],
+      "dialog": ["title", "text", "kind", "default", "via", "options", "index", "id", "disabled", "edits", "buttons", "selected", "button", "file"],
+      "city_window": ["city", "name", "modal"],
+      "tax_window": ["max_rate", "tax_rate", "science_rate", "lux_rate"],
+      "notice": ["title", "text"]
+    }
+  }
+}

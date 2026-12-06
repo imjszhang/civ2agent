@@ -1,0 +1,124 @@
+"""One JSON line in, one JSON line out, on the local named pipe."""
+import json
+import os
+import time
+from pathlib import Path
+
+from civ2lib.config import active_session
+
+PIPE = r"\\.\pipe\civ2agent"
+PROTOCOL = 4
+
+EXIT_OK = 0
+EXIT_REFUSED = 1
+EXIT_USAGE = 2
+EXIT_UNREACHABLE = 3
+
+def fail(error, reason, **extra):
+    response = {"ok": False, "error": error, "reason": reason}
+    response.update(extra)
+    return response
+
+
+def exit_code(response):
+    if response.get("ok"):
+        return EXIT_OK
+    if response.get("error") == "usage":
+        return EXIT_USAGE
+    if response.get("error") in ("not_connected", "timeout"):
+        return EXIT_UNREACHABLE
+    return EXIT_REFUSED
+
+def summarize(name, response):
+    """What log.jsonl keeps of a response: state only in outline."""
+    if name == "state" and response.get("ok") and response.get("in_game"):
+        civ = response.get("civ") or {}
+        return {"ok": True, "turn": response.get("turn"), "year": response.get("year"), "gold": civ.get("gold"),
+                "units": len(response.get("units") or []), "cities": len(response.get("cities") or []),
+                "dialog": (response.get("dialog") or {}).get("title")}
+    return response
+
+
+def log_session(name, req, response):
+    session = active_session()
+    if not session:
+        return
+    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "command": name, "request": req,
+             "response": summarize(name, response)}
+    try:
+        with open(Path(session["dir"]) / "log.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # the log must not change the command's outcome
+
+
+def with_lease(payload):
+    """Attach the dashboard lease this process was started under, when it has one.
+
+    The DLL accepts the write only from that lease. A process without the
+    variable is a local caller, and sends the request unchanged.
+    """
+    lease = os.environ.get("CIV2AGENT_LEASE")
+    if not lease or not isinstance(payload, dict) or payload.get("lease"):
+        return payload
+    return dict(payload, lease=lease)
+
+
+def transact(payload, connect_s=10.0):
+    """Send one request and return the parsed response. Only opening the pipe
+    is retried; once a request is written it is never sent again, because the
+    game may already be acting on it. The DLL bounds how long it takes."""
+    payload = with_lease(payload)
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    deadline = time.time() + connect_s
+    while True:
+        try:
+            pipe = open(PIPE, "r+b", buffering=0)
+            break
+        except OSError as exc:
+            if time.time() >= deadline:
+                return fail("not_connected", f"连不上游戏：civ2.exe 没有运行，或 civ2agent 没有注入（{type(exc).__name__}）")
+            time.sleep(0.25)
+    buf = b""
+    try:
+        with pipe:
+            pipe.write(data)
+            while b"\n" not in buf:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError as exc:
+        return fail("not_connected", f"与游戏的连接中断：{exc}")
+    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+    if not line:
+        return fail("not_connected", "游戏没有响应就断开了连接")
+    try:
+        response = json.loads(line)
+    except ValueError:
+        return fail("cli_fault", "游戏返回的不是 JSON", raw=line[:200])
+    response.pop("id", None)
+    return response
+
+def wait_ready(in_game, wait_s):
+    deadline = time.time() + wait_s
+    last = None
+    while True:
+        response = transact({"op": "hello"}, connect_s=min(5.0, max(0.5, deadline - time.time())))
+        if response.get("error") != "not_connected":
+            if response.get("protocol") != PROTOCOL:
+                return fail("protocol_mismatch",
+                            f"游戏里的 civ2agent 是协议 {response.get('protocol')}，命令行是协议 {PROTOCOL}，重新编译并注入 DLL",
+                            protocol=response.get("protocol"))
+            if not response.get("ok"):
+                return response
+            if not in_game or response.get("in_game"):
+                return response
+        last = response
+        if time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    if last and last.get("error") == "not_connected":
+        return last
+    return fail("timeout", "等到时限也没有进入对局" if in_game else "等到时限游戏也没有就绪", last=last)
+

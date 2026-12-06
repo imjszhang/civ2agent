@@ -1,6 +1,6 @@
 # civ2agent 命令行接口
 
-日期：2026-12-06，协议 4
+日期：2026-12-06，协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
 
 agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent` 和它通信。agent 只调用命令行，不读进程内存，也不直接连管道。
 
@@ -182,7 +182,7 @@ python civ2agent\cli\civ2ctl.py wait-ready
 python civ2agent\cli\civ2ctl.py skip-intro
 ```
 
-`civ2session.py` 启动游戏时会把上面决定的目录传给 `--game`。已有 `civ2.exe` 时只注入，不另开一局。管道已在则直接退出。直接运行启动器、又没写 `--game` 时，同样先看 `CIV2AGENT_GAME`，再向上找 `.env` 里的同一项和旁边的 `game.json`，再向上找 `civ2.exe`。启动器要重新编译后才读 `.env`。
+`civ2session.py` 启动游戏时会把上面决定的目录传给 `--game`。已有 `civ2.exe` 时只注入，不另开一局。管道已在则直接退出。直接运行启动器、又没写 `--game` 时，只看环境变量 `CIV2AGENT_GAME`，不读 `.env` 或 `game.json`。`python cli\civ2ctl.py config` 打印命令行解析出的安装目录和各局目录。
 
 管道只接受本机连接，但没有身份校验：本机任何进程都能连上来操作游戏。
 

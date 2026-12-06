@@ -18,6 +18,8 @@ CLI = Path(__file__).resolve().parents[1] / "cli" / "civ2session.py"
 spec = importlib.util.spec_from_file_location("civ2session", CLI)
 session = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(session)
+import civ2lib.config as matchconfig
+import civ2lib.screen as matchscreen
 
 
 def dialog(title, rows=(), buttons=("确定",), default=0, edits=None, via="game"):
@@ -181,7 +183,7 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(folder.name.endswith("-romans-king"))
         self.assertIn("用罗马人玩国王难度", (folder / "brief.md").read_text(encoding="utf-8"))
         self.assertTrue((folder / "agent" / "notes.md").exists())
-        self.assertIsNone(session.ctl.active_session())
+        self.assertIsNone(matchconfig.active_session())
         code, out = run(["context", str(folder), "--goal", "写 spec.json 并开局"])
         self.assertEqual(code, 0)
         context = (folder / "agent" / "context.md").read_text(encoding="utf-8")
@@ -208,14 +210,14 @@ class Lifecycle(unittest.TestCase):
         first.mkdir()
         second.mkdir()
         session.take_lock(first, {"id": "one"})
-        self.assertEqual(session.ctl.active_session()["id"], "one")
+        self.assertEqual(matchconfig.active_session()["id"], "one")
         session.take_lock(first, {"id": "one"})
         with self.assertRaises(session.SessionError) as caught:
             session.take_lock(second, {"id": "two"})
         self.assertEqual(caught.exception.response["error"], "illegal")
         (games / ".active").write_text(json.dumps({"id": "old", "dir": str(games / "missing")}), encoding="utf-8")
         session.take_lock(second, {"id": "two"})
-        self.assertEqual(session.ctl.active_session()["id"], "two")
+        self.assertEqual(matchconfig.active_session()["id"], "two")
         (games / ".active").unlink()
         barrier = threading.Barrier(2)
         won = []
@@ -237,7 +239,7 @@ class Lifecycle(unittest.TestCase):
             thread.join()
         self.assertEqual(len(won), 1, (won, failed))
         self.assertEqual(len(failed), 1, (won, failed))
-        self.assertEqual(session.ctl.active_session()["id"], won[0])
+        self.assertEqual(matchconfig.active_session()["id"], won[0])
 
     def test_a_second_game_waits_for_the_first(self):
         Path(self.tmp.name, ".active").write_text(json.dumps({"id": "x", "dir": self.tmp.name}), encoding="utf-8")
@@ -255,12 +257,12 @@ class Lifecycle(unittest.TestCase):
                 "foreign_cities": 1,
                 "diplomacy": [{"civ": 5, "name": "美国人", "status": "peace", "embassy": False}]}
         (folder / "turns.jsonl").write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
-        original = session.call
-        session.call = lambda payload, connect_s=10.0: {"ok": False, "error": "not_connected", "reason": "没开"}
+        original = matchscreen.call
+        matchscreen.call = lambda payload, connect_s=10.0: {"ok": False, "error": "not_connected", "reason": "没开"}
         try:
             code, out = run(["context", str(folder), "--goal", "从存档看"])
         finally:
-            session.call = original
+            matchscreen.call = original
         self.assertEqual(code, 0)
         text = (folder / "agent" / "context.md").read_text(encoding="utf-8")
         self.assertIn("从存档看", text)
@@ -296,12 +298,12 @@ class Lifecycle(unittest.TestCase):
                 return live
             return {"ok": False, "error": "not_connected"}
 
-        original = session.call
-        session.call = fake
+        original = matchscreen.call
+        matchscreen.call = fake
         try:
             code, out = run(["context", str(folder), "--goal", "接着玩"])
         finally:
-            session.call = original
+            matchscreen.call = original
         self.assertEqual(code, 0)
         text = (folder / "agent" / "context.md").read_text(encoding="utf-8")
         self.assertIn("接着玩", text)

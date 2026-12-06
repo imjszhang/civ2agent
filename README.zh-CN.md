@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-更新日期：2026-12-06。版本 0.2.0。
+更新日期：2026-12-06。版本 0.3.0。
 
 civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金版：只走游戏自己的菜单、按键和对话框。一个小 DLL 注入 `civ2.exe`，在游戏的界面线程里执行命令，经本机命名管道回答。命令行不读进程内存，也不改游戏数据，只请游戏去做一次点击或按键会做的事。
 
@@ -27,7 +27,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 ## 版本
 
-产品版本是 **0.2.0**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
+产品版本是 **0.3.0**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
 
 这个号不是 DLL 和命令行之间的协议号。当前协议是 4，`cli/civ2ctl.py` 和注入的 DLL 一起改。
 
@@ -37,9 +37,11 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 | --- | --- |
 | `cli/civ2ctl.py` | 一次调用做一件玩家的事，或看一次局面。 |
 | `cli/civ2session.py` | 一局一个目录：开局、存盘点、续玩、收尾。 |
+| `cli/civ2lib/` | 上面两个脚本共用的代码：配置、管道、对话框、命令表、存档。 |
 | `dll/` | 注入游戏的 `civ2agent.dll`。 |
 | `launch/main.cpp` | `civ2agent-launch.exe`。经 Civ2UIA 启动游戏，或注入已经在跑的游戏。 |
 | `protocol.md` | 命令说明：参数、局面、对话框、错误码。 |
+| `protocol/schema.json` | 协议的 op 和字段名清单，测试拿它核对 DLL、命令行和观察页。 |
 | `runner/` | 在一局的目录里启动 agent 命令行，一段一段往后玩。 |
 | `runner/guides/` | 可选攻略和 `registry.json`。 |
 | `dashboard/` | 本机观察页，以及 `/mcp` 上的 MCP 网关。 |
@@ -62,7 +64,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 { "game": "D:\\Games\\Civilization II" }
 ```
 
-`civ2session.py` 把决定好的目录传给启动器的 `--game`。单独运行启动器、又不写 `--game` 时，先看 `CIV2AGENT_GAME`，再从可执行文件向上找 `.env` 里的同一项，然后同样向上找 `game.json`，再向上找 `civ2.exe`。启动器里读这两个文件的逻辑在 `launch/main.cpp`。比这更早编译的启动器仍然接受 `--game`，`civ2session.py` 传的就是这个参数。读 `.env` 的那一版启动器要重新编译后才认这个文件。
+`civ2session.py` 把决定好的目录传给启动器的 `--game`。单独运行启动器、又不写 `--game` 时，只看环境变量 `CIV2AGENT_GAME`。它不读 `.env`，不读 `game.json`，也不向上找 `civ2.exe`。`python cli\civ2ctl.py config` 打印命令行解析出的安装目录，以及各局目录。
 
 ## 编译
 

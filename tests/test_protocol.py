@@ -1,0 +1,100 @@
+"""The pipe schema, the DLL, the command line and protocol.md name the same fields."""
+
+import importlib.util
+import inspect
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = json.loads((ROOT / "protocol" / "schema.json").read_text(encoding="utf-8"))
+SERVER = (ROOT / "dll" / "server.cpp").read_text(encoding="utf-8")
+DLL = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "dll").glob("*.cpp"))
+DOC = (ROOT / "protocol.md").read_text(encoding="utf-8")
+GAME_H = (ROOT / "dll" / "game.h").read_text(encoding="utf-8")
+
+spec = importlib.util.spec_from_file_location("civ2ctl", ROOT / "cli" / "civ2ctl.py")
+civ2ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(civ2ctl)
+
+
+def quoted(name):
+    return f'\\"{name}\\":' in DLL or f'"{name}":' in DLL
+
+
+def spellings(name):
+    return {name, name.replace("_", "-"), name.replace("-", "_")}
+
+
+class Schema(unittest.TestCase):
+    def test_parser_keys_match_the_schema(self):
+        keys = set(re.findall(r'key == "([a-z0-9_]+)"', SERVER))
+        fields = set(SCHEMA["common"])
+        for op in SCHEMA["ops"].values():
+            fields.update(op["fields"])
+        self.assertEqual(keys, fields)
+
+    def test_ops_and_writes_match_the_server(self):
+        ops = set(re.findall(r'op == "([a-z0-9_-]+)"', SERVER))
+        self.assertEqual(ops, set(SCHEMA["ops"]))
+        write = set(re.findall(r'job->op == "([a-z0-9_-]+)"', re.search(r"const bool write =.+;", SERVER).group(0)))
+        self.assertEqual(write, {name for name, op in SCHEMA["ops"].items() if op["write"]})
+
+    def test_response_fields_are_written_by_the_dll(self):
+        missing = [name for name in SCHEMA["responses"]["hello"] if not quoted(name)]
+        snap = SCHEMA["responses"]["snapshot"]
+        for section, names in snap.items():
+            missing += [f"{section}.{name}" for name in names if not quoted(name)]
+        self.assertEqual(missing, [])
+
+    def test_commands_speak_this_schema(self):
+        allowed = set(SCHEMA["common"])
+        for op in SCHEMA["ops"].values():
+            allowed.update(op["fields"])
+        allowed.update(SCHEMA["local_fields"])
+        known_ops = set(SCHEMA["ops"]) | set(SCHEMA["local_ops"])
+        for command in civ2ctl.COMMANDS:
+            if command.build:
+                req = command.build(command, sample(command))
+                self.assertIn(req["op"], SCHEMA["ops"], command.name)
+                if "name" in req:
+                    self.assertIn(req["name"], SCHEMA["acts"], command.name)
+                self.assertTrue(set(req) <= allowed | {"op"}, command.name)
+            else:
+                source = inspect.getsource(command.local)
+                for op in re.findall(r'"op": "([a-z0-9_]+)"', source):
+                    self.assertIn(op, known_ops, command.name)
+        self.assertEqual(civ2ctl.PROTOCOL, SCHEMA["protocol"])
+        version = re.search(r"kProtocolVersion = (\d+)", GAME_H)
+        self.assertEqual(int(version.group(1)), SCHEMA["protocol"])
+
+    def test_names_are_in_the_document(self):
+        for name in list(SCHEMA["ops"]) + SCHEMA["acts"]:
+            self.assertTrue(any(spelling in DOC for spelling in spellings(name)), name)
+
+
+def sample(command):
+    import argparse
+    values = {}
+    for param in command.params:
+        if param.name in ("option", "item_id", "only", "out"):
+            values[param.name] = None
+            continue
+        if param.kind == "integer":
+            values[param.name] = 1
+        elif param.kind == "boolean":
+            values[param.name] = True
+        elif param.kind == "strings":
+            values[param.name] = ["a"]
+        elif param.choices:
+            values[param.name] = param.choices[0]
+        else:
+            values[param.name] = "x"
+    if command.name == "respond":
+        values["text"] = "确定"
+    return argparse.Namespace(**values)
+
+
+if __name__ == "__main__":
+    unittest.main()

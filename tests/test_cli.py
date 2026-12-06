@@ -19,6 +19,8 @@ CLI = Path(__file__).resolve().parents[1] / "cli" / "civ2ctl.py"
 spec = importlib.util.spec_from_file_location("civ2ctl", CLI)
 civ2ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(civ2ctl)
+import civ2lib.config as ctlconfig
+import civ2lib.pipe as ctlpipe
 
 
 def build(argv):
@@ -30,14 +32,14 @@ def build(argv):
 
 def run_cli(argv, pipe=r"\\.\pipe\civ2agent-test-absent"):
     """Exit code and parsed stdout of one call, against a pipe nobody serves."""
-    old = civ2ctl.PIPE
-    civ2ctl.PIPE = pipe
+    old = ctlpipe.PIPE
+    ctlpipe.PIPE = pipe
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
             code = civ2ctl.main(argv)
     finally:
-        civ2ctl.PIPE = old
+        ctlpipe.PIPE = old
     lines = out.getvalue().splitlines()
     return code, [json.loads(line) for line in lines]
 
@@ -246,13 +248,13 @@ class Sessions(unittest.TestCase):
 class GameRoot(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old_file = civ2ctl.GAME_FILE
+        self.old_file = ctlconfig.GAME_FILE
         self.old_env = os.environ.get("CIV2AGENT_GAME")
         os.environ.pop("CIV2AGENT_GAME", None)
-        civ2ctl.GAME_FILE = Path(self.tmp.name) / "absent.json"
+        ctlconfig.GAME_FILE = Path(self.tmp.name) / "absent.json"
 
     def tearDown(self):
-        civ2ctl.GAME_FILE = self.old_file
+        ctlconfig.GAME_FILE = self.old_file
         if self.old_env is None:
             os.environ.pop("CIV2AGENT_GAME", None)
         else:
@@ -272,7 +274,7 @@ class GameRoot(unittest.TestCase):
         self.assertEqual(civ2ctl.game_root(), chosen)
         cfg = Path(self.tmp.name) / "game.json"
         cfg.write_text(json.dumps({"game": str(other)}), encoding="utf-8")
-        civ2ctl.GAME_FILE = cfg
+        ctlconfig.GAME_FILE = cfg
         self.assertEqual(civ2ctl.game_root(), chosen)
         del os.environ["CIV2AGENT_GAME"]
         self.assertEqual(civ2ctl.game_root(), other)
@@ -298,6 +300,15 @@ class GameRoot(unittest.TestCase):
                 civ2ctl.game_root()
             self.assertIn("game.json", str(caught.exception))
             self.assertIn(".env", str(caught.exception))
+
+    def test_config_reports_the_install_and_the_games_directory(self):
+        chosen = self.install("chosen")
+        os.environ["CIV2AGENT_GAME"] = str(chosen)
+        req, response = civ2ctl.local_config(None, 10)
+        self.assertEqual(req, {"op": "config"})
+        self.assertEqual(response["game"], str(chosen))
+        self.assertTrue(response["ok"])
+        self.assertTrue(response["games_dir"])
 
 
 class Lease(unittest.TestCase):
@@ -334,15 +345,16 @@ class Lease(unittest.TestCase):
 
 
 class DotEnv(unittest.TestCase):
-    KEYS = ("CIV2_DOTENV_EXPORT", "CIV2_DOTENV_PLAIN", "CIV2_DOTENV_SINGLE", "CIV2_DOTENV_QUOTED",
-            "CIV2_DOTENV_COMMENT", "CIV2_DOTENV_ESC", "CIV2_DOTENV_OPEN", "CIV2_DOTENV_KEEP", "CIV2AGENT_LEASE")
+    CASES = json.loads((Path(__file__).resolve().parent / "fixtures" / "dotenv_cases.json").read_text(encoding="utf-8"))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.saved = {key: os.environ.get(key) for key in self.KEYS}
-        for key in self.KEYS:
+        self.keys = self.CASES["keys"]
+        self.saved = {key: os.environ.get(key) for key in self.keys}
+        for key in self.keys:
             os.environ.pop(key, None)
-        os.environ["CIV2_DOTENV_KEEP"] = "from-process"
+        for key, value in self.CASES["preset"].items():
+            os.environ[key] = value
 
     def tearDown(self):
         for key, value in self.saved.items():
@@ -353,34 +365,13 @@ class DotEnv(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_quotes_comments_and_existing_values(self):
-        text = "\n".join([
-            "# comment",
-            "export CIV2_DOTENV_EXPORT=from-export",
-            "CIV2_DOTENV_PLAIN=D:\\Games\\Civilization II",
-            "CIV2_DOTENV_SINGLE='D:\\\\Games'",
-            'CIV2_DOTENV_QUOTED="D:\\\\civ2 games"',
-            "CIV2_DOTENV_COMMENT=4732 # port",
-            'CIV2_DOTENV_ESC="D:\\Games"',
-            "CIV2AGENT_LEASE=nope",
-            "CIV2_DOTENV_KEEP=from-file",
-            'CIV2_DOTENV_OPEN="nope',
-            "not a pair",
-            "=missing",
-        ])
         file = Path(self.tmp.name) / ".env"
-        file.write_text(text, encoding="utf-8")
-        applied = civ2ctl.load_dotenv(file)
-        self.assertEqual(applied, ["CIV2_DOTENV_EXPORT", "CIV2_DOTENV_PLAIN", "CIV2_DOTENV_SINGLE",
-                                   "CIV2_DOTENV_QUOTED", "CIV2_DOTENV_COMMENT", "CIV2_DOTENV_ESC"])
-        self.assertEqual(os.environ["CIV2_DOTENV_EXPORT"], "from-export")
-        self.assertEqual(os.environ["CIV2_DOTENV_PLAIN"], "D:\\Games\\Civilization II")
-        self.assertEqual(os.environ["CIV2_DOTENV_SINGLE"], "D:\\\\Games")
-        self.assertEqual(os.environ["CIV2_DOTENV_QUOTED"], "D:\\civ2 games")
-        self.assertEqual(os.environ["CIV2_DOTENV_COMMENT"], "4732")
-        self.assertEqual(os.environ["CIV2_DOTENV_ESC"], "D:\\Games")
-        self.assertEqual(os.environ["CIV2_DOTENV_KEEP"], "from-process")
-        self.assertNotIn("CIV2AGENT_LEASE", os.environ)
-        self.assertNotIn("CIV2_DOTENV_OPEN", os.environ)
+        file.write_text("\n".join(self.CASES["lines"]), encoding="utf-8")
+        self.assertEqual(civ2ctl.load_dotenv(file), self.CASES["applied"])
+        for key, value in self.CASES["values"].items():
+            self.assertEqual(os.environ[key], value)
+        for key in self.CASES["absent"]:
+            self.assertNotIn(key, os.environ)
         self.assertEqual(civ2ctl.load_dotenv(file), [])
         self.assertEqual(civ2ctl.load_dotenv(Path(self.tmp.name) / "missing"), [])
 

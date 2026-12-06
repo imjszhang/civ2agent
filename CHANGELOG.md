@@ -9,6 +9,12 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+- The launcher takes the game directory only from `--game` or the `CIV2AGENT_GAME` environment variable. `python cli/civ2ctl.py config` prints the directory the command line resolved.
+- Pipe fields are listed in `protocol/schema.json`. Tests check that list against the DLL, the command line, the dashboard types, and this protocol.
+- The command line and the dashboard are split into smaller modules. The commands, the page, and the pipe protocol are unchanged.
+
 ## [0.2.0] - 2026-12-06
 
 - The dashboard reads the game over the named pipe. It asks for the map again when the turn changes, a write has just finished, or the last map is five seconds old. A read no longer makes a write wait.

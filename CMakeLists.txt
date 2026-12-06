@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(civ2agent VERSION 0.2.0 LANGUAGES CXX)
+project(civ2agent VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "civ2agent must be built as 32-bit (cmake -A Win32)")

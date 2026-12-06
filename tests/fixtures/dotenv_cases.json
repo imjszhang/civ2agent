@@ -1,0 +1,46 @@
+{
+  "keys": [
+    "CIV2_DOTENV_EXPORT",
+    "CIV2_DOTENV_PLAIN",
+    "CIV2_DOTENV_SINGLE",
+    "CIV2_DOTENV_QUOTED",
+    "CIV2_DOTENV_COMMENT",
+    "CIV2_DOTENV_ESC",
+    "CIV2_DOTENV_OPEN",
+    "CIV2_DOTENV_KEEP",
+    "CIV2AGENT_LEASE"
+  ],
+  "preset": { "CIV2_DOTENV_KEEP": "from-process" },
+  "lines": [
+    "# comment",
+    "export CIV2_DOTENV_EXPORT=from-export",
+    "CIV2_DOTENV_PLAIN=D:\\Games\\Civilization II",
+    "CIV2_DOTENV_SINGLE='D:\\\\Games'",
+    "CIV2_DOTENV_QUOTED=\"D:\\\\civ2 games\"",
+    "CIV2_DOTENV_COMMENT=4732 # port",
+    "CIV2_DOTENV_ESC=\"D:\\Games\"",
+    "CIV2AGENT_LEASE=nope",
+    "CIV2_DOTENV_KEEP=from-file",
+    "CIV2_DOTENV_OPEN=\"nope",
+    "not a pair",
+    "=missing"
+  ],
+  "applied": [
+    "CIV2_DOTENV_EXPORT",
+    "CIV2_DOTENV_PLAIN",
+    "CIV2_DOTENV_SINGLE",
+    "CIV2_DOTENV_QUOTED",
+    "CIV2_DOTENV_COMMENT",
+    "CIV2_DOTENV_ESC"
+  ],
+  "values": {
+    "CIV2_DOTENV_EXPORT": "from-export",
+    "CIV2_DOTENV_PLAIN": "D:\\Games\\Civilization II",
+    "CIV2_DOTENV_SINGLE": "D:\\\\Games",
+    "CIV2_DOTENV_QUOTED": "D:\\civ2 games",
+    "CIV2_DOTENV_COMMENT": "4732",
+    "CIV2_DOTENV_ESC": "D:\\Games",
+    "CIV2_DOTENV_KEEP": "from-process"
+  },
+  "absent": ["CIV2AGENT_LEASE", "CIV2_DOTENV_OPEN"]
+}

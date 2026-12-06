@@ -53,7 +53,13 @@ def option(dialog, *texts):
 
 
 def respond_ok(dialog):
-    """Answer a dialog the plain way: 确定 if it has one, else its default or first option."""
+    """Answer a dialog the plain way: 确定 if it has one, else its default or first option.
+
+    The research chooser lists technologies under options and keeps 确定 in
+    buttons. Choosing a technology only moves the highlight; 确定 commits it.
+    """
+    if "确定" in ((dialog or {}).get("buttons") or []):
+        return cli("respond", "--text", "确定")
     choice = option(dialog, "确定", "是")
     if choice is None:
         options = [o for o in (dialog or {}).get("options") or [] if not o.get("disabled")]
@@ -187,7 +193,11 @@ def produce(city):
     if s.get("city_window"):
         note(f"city window still open: {s.get('city_window')}")
         r = cli("close-city")
-        check("close-city", r.get("ok"), dump(r))
+        # The game can close this window itself as the next popup opens.
+        if not r.get("ok") and not cli("state").get("city_window"):
+            note(f"close-city found the window already gone: {r.get('reason')}")
+            r = {"ok": True}
+        check("close-city", r.get("ok"), "" if r.get("ok") else dump(r))
     check("city window closed", wait_city_window_closed())
 
 

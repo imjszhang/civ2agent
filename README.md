@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-06. Version 0.3.0.
+Updated 2026-12-06. Version 0.3.1.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -27,7 +27,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 ## Version
 
-The product version is **0.3.0**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
+The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
 This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl.py` and the injected DLL change together.
 

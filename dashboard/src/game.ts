@@ -76,6 +76,7 @@ export async function readGame(
     pipeRequest(payload, { path: pipe, timeoutMs, connectMs: 2000 });
 
   const snap = await ask({ op: "snapshot", tiles: false }, 12000);
+  if (!snap.ok && snap.absent) return { view: { ...EMPTY }, cursor, settled: true, dllLease: null };
   if (!snap.ok) return held(previous, snap.reason, cursor);
 
   let next = cursor;

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { plan } from "js-agent-runtime";
-import { CLI, RUNNER_DIR, buildPrompt, describeEvent, lastJson, loadGuides, loadTargets, pickTarget, segmentGoal } from "../lib.mjs";
+import { CLI, RUNNER_DIR, agentEnv, buildPrompt, describeEvent, lastJson, loadGuides, loadTargets, pickTarget, segmentGoal } from "../lib.mjs";
 
 const example = path.join(RUNNER_DIR, "targets.example.json");
 
@@ -88,6 +88,11 @@ test("events become short lines", () => {
   assert.equal(describeEvent(ev("message", { text: "第 3 回合结束" })), "say 第 3 回合结束");
   assert.equal(describeEvent(ev("failed", { error: "boom" })), "failed boom");
   assert.equal(describeEvent(ev("raw", {})), null);
+});
+
+test("the agent gets the lease and games folder, and not the dashboard token", () => {
+  const env = agentEnv({ CIV2AGENT_LEASE: "abc", CIV2AGENT_GAMES_DIR: "D:\\games", DASHBOARD_TOKEN: "secret", PATH: "x" });
+  assert.deepEqual(env, { CIV2AGENT_LEASE: "abc", CIV2AGENT_GAMES_DIR: "D:\\games" });
 });
 
 test("the last JSON line of a command is its result", () => {

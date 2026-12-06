@@ -147,8 +147,8 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 ## 错误码
 
 - `usage`：参数错误或命令名已改，看 `reason`
-- `not_connected`：连不上游戏，或连接中断
-- `timeout`：游戏线程在时限内没有完成
+- `not_connected`：连不上游戏（管道在等待时限内一直不存在），或连接中断
+- `timeout`：游戏线程在时限内没有完成，或管道在时限内一直被别的客户端占着
 - `protocol_mismatch`：游戏里的 DLL 和命令行协议版本不同，重新编译并注入
 - `version_mismatch`：`civ2.exe` 哈希不在允许列表
 - `unsupported_limits`：`Civ2UIALauncher.ini` 里 `bUnitsLimit` 不是 0

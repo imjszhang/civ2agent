@@ -27,6 +27,7 @@ int main() {
   Expect(table.Check("", false, 30).ok, "a read is allowed while a lease is held");
   Expect(table.View(30).held, "a read does not drop the lease");
 
+  Expect(!table.Hold("ccc", "", 1000, 35).ok, "an unnamed hold cannot take an adopted lease");
   Expect(table.Hold("aaa", "甲", 1000, 40).ok, "the same lease can be held again");
   Expect(table.View(40).client == "甲", "hold records the client");
   auto other = table.Hold("bbb", "乙", 1000, 50);
@@ -48,6 +49,12 @@ int main() {
   Expect(table.Check("aaa", false, 11000).ok, "the holder's read is allowed");
   Expect(table.View(12000).held, "the matching read refreshes the timer");
   Expect(!table.View(16000).held, "idle is measured from the last touch");
+
+  Expect(table.Check("stale", true, 20000).ok, "a stale lease is adopted by a bare write");
+  Expect(table.Hold("fresh", "gateway", 1000, 20100).ok, "a named hold takes over an adopted lease");
+  Expect(table.View(20100).client == "gateway", "the named holder is recorded");
+  Expect(!table.Check("stale", true, 20200).ok, "the stale lease is now refused");
+  Expect(table.Check("fresh", true, 20300).ok, "the new holder can write");
 
   if (g_failed) {
     std::cerr << g_failed << " failed\n";

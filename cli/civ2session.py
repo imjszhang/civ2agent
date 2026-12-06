@@ -97,6 +97,10 @@ def setup(path):
     if active and not own:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
     status = transact({"op": "hello"}, connect_s=2)
+    if status.get("error") == "timeout":
+        status = transact({"op": "hello"}, connect_s=10)
+        if status.get("error") == "timeout":
+            raise SessionError("timeout", status.get("reason", "游戏在运行，但一直没有回答"), status=status)
     if not own and status.get("ok") and status.get("in_game"):
         raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
     if status.get("error") in ("version_mismatch", "unsupported_limits", "protocol_mismatch"):

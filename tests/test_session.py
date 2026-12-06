@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location("civ2session", CLI)
 session = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(session)
 import civ2lib.config as matchconfig
+import civ2lib.pipe as matchpipe
 import civ2lib.screen as matchscreen
 
 
@@ -171,8 +172,11 @@ class Lifecycle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["CIV2AGENT_GAMES_DIR"] = self.tmp.name
+        self.pipe = matchpipe.PIPE
+        matchpipe.PIPE = r"\\.\pipe\civ2agent-test-absent"  # a running game must not leak into these tests
 
     def tearDown(self):
+        matchpipe.PIPE = self.pipe
         del os.environ["CIV2AGENT_GAMES_DIR"]
         self.tmp.cleanup()
 

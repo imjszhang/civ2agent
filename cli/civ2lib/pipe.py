@@ -67,17 +67,26 @@ def with_lease(payload):
 def transact(payload, connect_s=10.0):
     """Send one request and return the parsed response. Only opening the pipe
     is retried; once a request is written it is never sent again, because the
-    game may already be acting on it. The DLL bounds how long it takes."""
+    game may already be acting on it. The DLL bounds how long it takes.
+
+    The DLL serves one client and recreates its pipe between clients, so a
+    missing pipe can be a gap, and any other open error is another client.
+    Only a pipe that never showed up means the game is not running."""
     payload = with_lease(payload)
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     deadline = time.time() + connect_s
+    seen_busy = False
     while True:
         try:
             pipe = open(PIPE, "r+b", buffering=0)
             break
         except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                seen_busy = True
             if time.time() >= deadline:
-                return fail("not_connected", f"连不上游戏：civ2.exe 没有运行，或 civ2agent 没有注入（{type(exc).__name__}）")
+                if seen_busy:
+                    return fail("timeout", "游戏在运行，但管道一直被别的客户端占着（观察页或另一条命令）")
+                return fail("not_connected", "连不上游戏：civ2.exe 没有运行，或 civ2agent 没有注入")
             time.sleep(0.25)
     buf = b""
     try:
@@ -105,7 +114,7 @@ def wait_ready(in_game, wait_s):
     last = None
     while True:
         response = transact({"op": "hello"}, connect_s=min(5.0, max(0.5, deadline - time.time())))
-        if response.get("error") != "not_connected":
+        if response.get("error") not in ("not_connected", "timeout"):
             if response.get("protocol") != PROTOCOL:
                 return fail("protocol_mismatch",
                             f"游戏里的 civ2agent 是协议 {response.get('protocol')}，命令行是协议 {PROTOCOL}，重新编译并注入 DLL",

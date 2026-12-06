@@ -13,8 +13,8 @@ LeaseDecision Illegal(const std::string& reason) {
 }
 
 LeaseDecision Busy(const std::string& client) {
-  const std::string holder = client.empty() ? "别人" : client;
-  return {false, "busy", "租约在 " + holder + " 手里", holder};
+  if (client.empty()) return {false, "busy", "租约被一次带着未登记租约号的写操作占着", "别人"};
+  return {false, "busy", "租约在 " + client + " 手里", client};
 }
 
 }  // namespace
@@ -30,8 +30,10 @@ LeaseDecision LeaseTable::Hold(const std::string& id, const std::string& client,
   std::lock_guard<std::mutex> lock(g_mu);
   Expire(now);
   if (id.empty()) return Illegal("lease 需要租约号");
-  if (held_ && held_->id != id) return Busy(held_->client);
-  if (!held_) {
+  // A lease adopted from a bare write has no owner to answer for it; a named
+  // hold (the gateway) takes over instead of being locked out by a stale id.
+  if (held_ && held_->id != id && !(held_->client.empty() && !client.empty())) return Busy(held_->client);
+  if (!held_ || held_->id != id) {
     storage_ = Held{id, client, IdleOf(idle_ms), now};
     held_ = &storage_;
     return Ok();

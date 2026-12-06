@@ -65,6 +65,14 @@ export function pickTarget(loaded, name) {
   return target;
 }
 
+/** Variables the agent's shell needs from this process. js-agent-runtime
+ *  passes only a small system allowlist unless they are named here. */
+const AGENT_ENV = ["CIV2AGENT_LEASE", "CIV2AGENT_GAMES_DIR", "CIV2AGENT_PYTHON"];
+
+export function agentEnv(env = process.env) {
+  return Object.fromEntries(AGENT_ENV.filter(key => env[key]).map(key => [key, env[key]]));
+}
+
 /** What this stretch of play is for, as context.md states it. */
 export function segmentGoal(context, untilTurn) {
   if (context.status === "setup")

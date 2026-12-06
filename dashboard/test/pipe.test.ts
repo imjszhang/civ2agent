@@ -132,6 +132,33 @@ test("a dropped pipe keeps the previous picture and marks it busy", async () => 
   }
 });
 
+test("a pipe that appears between two clients is reached, not reported as closed", async () => {
+  const name = pipeName();
+  const server = net.createServer(socket => {
+    socket.setEncoding("utf8");
+    socket.on("data", () => socket.end(`${JSON.stringify(hello())}\n`));
+  });
+  const opening = setTimeout(() => server.listen(name), 300);
+  try {
+    const reply = await pipeRequest({ op: "hello" }, { path: name, timeoutMs: 3000, connectMs: 2000 });
+    assert.equal(reply.ok, true);
+  } finally {
+    clearTimeout(opening);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("a game that closes after being seen drops the old picture", async () => {
+  const dll = await fakePipe(req => (req.op === "hello" ? hello() : snap(4, req.tiles === false ? [] : [tile(2)])));
+  const first = await readGame(dll.name, null, fresh, false, 50_000);
+  await dll.close();
+  assert.equal(first.view.connected, true);
+  const next = await readGame(dll.name, first.view, first.cursor, false, 51_000);
+  assert.equal(next.view.connected, false);
+  assert.equal(next.view.turn, null);
+  assert.match(next.view.reason, /没有开/);
+});
+
 test("a game that is not open is an empty picture", async () => {
   const read = await readGame(pipeName(), null, fresh, false);
   assert.equal(read.view.connected, false);

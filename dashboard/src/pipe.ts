@@ -8,6 +8,8 @@ export type PipeFailure = {
   ok: false;
   error: "not_connected" | "busy" | "timeout" | "cli_fault";
   reason: string;
+  /** The pipe name did not exist for the whole connect window: the game is not running. */
+  absent?: true;
 };
 export type PipeResult = PipeResponse | PipeFailure;
 
@@ -19,25 +21,34 @@ export type PipeRequestOptions = {
   timeoutMs?: number;
 };
 
+const RETRY_MS = 100;
+
 /**
  * One request, one connection. The DLL accepts a single client, so holding
- * the socket would block civ2ctl. ENOENT means the game is not running;
- * any other connect failure means another client holds the pipe.
+ * the socket would block civ2ctl. The DLL closes its one pipe instance before
+ * creating the next, so ENOENT between two clients is retried until connectMs;
+ * only then does it mean the game is not running. Any other connect failure
+ * means another client holds the pipe.
  */
 export function pipeRequest(payload: Record<string, unknown>, options: PipeRequestOptions = {}): Promise<PipeResult> {
   const path = options.path ?? DEFAULT_PIPE;
   const connectMs = options.connectMs ?? 2000;
   const timeoutMs = options.timeoutMs ?? 8000;
+  const started = Date.now();
   return new Promise(resolve => {
     let settled = false;
     let opened = false;
     let buf = "";
-    const socket = new net.Socket();
+    let socket = new net.Socket();
+    let retryTimer: NodeJS.Timeout | undefined;
+    let missing = false;
+    const absent: PipeFailure = { ok: false, error: "not_connected", reason: "游戏没有开", absent: true };
     const finish = (result: PipeResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(connectTimer);
       clearTimeout(timer);
+      clearTimeout(retryTimer);
       socket.destroy();
       resolve(result);
     };
@@ -47,7 +58,7 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
       reason: opened ? "管道没有在时限内回答" : "管道正被占用",
     }), timeoutMs);
     const connectTimer = setTimeout(() => {
-      if (!opened) finish({ ok: false, error: "busy", reason: "管道正被占用" });
+      if (!opened) finish(missing ? absent : { ok: false, error: "busy", reason: "管道正被占用" });
     }, connectMs);
     const take = () => {
       const nl = buf.indexOf("\n");
@@ -66,26 +77,43 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
         finish({ ok: false, error: "cli_fault", reason: "游戏返回的不是 JSON" });
       }
     };
-    socket.setEncoding("utf8");
-    socket.on("connect", () => {
-      opened = true;
-      clearTimeout(connectTimer);
-      socket.write(`${JSON.stringify(payload)}\n`);
-    });
-    socket.on("data", (chunk: string) => {
-      buf += chunk;
-      take();
-    });
-    socket.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "ENOENT") finish({ ok: false, error: "not_connected", reason: "游戏没有开" });
-      else finish({ ok: false, error: "busy", reason: "管道正被占用" });
-    });
-    socket.on("close", () => {
-      if (settled) return;
-      finish(opened
-        ? { ok: false, error: "not_connected", reason: "游戏没有响应就断开了连接" }
-        : { ok: false, error: "busy", reason: "管道正被占用" });
-    });
-    socket.connect(path);
+    const connect = () => {
+      missing = false;
+      socket.setEncoding("utf8");
+      socket.on("connect", () => {
+        opened = true;
+        clearTimeout(connectTimer);
+        socket.write(`${JSON.stringify(payload)}\n`);
+      });
+      socket.on("data", (chunk: string) => {
+        buf += chunk;
+        take();
+      });
+      socket.on("error", (err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") {
+          finish({ ok: false, error: "busy", reason: "管道正被占用" });
+          return;
+        }
+        missing = true;
+        if (Date.now() - started + RETRY_MS >= connectMs) {
+          finish(absent);
+          return;
+        }
+        retryTimer = setTimeout(() => {
+          if (settled) return;
+          socket.destroy();
+          socket = new net.Socket();
+          connect();
+        }, RETRY_MS);
+      });
+      socket.on("close", () => {
+        if (settled || missing) return;
+        finish(opened
+          ? { ok: false, error: "not_connected", reason: "游戏没有响应就断开了连接" }
+          : { ok: false, error: "busy", reason: "管道正被占用" });
+      });
+      socket.connect(path);
+    };
+    connect();
   });
 }

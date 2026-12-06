@@ -153,18 +153,23 @@ export function createRouter(deps: RouteDeps) {
       }
       const token = runs.token();
       runs.playing = `正在玩第 1/${total} 局，每局 ${turns} 回合`;
+      gate.pin(owned, true);
       deps.publish();
       const childEnv = sessionEnv(options.gamesDir, owned);
       void (async () => {
         let note = "";
-        for (let index = 1; index <= total && token === runs.token(); index += 1) {
-          const args = argsFor(index);
-          if (!Array.isArray(args)) { note = args.reason; break; }
-          runs.playing = `正在玩第 ${index}/${total} 局，每局 ${turns} 回合`;
-          deps.publish();
-          const code = await runs.runOnce(args, childEnv, token);
-          if (token !== runs.token()) return;
-          if (code !== 0) { note = `第 ${index} 局没有完成`; break; }
+        try {
+          for (let index = 1; index <= total && token === runs.token(); index += 1) {
+            const args = argsFor(index);
+            if (!Array.isArray(args)) { note = args.reason; break; }
+            runs.playing = `正在玩第 ${index}/${total} 局，每局 ${turns} 回合`;
+            deps.publish();
+            const code = await runs.runOnce(args, childEnv, token);
+            if (token !== runs.token()) return;
+            if (code !== 0) { note = `第 ${index} 局没有完成`; break; }
+          }
+        } finally {
+          gate.pin(owned, false);
         }
         if (token !== runs.token()) return;
         runs.playing = note;

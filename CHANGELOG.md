@@ -9,6 +9,14 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-06
+
+- The runner passes `CIV2AGENT_LEASE`, `CIV2AGENT_GAMES_DIR`, and `CIV2AGENT_PYTHON` into the agent. The dashboard token is not passed.
+- A lease stays pinned for the whole dashboard play run. The agent's own writes never touch the dashboard, so idle time was dropping the lease about ten minutes in.
+- A named `hold` takes over a lease the DLL adopted from a write that named no client. An unnamed holder is no longer reported as "别人".
+- The dashboard retries a missing pipe for the connect window. The DLL closes its one instance before opening the next, and that gap was shown as "游戏没有开" while the match was running. A pipe that stays missing clears the old picture.
+- The command line reports `timeout` when another client holds the pipe, and `not_connected` only when the pipe never appears. A busy pipe no longer starts a second game or looks like a protocol mismatch.
+
 ## [0.3.0] - 2026-12-06
 
 - The launcher takes the game directory only from `--game` or the `CIV2AGENT_GAME` environment variable. `python cli/civ2ctl.py config` prints the directory the command line resolved.

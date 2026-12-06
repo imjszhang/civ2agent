@@ -186,6 +186,29 @@ class ExitCodes(unittest.TestCase):
                 self.assertEqual(out[0]["error"], "not_connected")
                 self.assertFalse(out[0]["ok"])
 
+    @unittest.skipUnless(sys.platform == "win32", "named pipes")
+    def test_a_pipe_held_by_another_client_is_a_timeout_not_a_closed_game(self):
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateNamedPipeW.restype = wintypes.HANDLE
+        kernel.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR] + [wintypes.DWORD] * 6 + [wintypes.LPVOID]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        name = r"\\.\pipe\civ2agent-test-" + uuid.uuid4().hex
+        server = kernel.CreateNamedPipeW(name, 3, 0, 1, 1 << 16, 1 << 16, 0, None)  # one instance, like the DLL
+        holder = open(name, "r+b", buffering=0)
+        old = ctlpipe.PIPE
+        ctlpipe.PIPE = name
+        try:
+            held = ctlpipe.transact({"op": "hello"}, connect_s=0.3)
+            self.assertEqual(held["error"], "timeout")
+            self.assertEqual(ctlpipe.wait_ready(False, 0.6)["error"], "timeout")
+        finally:
+            ctlpipe.PIPE = old
+            holder.close()
+            kernel.CloseHandle(server)
+
     def test_tools_exits_0(self):
         code, out = run_cli(["tools"])
         self.assertEqual(code, 0)

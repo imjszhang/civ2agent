@@ -69,6 +69,23 @@ test("a mutation without a lease is rejected, and an idle lease can be claimed a
   assert.notEqual(second.lease, first.lease);
 });
 
+test("a lease pinned for a runner outlives the idle time until it is unpinned", () => {
+  let now = 0;
+  const gate = new Gate(500, () => now);
+  const held = gate.claim("观察页");
+  const lease = String(held.lease);
+  assert.equal(gate.pin("other", true), false);
+  assert.equal(gate.pin(lease, true), true);
+  now = 10_000;
+  assert.equal(gate.leaseId(), lease);
+  assert.equal(gate.claim("乙").ok, false);
+  assert.equal(gate.pin(lease, false), true);
+  now = 10_400;
+  assert.equal(gate.leaseId(), lease);
+  now = 10_600;
+  assert.equal(gate.leaseId(), null);
+});
+
 test("a read does not block a mutation", async () => {
   const gate = new Gate(60_000, () => 0);
   const held = gate.claim("甲");

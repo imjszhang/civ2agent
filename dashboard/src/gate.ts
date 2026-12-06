@@ -17,7 +17,7 @@ const LABELS: Record<string, string> = {
   close_game: "收尾",
 };
 
-type Holder = { lease: string; client: string; since: string; touched: number };
+type Holder = { lease: string; client: string; since: string; touched: number; pinned: boolean };
 type Current = { command: string; client: string; since: string };
 
 /** One writer at a time. A second mutation is rejected; it does not wait. */
@@ -49,7 +49,7 @@ export class Gate {
   }
 
   private expire(): void {
-    if (this.holder && !this.current && this.now() - this.holder.touched >= this.idleMs) {
+    if (this.holder && !this.holder.pinned && !this.current && this.now() - this.holder.touched >= this.idleMs) {
       this.holder = null;
       this.publishHolder();
     }
@@ -107,9 +107,20 @@ export class Gate {
     }
     const since = this.stamp();
     const lease = randomUUID();
-    this.holder = { lease, client: name, since, touched: this.now() };
+    this.holder = { lease, client: name, since, touched: this.now(), pinned: false };
     this.publishHolder();
     return { ok: true, lease, client: name, since };
+  }
+
+  /**
+   * Keep this lease while a runner plays with it. The runner's writes go to
+   * the game directly and never touch this gate, so idle time says nothing.
+   */
+  pin(lease: string, pinned: boolean): boolean {
+    if (!this.holder || this.holder.lease !== lease) return false;
+    this.holder.pinned = pinned;
+    this.holder.touched = this.now();
+    return true;
   }
 
   release(lease: string): CliResult {

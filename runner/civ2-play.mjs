@@ -9,7 +9,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { plan, probe, run } from "js-agent-runtime";
 import { loadDotenv } from "../dotenv.mjs";
-import { AGENT_ROOT, CLI, RUNNER_DIR, buildPrompt, describeEvent, lastJson, loadGuides, loadTargets, pickTarget, segmentGoal } from "./lib.mjs";
+import { AGENT_ROOT, CLI, RUNNER_DIR, agentEnv, buildPrompt, describeEvent, lastJson, loadGuides, loadTargets, pickTarget, segmentGoal } from "./lib.mjs";
 
 loadDotenv(path.join(AGENT_ROOT, ".env"));
 
@@ -76,7 +76,7 @@ async function playSegment(dir, target, untilTurn, number, signal) {
   });
   say(`segment ${number}: ${target.name} (${target.harness.adapter}) — ${goal}`);
   const result = await run(execution, {
-    signal, runDir: path.join(dir, "runs", `s${String(number).padStart(3, "0")}-${stamp}-${target.name}`),
+    signal, env: agentEnv(), runDir: path.join(dir, "runs", `s${String(number).padStart(3, "0")}-${stamp}-${target.name}`),
     onEvent: event => { const line = describeEvent(event); if (line) say(line); },
   });
   const after = session("context", dir, "--goal", goal);

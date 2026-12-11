@@ -135,9 +135,15 @@ class Files(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_autosave_prefix_is_two_bytes(self):
-        self.assertEqual(session.autosave_prefix("尤利乌斯·恺撒"), "尤")
         self.assertEqual(session.autosave_prefix("Hegemon"), "He")
         self.assertEqual(session.autosave_prefix(None), "")
+        # The game keeps the first two bytes of the system code page. GBK holds
+        # the character; a page that cannot encode it replaces those bytes.
+        prefix = session.autosave_prefix("尤利乌斯·恺撒")
+        if "尤".encode("mbcs", errors="replace") == "尤".encode("gbk"):
+            self.assertEqual(prefix, "尤")
+        else:
+            self.assertEqual(len(prefix.encode("mbcs", errors="replace")), 2)
 
     def test_backup_then_reconcile_puts_the_user_files_back(self):
         (self.game / "CIV2.DAT").write_bytes(b"prefs")

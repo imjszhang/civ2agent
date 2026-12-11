@@ -33,13 +33,14 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from civ2lib.config import active_session, games_dir
-from civ2lib.dialogs import game_running, load_game, quit_game, to_main_menu
+from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
 from civ2lib.pipe import exit_code, fail, transact
 from civ2lib.registry import (
     GUIDE_REGISTRY, PLAYBOOK, chosen_guide, chosen_rule, identity, load_guides, load_rules,
-    place_guide, place_rules, read_spec, rule_record, rule_state, use_rule, write_brief, write_rule_text,
+    place_guide, place_rules, read_spec, rule_record, rule_state, same_identity, use_rule, write_brief,
+    write_rule_text,
 )
-from civ2lib.saves import archive_strategy, backup, checkpoint, prune, reconcile
+from civ2lib.saves import archive_strategy, backup, checkpoint, note_game_over, prune, reconcile
 from civ2lib.screen import (
     NOTES_SEED, city_names, diplomacy_text, government_text, live_screen, rate_text,
     saved_screen_lines, screen_lines, year_text,
@@ -47,7 +48,7 @@ from civ2lib.screen import (
 from civ2lib.setup_flow import after_start, autosave_prefix, check_spec, drive_setup, ensure_menu, pick
 from civ2lib.store import (
     SessionError, append_jsonl, live_lock, load, lock_path, new_id, now, read_jsonl,
-    require_active, save, session_dir, take_lock, write_json,
+    require_active, save, session_dir, started, take_lock, write_json,
 )
 
 def cmd_new(args):
@@ -121,7 +122,7 @@ def setup(path):
         waiting = after_start(steps)
         who = identity()
         session.update(setup=steps, identity=who, prefix=autosave_prefix(who.get("leader")), status="active",
-                       exe_hash=transact({"op": "hello"}).get("exe_hash"), updated=now())
+                       exe_hash=transact({"op": "hello"}).get("exe_hash"), game_pid=game_pid(), updated=now())
         save(path, session)
     except Exception as exc:
         reason = exc.response.get("reason") if isinstance(exc, SessionError) else f"{type(exc).__name__}: {exc}"
@@ -147,8 +148,7 @@ def cmd_setup(args):
 
 
 def same_game(session):
-    who, want = identity(), session.get("identity") or {}
-    return all(who.get(k) == want.get(k) for k in ("civ", "leader", "human"))
+    return same_identity(identity(), session.get("identity") or {})
 
 
 def load_latest(path):
@@ -173,7 +173,8 @@ def cmd_resume(args):
     if session["status"] in ("setup", "starting", "failed"):
         raise SessionError("illegal", "这局还没开局成功；用 setup")
     if session["status"] == "ended":
-        raise SessionError("illegal", "这局已经结束")
+        reason = (session.get("end") or {}).get("reason")
+        raise SessionError("illegal", "这局已经结束" + (f"：{reason}" if reason else ""))
     active = live_lock()
     if active and Path(active["dir"]).resolve() != path:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
@@ -199,7 +200,8 @@ def cmd_resume(args):
         if not same_game(session):
             raise SessionError("game_fault", "读进来的不是这一局", identity=identity())
     state = transact({"op": "snapshot"}, connect_s=10)
-    session.update(turn=state.get("turn"), year=state.get("year"), updated=now())
+    session.update(turn=state.get("turn"), year=state.get("year"), game_pid=game_pid() or session.get("game_pid"),
+                   updated=now())
     save(path, session)
     return {"ok": True, "dir": str(path), "id": session["id"], "turn": state.get("turn"), "year": state.get("year"),
             "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
@@ -241,8 +243,10 @@ def cmd_close(args):
     result["files"] = reconcile(path, session, restore_dat=not args.keep_running)
     lock_path().unlink(missing_ok=True)
     # A game that never got going stays as it was, so setup can start it later.
-    started = session["status"] not in ("setup", "starting", "failed")
-    session.update(status=args.status if started else "failed", closed=now(), updated=now())
+    # One that is over stays ended.
+    got_going = session["status"] not in ("setup", "starting", "failed")
+    final = "ended" if session["status"] == "ended" else args.status if got_going else "failed"
+    session.update(status=final, closed=now(), updated=now())
     save(path, session)
     return result
 
@@ -285,6 +289,11 @@ def cmd_context(args):
     brief, and context.md with where the game stands and this stretch's goal."""
     path = session_dir(args.dir)
     session = load(path)
+    lock = active_session()
+    status = None
+    if lock and Path(lock["dir"]).resolve() == path and started(session) and session["status"] != "ended":
+        status = transact({"op": "hello"}, connect_s=2)
+        note_game_over(path, session, status)
     agent = path / "agent"
     agent.mkdir(exist_ok=True)
     if PLAYBOOK.is_file():
@@ -302,8 +311,10 @@ def cmd_context(args):
              f"- 最近的存档：{session.get('latest_save') or '-'}", ""]
     if session["status"] == "failed" and session.get("error"):
         lines[-1:-1] = [f"- 开局停在：{session['error']}"]
+    if session["status"] == "ended" and session.get("end"):
+        lines[-1:-1] = [f"- 结局：{session['end'].get('reason')}"]
     recent = read_jsonl(path / "turns.jsonl")[-8:]
-    shown = live_screen()
+    shown = live_screen(status)
     lines += screen_lines(shown) if shown else saved_screen_lines(recent[-1] if recent else None)
     if recent:
         lines += ["# 最近几回合", "",
@@ -386,9 +397,11 @@ def cmd_rule(args):
 
 
 def cmd_guides(_args):
+    """Registered guides whose markdown is on disk; only those can be chosen."""
     guides = load_guides()
     return {"ok": True, "guides": [
-        {"name": name, "title": item["title"], "file": item["file"]} for name, item in guides.items()
+        {"name": name, "title": item["title"], "file": item["file"]}
+        for name, item in guides.items() if item["path"].is_file()
     ]}
 
 

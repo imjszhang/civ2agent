@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -7,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { runCli } from "../src/cli.js";
 import { Gate, runMutation, whenIdle } from "../src/gate.js";
 import { listenLines } from "../src/lan.js";
-import { PAGE_COOKIE_MAX_AGE, bindAllowed, inputShape, mcpTools } from "../src/mcp.js";
+import { PAGE_COOKIE_MAX_AGE, bindAllowed, createMcpHandler, inputShape, mcpTools } from "../src/mcp.js";
 import { needsLease, toolDescription, visiblePlayTools, type CtlTool } from "../src/play.js";
 import { openGame, resolveGameDir } from "../src/session.js";
 import { startDashboard, type DashboardOptions } from "../src/server.js";
@@ -433,6 +435,73 @@ else console.log(JSON.stringify({ ok: true }));
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a write from another page, a foreign Host without a token, and a non-JSON body are refused", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ2-origin-"));
+  const script = path.join(dir, "fake.mjs");
+  await writeFile(script, `console.log(JSON.stringify({ ok: true, tools: [] }));\n`);
+  const dash = await startDashboard(options("127.0.0.1", "", script, dir));
+  try {
+    const host = new URL(dash.url).host;
+    const crossSite = await fetch(`${dash.url}/play`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://evil.example" },
+      body: JSON.stringify({ op: "claim", client: "坏人" }),
+    });
+    assert.equal(crossSite.status, 403);
+    assert.equal((await crossSite.json()).error, "forbidden");
+    const samePage = await fetch(`${dash.url}/play`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: `http://${host}` },
+      body: JSON.stringify({ op: "claim", client: "观察页" }),
+    });
+    assert.equal(samePage.status, 200);
+    const simple = await fetch(`${dash.url}/play`, { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ op: "release" }) });
+    assert.equal(simple.status, 415);
+    const rule = await fetch(`${dash.url}/rule`, { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" });
+    assert.equal(rule.status, 415);
+    const pack = await fetch(`${dash.url}/pack`, { method: "POST", headers: { "content-type": "text/plain" }, body: "PK" });
+    assert.equal(pack.status, 415);
+    assert.equal(await rawStatus(dash.url, "/tools", "rebound.example:4732"), 403);
+    assert.equal(await rawStatus(dash.url, "/tools", host), 200);
+  } finally {
+    await dash.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP sessions are capped and idle ones expire", async () => {
+  let now = 0;
+  const handler = createMcpHandler({
+    python: process.execPath, ctl: "", session: "", gamesDir: tmpdir(), gate: new Gate(60_000, () => 0),
+    playTools: fixture, readSnapshot: () => ({}) as never, onActivity: () => {}, gameDown: () => true,
+  }, "", { maxSessions: 2, idleMs: 1_000, now: () => now });
+  const server = createServer((req, res) => { void handler.handle(req, res); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    for (let i = 0; i < 3; i += 1) assert.equal((await post(url, {}, initialize())).status, 200);
+    assert.equal(handler.sessionCount(), 2);
+    now = 5_000;
+    assert.equal((await post(url, {}, initialize())).status, 200);
+    assert.equal(handler.sessionCount(), 1);
+  } finally {
+    await handler.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+function rawStatus(base: string, pathname: string, host: string): Promise<number> {
+  const target = new URL(pathname, base);
+  return new Promise((resolve, reject) => {
+    const req = request({ hostname: target.hostname, port: target.port, path: target.pathname, headers: { host } }, res => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 function options(host: string, token: string, script: string, gamesDir: string): DashboardOptions {
   return {

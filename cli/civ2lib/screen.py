@@ -70,10 +70,11 @@ def city_names(cities):
     return "、".join(f"{c.get('name') or '-'} {c.get('size') if c.get('size') is not None else '-'}" for c in cities)
 
 
-def live_screen():
+def live_screen(status=None):
     """The observation page's picture, without the explored map. None when the
-    game is not in a match; a failed read is not an error for context.md."""
-    status = call({"op": "hello"}, connect_s=2)
+    game is not in a match; a failed read is not an error for context.md.
+    status is a hello the caller already read."""
+    status = status or call({"op": "hello"}, connect_s=2)
     if not status.get("ok") or not status.get("in_game"):
         return None
     state = call({"op": "snapshot"}, connect_s=10)

@@ -1,5 +1,5 @@
 // Pure parts of the runner: targets, prompts and event lines. No processes.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { listAdapters, validateTarget } from "js-agent-runtime";
@@ -35,8 +35,13 @@ export function loadTargets(file) {
   return { default: raw.default ?? Object.keys(targets)[0], targets };
 }
 
-/** Optional guides from registry.json: { name: { title, file } }. The markdown sits beside that file. */
-export function loadGuides(file = path.join(RUNNER_DIR, "guides", "registry.json")) {
+/** Optional guides from registry.json: { name: { title, file } }. The markdown sits beside that file.
+ *  A missing local registry falls back to the example, as the Python side does. */
+export function loadGuides(file) {
+  if (file === undefined) {
+    const local = path.join(RUNNER_DIR, "guides", "registry.json");
+    file = existsSync(local) ? local : path.join(RUNNER_DIR, "guides", "registry.example.json");
+  }
   let raw;
   try {
     raw = JSON.parse(readFileSync(file, "utf8"));

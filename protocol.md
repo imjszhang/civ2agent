@@ -159,7 +159,10 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 - `modal_open`：有对话框，带 `dialog`。先 `respond`
 - `no_dialog`：没有可回答的对话框
 - `window_covered`：要点的位置被别的窗口挡住，没有点击
-- `session_policy`：游戏局进行中，这件事由 `civ2session.py` 负责（读档、离开游戏、存到别处）
+- `session_policy`：游戏局进行中，这件事由 `civ2session.py` 负责（读档、离开游戏、存到别处）；或这局已经开始，游戏却在主菜单或开局对话框上，`respond` 拒绝回答
+- `wrong_game`：`checkpoint` 时游戏里的不是这一局（文明、领袖、玩家、难度对不上，或回合比这局记下的早），没有存盘
+- `game_over`：这局的游戏已经离开对局回到主菜单（多半是文明被消灭），局已标成 `ended`，带 `end`
+- `forbidden`：观察页拒绝了请求（HTTP 403），见「局域网网关」
 - `game_fault`：游戏内部函数调用异常，游戏进程仍在
 - `cli_fault`：命令行自身出错
 
@@ -203,9 +206,11 @@ python civ2agent\cli\civ2session.py guides
 ```
 
 - `new --spec`：建目录，备份用户的文件，启动游戏，按 spec 回答开局对话框，进入第一回合。游戏开局时的消息（「在一开始」、初学者指导）按确定，内容记进 `session.json` 的 `setup`；第一个要做选择的对话框（如研究项）留给 agent，返回 `dialog`。spec 没写到、又要做选择的开局对话框返回 `modal_open`：用 `civ2ctl.py respond` 回答，再运行 `setup 目录` 接着开局。
-- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同一回合再运行什么也不存），在 `turns.jsonl` 记一行，第 1 回合和每第 10 回合在 `snapshots/` 存一份完整局面。只保留最近 10 回合和每第 10 回合的存档。
+- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同一回合再运行什么也不存），在 `turns.jsonl` 记一行，第 1 回合和每第 10 回合在 `snapshots/` 存一份完整局面。只保留最近 10 回合和每第 10 回合的存档。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
+- 局结束：`session.json` 记下游戏进程号 `game_pid`。这局已经开始后，同一个游戏进程不在对局里（回到主菜单）时，`checkpoint` 和 `context` 把局标成 `ended`，在 `end` 里记时间、回合、年份和原因，`checkpoint` 返回 `game_over`。进程号不同或认不出（游戏重开过）时只返回 `not_in_game`，不改状态。已经 `ended` 的局，`checkpoint` 和 `resume` 都拒绝，`close` 保留 `ended`。runner 读到 `ended` 就不再开下一段。
+- `respond`：这局已经开始（有身份、状态不是 `setup`、`starting`、`failed`），而游戏不在对局里时返回 `session_policy`，不回答主菜单和开局对话框，避免在别的局上点下去。开局阶段的 `respond` 照常。
 - `resume 目录`：启动游戏（已在运行且就是这局时直接接上），读这局最新的存档，核对文明、领袖是这一局。
-- `--guide`：可选。名字在 `runner/guides/registry.json` 注册，一项一个名字，带 `title` 和同目录下的一份 md（`file`）。现在是 `jin-yuan`（金元帝国，`jin-yuan.md`）和 `jin-yuan-rush`（金元帝国·神级快攻，`jin-yuan-rush.md`）。要加一份，把 md 放到这个目录并在注册表写上名字，不要把别的攻略或 docx 放进来。`guides` 列出已注册的。`context` 把全文写入 `agent/guide.md`。agent 一段开始时通读。不选则没有 `guide.md`。无论有没有攻略，每一回合都覆盖 `strategy.md`：长期、中期、短期目标各自写明做到第几回合；现在的回合还没过那个回合，而且目标对得上，就原样沿用；过了、做到了或对不上，才改那一个并写上新的回合。这一回合的做法按这些目标重写。有攻略时，对不上还包括和攻略对不上。违反 `rule.md` 里生效的法则也算对不上：写完策略后核对，不通过就改写再核对，通过后才下令。`resume --guide` 在读档之前记下攻略，可以给已经开的局加上或换上。未知名字直接拒绝。
+- `--guide`：可选。名字在 `runner/guides/registry.json` 注册，一项一个名字，带 `title` 和同目录下的一份 md（`file`）。现在是 `jin-yuan`（金元帝国，`jin-yuan.md`）和 `jin-yuan-rush`（金元帝国·神级快攻，`jin-yuan-rush.md`）。要加一份，把 md 放到这个目录并在注册表写上名字，不要把别的攻略或 docx 放进来。`guides` 列出已注册、且 md 在磁盘上的；没有本地 `registry.json` 时用 `registry.example.json`。`context` 把全文写入 `agent/guide.md`。agent 一段开始时通读。不选则没有 `guide.md`。无论有没有攻略，每一回合都覆盖 `strategy.md`：长期、中期、短期目标各自写明做到第几回合；现在的回合还没过那个回合，而且目标对得上，就原样沿用；过了、做到了或对不上，才改那一个并写上新的回合。这一回合的做法按这些目标重写。有攻略时，对不上还包括和攻略对不上。违反 `rule.md` 里生效的法则也算对不上：写完策略后核对，不通过就改写再核对，通过后才下令。`resume --guide` 在读档之前记下攻略，可以给已经开的局加上或换上。未知名字直接拒绝。
 - `close`：存盘点，离开并退出游戏，恢复用户的文件，解锁。`--status ended` 表示这局已经结束。
 - `status`、`list`：一局的 `session.json`、最近几回合和游戏状态；所有局的概要。
 
@@ -256,6 +261,10 @@ npm start
 `GET /tools` 返回当前注册的全部 MCP 工具。每一项有 `name`、`description`、`lease`（为 true 时要先 `claim`，把返回的租约放进参数）和 `input_schema`。`usage` 说明怎么在 `/mcp` 上调用。登录方式和页面一样：Bearer 或登录 cookie。`/mcp` 仍只认 Bearer。代打工具来自启动时读到的 `civ2ctl.py tools`；没读到时仍返回会话工具，并带 `warning`。
 
 页面和 `/events` 在设了令牌时要登录。`POST /login` 提交同一个令牌，成功后写 `HttpOnly`、`SameSite=Lax` 的 cookie，`Max-Age` 为 180 天，这台浏览器下次打开不用再输。`GET` 带查询参数 `token` 且与令牌一致时同样登录，并重定向到去掉该参数的地址。`GET /login` 是登录页。`POST /logout` 清掉 cookie。没有 cookie 也没有 Bearer 时，页面转到 `/login`，事件流和 `/play` 返回 401。`/mcp` 只认 Bearer，不认这枚 cookie。`app.js` 和 `app.css` 不含局面，不需要登录。
+
+所有路径先过两道检查，不通过返回 403 和 `forbidden`：没有令牌时，`Host` 必须是 `127.0.0.1`、`localhost` 或 `::1`（挡住 DNS 重绑定）；`GET`、`HEAD`、`OPTIONS` 以外的请求带了 `Origin` 时，它必须就是 `http://<Host>`（挡住别的网页发来的修改）。`POST /play`、`POST /rule` 的请求体必须是 `Content-Type: application/json`，`POST /pack` 必须是 `application/zip` 或 `application/octet-stream`，否则返回 415 和 `usage`。上传的包每一项解压时不能超过它声明的大小。MCP 会话最多 32 个，空闲 30 分钟的先关；满了再开新会话时关掉最久没用的那个。
+
+`GET /guides` 返回 `civ2session.py guides` 的结果，`GET /rules` 返回 `civ2session.py rules` 的结果。观察页的攻略下拉框从 `/guides` 填。
 
 观察页的主操作是开局：写下怎么开、可选攻略、局数（1 到 20）和每局回合（1 到 500），然后「开局并玩」。它在跑游戏的电脑上按这个次数启动 `civ2-play.mjs`，一局结束再开下一局。正在进行的局可以用「接着玩这一局」。`停下` 结束这次安排并交回租约。单步操作收在折叠里：回答当前对话框、结束回合、存盘、走一步、改产、设定税率。`via` 为 `mouse` 的对话框仍移动跑游戏这台电脑的鼠标，游戏窗口留在那块屏幕上。
 

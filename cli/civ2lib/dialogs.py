@@ -1,4 +1,5 @@
 """Dialogs, the real mouse, and the menu paths for save, load and quit."""
+import csv
 import ctypes
 import subprocess
 import time
@@ -261,13 +262,26 @@ def to_main_menu(timeout_s=60):
     return None
 
 
-def game_running():
+def game_pids():
+    """Process ids of the running civ2.exe, or None when tasklist cannot run."""
     try:
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq civ2.exe", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, errors="replace", timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    return "civ2.exe" in out.lower()
+    return [int(row[1]) for row in csv.reader(out.splitlines())
+            if len(row) > 1 and row[0].lower() == "civ2.exe" and row[1].isdigit()]
+
+
+def game_pid():
+    """The one civ2.exe process, or None when there is none, several, or no tasklist."""
+    pids = game_pids()
+    return pids[0] if pids and len(pids) == 1 else None
+
+
+def game_running():
+    pids = game_pids()
+    return None if pids is None else bool(pids)
 
 
 def quit_game(exit_program=False, connect_s=10.0):

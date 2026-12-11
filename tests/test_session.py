@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CLI = Path(__file__).resolve().parents[1] / "cli" / "civ2session.py"
 spec = importlib.util.spec_from_file_location("civ2session", CLI)
@@ -20,6 +21,8 @@ session = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(session)
 import civ2lib.config as matchconfig
 import civ2lib.pipe as matchpipe
+import civ2lib.registry as matchregistry
+import civ2lib.saves as matchsaves
 import civ2lib.screen as matchscreen
 
 
@@ -174,8 +177,19 @@ class Lifecycle(unittest.TestCase):
         os.environ["CIV2AGENT_GAMES_DIR"] = self.tmp.name
         self.pipe = matchpipe.PIPE
         matchpipe.PIPE = r"\\.\pipe\civ2agent-test-absent"  # a running game must not leak into these tests
+        self.guides = tempfile.TemporaryDirectory()
+        guides = Path(self.guides.name)
+        (guides / "jin-yuan.md").write_text("# 文明Ⅱ\n\n第六篇 无法无天\n", encoding="utf-8")
+        (guides / "registry.json").write_text(json.dumps({
+            "jin-yuan": {"title": "金元帝国", "file": "jin-yuan.md"},
+            "not-here": {"title": "没有文件", "file": "not-here.md"},
+        }, ensure_ascii=False), encoding="utf-8")
+        self.registry = mock.patch.object(matchregistry, "GUIDE_REGISTRY", guides / "registry.json")
+        self.registry.start()
 
     def tearDown(self):
+        self.registry.stop()
+        self.guides.cleanup()
         matchpipe.PIPE = self.pipe
         del os.environ["CIV2AGENT_GAMES_DIR"]
         self.tmp.cleanup()
@@ -365,9 +379,8 @@ class Lifecycle(unittest.TestCase):
     def test_guides_are_the_registry_and_only_those_files(self):
         code, out = run(["guides"])
         self.assertEqual(code, 0)
-        self.assertEqual(out["guides"][0]["name"], "jin-yuan")
-        self.assertTrue((session.GUIDE_REGISTRY.parent / "jin-yuan.md").is_file())
-        self.assertTrue((session.GUIDE_REGISTRY.parent / "registry.example.json").is_file())
+        self.assertEqual([item["name"] for item in out["guides"]], ["jin-yuan"])
+        self.assertTrue(matchregistry.GUIDE_EXAMPLE.is_file())
         regdir = Path(self.tmp.name) / "guides"
         regdir.mkdir()
         (regdir / "one.md").write_text("一份全文\n", encoding="utf-8")
@@ -420,6 +433,108 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(saved.read_text(encoding="utf-8"), text)
         (folder / "agent" / "strategy.md").write_text("没有回合号\n", encoding="utf-8")
         self.assertIsNone(session.archive_strategy(folder))
+
+
+class MatchIdentity(unittest.TestCase):
+    """checkpoint keeps only this match, and notices when its own game left it."""
+
+    IDENTITY = {"civ": "罗马人", "leader": "凯撒", "title": "独裁官", "human": 1, "difficulty": 5}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["CIV2AGENT_GAMES_DIR"] = self.tmp.name
+        self.folder = Path(self.tmp.name) / "match"
+        (self.folder / "saves").mkdir(parents=True)
+        (self.folder / "agent").mkdir()
+        (self.folder / "brief.md").write_text("# 罗马\n", encoding="utf-8")
+        record = {"id": "match", "title": "罗马", "status": "active", "identity": dict(self.IDENTITY),
+                  "redirected": True, "saves": [], "turn": 222, "year": 1792, "game_pid": 4242,
+                  "guide": None, "rule": None, "segments": 3}
+        (self.folder / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        session.take_lock(self.folder, record)
+
+    def tearDown(self):
+        del os.environ["CIV2AGENT_GAMES_DIR"]
+        self.tmp.cleanup()
+
+    def saved(self):
+        return json.loads((self.folder / "session.json").read_text(encoding="utf-8"))
+
+    def snapshot(self, turn, **civ):
+        who = {"name": "罗马人", "leader": "凯撒", "title": "国王"}
+        who.update(civ)
+        return {"ok": True, "in_game": True, "turn": turn, "year": 1794, "human": 1, "difficulty": 5,
+                "civ": who, "units": [], "cities": []}
+
+    def game(self, hello, snapshot=None, pid=4242):
+        def fake(payload, connect_s=10.0):
+            return hello if payload["op"] == "hello" else snapshot
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(matchsaves, "transact", fake))
+        stack.enter_context(mock.patch.object(session, "transact", fake))
+        stack.enter_context(mock.patch.object(matchscreen, "call", fake))
+        stack.enter_context(mock.patch.object(matchsaves, "game_pid", lambda: pid))
+        stack.enter_context(mock.patch.object(matchsaves, "save_game", lambda target, overwrite=False: {"ok": True}))
+        return stack
+
+    def test_another_match_in_the_game_is_not_saved(self):
+        new_game = self.snapshot(1, leader="尤利乌斯·恺撒")
+        new_game["difficulty"] = 0
+        with self.game({"ok": True, "in_game": True}, new_game):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"]), (1, "wrong_game"))
+        self.assertEqual(out["expected"]["difficulty"], 5)
+        self.assertFalse((self.folder / "turns.jsonl").exists())
+        self.assertEqual(self.saved()["turn"], 222)
+
+    def test_an_earlier_turn_is_not_saved(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(1)):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"], out["expected_turn"]), (1, "wrong_game", 222))
+
+    def test_this_match_is_saved_with_its_game_process(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223), pid=5150):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["turn"], out["saved"]), (0, 223, "T0223.SAV"))
+        saved = self.saved()
+        self.assertEqual((saved["turn"], saved["game_pid"]), (223, 5150))
+
+    def test_the_game_leaving_the_match_ends_it(self):
+        with self.game({"ok": True, "in_game": False}):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"]), (1, "game_over"))
+        saved = self.saved()
+        self.assertEqual((saved["status"], saved["end"]["turn"]), ("ended", 222))
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
+            code, out = run(["checkpoint"])
+        self.assertEqual(out["error"], "game_over")
+        with mock.patch.object(session, "game_running", lambda: False):
+            code, out = run(["close"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.saved()["status"], "ended")
+        self.assertIsNone(matchconfig.active_session())
+        code, out = run(["resume", str(self.folder)])
+        self.assertEqual(out["error"], "illegal")
+        self.assertIn("回到了主菜单", out["reason"])
+
+    def test_a_restarted_game_does_not_end_the_match(self):
+        with self.game({"ok": True, "in_game": False}, pid=5150):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"]), (1, "not_in_game"))
+        self.assertEqual(self.saved()["status"], "active")
+        record = self.saved()
+        del record["game_pid"]
+        (self.folder / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        with self.game({"ok": True, "in_game": False}):
+            code, out = run(["checkpoint"])
+        self.assertEqual(out["error"], "not_in_game")
+
+    def test_context_ends_a_match_its_game_left(self):
+        with self.game({"ok": True, "in_game": False}):
+            code, out = run(["context", str(self.folder), "--goal", "接着玩"])
+        self.assertEqual((code, out["status"]), (0, "ended"))
+        self.assertIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { packGame, unpackGame, zipFiles } from "../src/pack.js";
+import { packGame, unpackGame, unzipFiles, zipFiles } from "../src/pack.js";
+
+test("an entry that inflates past its declared size is refused before it is held", () => {
+  const zip = zipFiles([{ name: "session.json", data: Buffer.alloc(4 * 1024 * 1024) }]);
+  const central = zip.readUInt32LE(zip.length - 22 + 16);
+  zip.writeUInt32LE(10, central + 24);
+  assert.throws(() => unzipFiles(zip), /校验失败/);
+});
 
 test("a pack round-trips a game and leaves the user's backup out", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "civ2-pack-"));

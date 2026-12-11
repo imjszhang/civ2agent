@@ -26,11 +26,16 @@ test("the example has a target for every built-in harness", () => {
   assert.throws(() => pickTarget(loaded, "gemini"), /No target gemini/u);
 });
 
-test("the guide registry names the two markdown files", () => {
-  const guides = loadGuides();
-  assert.deepEqual(Object.keys(guides), ["jin-yuan", "jin-yuan-rush"]);
-  assert.equal(guides["jin-yuan"].file, "jin-yuan.md");
-  assert.equal(guides["jin-yuan-rush"].file, "jin-yuan-rush.md");
+test("a guide registry names markdown files beside it", () => {
+  assert.equal(typeof loadGuides(), "object");
+  const good = targetsFile({ one: { title: "一份", file: "one.md" }, two: { title: "两份", file: "two.md" } });
+  try {
+    const guides = loadGuides(good.file);
+    assert.deepEqual(Object.keys(guides), ["one", "two"]);
+    assert.equal(guides.two.file, "two.md");
+  } finally {
+    good.done();
+  }
   const { file, done } = targetsFile({ side: { title: "旁", file: "../rule.md" } });
   try {
     assert.throws(() => loadGuides(file), /markdown file/u);

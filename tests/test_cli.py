@@ -14,11 +14,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CLI = Path(__file__).resolve().parents[1] / "cli" / "civ2ctl.py"
 spec = importlib.util.spec_from_file_location("civ2ctl", CLI)
 civ2ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(civ2ctl)
+import civ2lib.commands as ctlcommands
 import civ2lib.config as ctlconfig
 import civ2lib.pipe as ctlpipe
 
@@ -256,6 +258,34 @@ class Sessions(unittest.TestCase):
     def test_saves_stay_in_the_session(self):
         code, out = run_cli(["save-game", "--file", os.path.join(self.games.name, "elsewhere.SAV")])
         self.assertEqual((code, out[0]["error"]), (1, "session_policy"))
+
+    def test_respond_outside_a_started_match_is_refused(self):
+        record = {"id": self.session.name, "status": "failed", "identity": None}
+        (self.session / "session.json").write_text(json.dumps(record), encoding="utf-8")
+        answered = []
+
+        def answer(req, connect_s=10.0):
+            answered.append(req)
+            return {"ok": True}
+
+        def no_screen(payload, connect_s=10.0):
+            raise AssertionError("a match still being set up answers its start dialogs")
+
+        with mock.patch.object(ctlcommands, "choose", answer), mock.patch.object(ctlcommands, "transact", no_screen):
+            code, out = run_cli(["respond", "--option", "0"])
+        self.assertEqual((code, len(answered)), (0, 1))
+        record.update(status="active", identity={"civ": "罗马人", "leader": "凯撒", "human": 1, "difficulty": 5})
+        (self.session / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        menu = {"title": "文明 II 多人游戏黄金版", "options": [{"index": 0, "text": "开始新游戏"}]}
+        screens = iter([{"ok": True, "in_game": False, "dialog": menu}, {"ok": True, "in_game": True, "dialog": None}])
+        with mock.patch.object(ctlcommands, "choose", answer), \
+                mock.patch.object(ctlcommands, "transact", lambda payload, connect_s=10.0: next(screens)):
+            code, out = run_cli(["respond", "--option", "0"])
+            self.assertEqual((code, out[0]["error"]), (1, "session_policy"))
+            self.assertIn("文明 II 多人游戏黄金版", out[0]["reason"])
+            self.assertEqual(len(answered), 1)
+            code, out = run_cli(["respond", "--option", "0"])
+        self.assertEqual((code, len(answered)), (0, 2))
 
     def test_calls_are_logged_with_state_in_outline(self):
         run_cli(["--timeout", "0.2", "state"])

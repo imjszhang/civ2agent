@@ -106,6 +106,10 @@ async function playSession(dir, signal) {
       const { record, context } = await playSegment(dir, target, goalTurn, number, signal);
       segments.push(record);
       if (record.status !== "completed" || ["setup", "failed"].includes(context.status)) break;
+      if (context.status === "ended") {
+        say("the game is over; stopping");
+        break;
+      }
       if (start !== null && context.turn === record.turn_before) {
         say("the agent ended without advancing a turn; stopping");
         break;

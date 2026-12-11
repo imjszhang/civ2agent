@@ -224,11 +224,24 @@ def read_spec(text):
         raise SessionError("usage", f"spec 不是合法 JSON：{exc}")
 
 
+# The title changes with the government, so it does not tell two games apart.
+IDENTITY_KEYS = ("civ", "leader", "human", "difficulty")
+
+
+def identity_of(state):
+    civ = state.get("civ") or {}
+    return {"civ": civ.get("name"), "leader": civ.get("leader"), "title": civ.get("title"),
+            "human": state.get("human"), "difficulty": state.get("difficulty")}
+
+
 def identity():
     state = transact({"op": "snapshot"}, connect_s=10)
     if not state.get("in_game"):
         raise SessionError("not_in_game", "不在对局中", state=state)
-    civ = state.get("civ") or {}
-    return {"civ": civ.get("name"), "leader": civ.get("leader"), "title": civ.get("title"),
-            "human": state.get("human"), "difficulty": state.get("difficulty")}
+    return identity_of(state)
+
+
+def same_identity(who, want):
+    """A key the session never recorded is not compared."""
+    return all(who.get(k) == want.get(k) for k in IDENTITY_KEYS if want.get(k) is not None)
 

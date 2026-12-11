@@ -70,6 +70,11 @@ def save(path, session):
     write_json(path / "session.json", session)
 
 
+def started(session):
+    """The match got going: its identity is known and setup is behind it."""
+    return bool(session.get("identity")) and session.get("status") not in ("setup", "starting", "failed")
+
+
 def lock_path():
     return games_dir() / ".active"
 

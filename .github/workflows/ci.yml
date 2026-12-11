@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            runner/package-lock.json
+            dashboard/package-lock.json
+
+      - name: Python tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Runner tests
+        working-directory: runner
+        run: |
+          npm ci
+          npm test
+
+      - name: Dashboard tests
+        working-directory: dashboard
+        run: |
+          npm ci
+          npx tsc --noEmit -p .
+          npm test
+
+      - name: Build (MSVC, Win32)
+        run: |
+          cmake -S . -B build -A Win32
+          cmake --build build --config Release
+
+      - name: C++ tests
+        run: ctest --test-dir build -C Release --output-on-failure

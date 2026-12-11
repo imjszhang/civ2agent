@@ -115,7 +115,12 @@ export function unzipFiles(zip: Buffer): Entry[] {
     const localExtra = zip.readUInt16LE(localAt + 28);
     const dataAt = localAt + 30 + localName + localExtra;
     const compressed = zip.subarray(dataAt, dataAt + compSize);
-    const data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed);
+    let data: Buffer;
+    try {
+      data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, { maxOutputLength: Math.max(1, size) });
+    } catch {
+      throw new Error(`${name} 校验失败`);
+    }
     if (data.length !== size || crc32(data) !== crc) throw new Error(`${name} 校验失败`);
     files.push({ name, data });
   }

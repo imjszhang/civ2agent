@@ -4,10 +4,13 @@ import re
 import shutil
 from pathlib import Path
 
-from civ2lib.dialogs import current_dialog, load_game, save_game
+from civ2lib.dialogs import current_dialog, game_pid, load_game, save_game
 from civ2lib.pipe import transact
+from civ2lib.registry import IDENTITY_KEYS, identity_of, same_identity
 from civ2lib.setup_flow import game_root
-from civ2lib.store import SessionError, append_jsonl, load, now, read_jsonl, require_active, save, sha256, write_json
+from civ2lib.store import (
+    SessionError, append_jsonl, load, now, read_jsonl, require_active, save, sha256, started, write_json,
+)
 
 DAT_FILES = ("CIV2.DAT", "HALLFAME.DAT")
 KEEP_RECENT = 10  # turn saves kept besides every tenth turn
@@ -107,16 +110,60 @@ def archive_strategy(path):
     return name
 
 
+def ended_error(session):
+    end = session.get("end") or {}
+    return SessionError("game_over", "这局已经结束：" + (end.get("reason") or "状态是 ended"), end=end,
+                        next="不要在游戏里开新局或读档；在 notes.md 写下结局，然后停下")
+
+
+def note_game_over(path, session, status):
+    """A started match whose own game process left it (the main menu after the
+    civilization is destroyed) is over, and is marked ended. A restarted game
+    is not: its process differs, and resume reads the match back. Returns the
+    end record, or None."""
+    if not status.get("ok") or status.get("in_game") is not False or not started(session):
+        return None
+    if session.get("status") == "ended":
+        return session.get("end")
+    pid = session.get("game_pid")
+    if not pid or game_pid() != pid:
+        return None
+    end = {"time": now(), "turn": session.get("turn"), "year": session.get("year"),
+           "reason": "游戏离开了这一局，回到了主菜单（多半是文明已被消灭）"}
+    session.update(status="ended", end=end, updated=now())
+    save(path, session)
+    return end
+
+
+def check_same_game(session, state):
+    """The match in memory is this one, and not behind the turn already kept."""
+    want = session.get("identity") or {}
+    who = identity_of(state)
+    if want and not same_identity(who, want):
+        raise SessionError("wrong_game", "游戏里的对局不是这一局（文明、领袖或难度对不上），这一回合不存",
+                           identity=who, expected={k: want.get(k) for k in IDENTITY_KEYS})
+    turn, last = state.get("turn"), session.get("turn")
+    if isinstance(turn, int) and isinstance(last, int) and turn < last:
+        raise SessionError("wrong_game", f"游戏里是第 {turn} 回合，这局已经存到第 {last} 回合："
+                           "多半是另一局或更早的存档，这一回合不存", turn=turn, expected_turn=last)
+
+
 def checkpoint(path=None, session=None):
     """Save this turn into saves/ through the game's menu, one line in
     turns.jsonl, a snapshot every tenth turn. The first time, the save is also
-    loaded back: the game then writes its own autosaves into saves/ too."""
+    loaded back: the game then writes its own autosaves into saves/ too.
+    Refused when the game holds another match or an earlier turn; a match its
+    own game process left is marked ended."""
     if path is None:
         path, session = require_active()
+    if session.get("status") == "ended":
+        raise ended_error(session)
     status = transact({"op": "hello"}, connect_s=5)
     if not status.get("ok"):
         raise SessionError(status.get("error", "not_connected"), status.get("reason", "连不上游戏"), status=status)
     if not status.get("in_game"):
+        if note_game_over(path, session, status):
+            raise ended_error(session)
         raise SessionError("not_in_game", "游戏不在对局中", status=status)
     if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
         raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
@@ -124,6 +171,7 @@ def checkpoint(path=None, session=None):
     state = transact({"op": "snapshot"}, connect_s=10)
     if not state.get("in_game"):
         raise SessionError("not_in_game", "读不到局面", state=state)
+    check_same_game(session, state)
     turn = state["turn"]
     result = {"ok": True, "turn": turn, "year": state.get("year"), "strategy": archive_strategy(path)}
     if not session.get("redirected"):
@@ -155,7 +203,8 @@ def checkpoint(path=None, session=None):
         snap.parent.mkdir(exist_ok=True)
         write_json(snap, state)
     result["pruned"] = prune(path, session)
-    session.update(turn=turn, year=state.get("year"), latest_save=target.name, updated=now())
+    session.update(turn=turn, year=state.get("year"), latest_save=target.name,
+                   game_pid=game_pid() or session.get("game_pid"), updated=now())
     save(path, session)
     return result
 

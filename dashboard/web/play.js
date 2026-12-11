@@ -139,6 +139,20 @@ for (const [id, tool, fields] of [
 }
 play({}).then(() => renderHold());
 
+async function loadGuides() {
+  const select = document.querySelector("#play-run select[name=guide]");
+  try {
+    const listed = await (await fetch("/guides")).json();
+    for (const guide of listed.guides || []) {
+      const option = document.createElement("option");
+      option.value = guide.name;
+      option.textContent = guide.title || guide.name;
+      select.append(option);
+    }
+  } catch { /* the page still runs without a guide */ }
+}
+loadGuides();
+
 
 loadRules();
 export { play, act, renderHold, renderPlayMode, renderPlayDialog };

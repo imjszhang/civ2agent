@@ -364,7 +364,13 @@ export function createMcpServer(deps: McpDeps): McpServer {
   return mcp;
 }
 
-type Session = { transport: StreamableHTTPServerTransport };
+type Session = { transport: StreamableHTTPServerTransport; seen: number };
+
+/** A client that leaves without DELETE keeps its session; these bound how many stay. */
+export const MCP_SESSION_LIMIT = 32;
+export const MCP_SESSION_IDLE_MS = 30 * 60_000;
+
+export type McpHandlerLimits = { maxSessions?: number; idleMs?: number; now?: () => number };
 
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
@@ -401,8 +407,28 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 }
 
 /** Streamable HTTP at /mcp. One MCP session per client; the game lease is separate. */
-export function createMcpHandler(deps: McpDeps, token: string) {
+export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandlerLimits = {}) {
   const sessions = new Map<string, Session>();
+  const maxSessions = limits.maxSessions ?? MCP_SESSION_LIMIT;
+  const idleMs = limits.idleMs ?? MCP_SESSION_IDLE_MS;
+  const now = limits.now ?? Date.now;
+
+  async function drop(id: string) {
+    const item = sessions.get(id);
+    sessions.delete(id);
+    await item?.transport.close().catch(() => undefined);
+  }
+
+  /** Before a new session: idle ones go, then the least recently used while full. */
+  async function makeRoom() {
+    const at = now();
+    for (const [id, item] of [...sessions]) if (at - item.seen > idleMs) await drop(id);
+    while (sessions.size >= maxSessions) {
+      const oldest = [...sessions].sort((a, b) => a[1].seen - b[1].seen)[0];
+      if (!oldest) break;
+      await drop(oldest[0]);
+    }
+  }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (!bearerOk(header(req, "authorization"), token)) {
@@ -421,6 +447,7 @@ export function createMcpHandler(deps: McpDeps, token: string) {
           sendJson(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
           return;
         }
+        found.seen = now();
         const body = req.method === "POST" ? await readBody(req) : undefined;
         await found.transport.handleRequest(req, res, body);
         return;
@@ -430,9 +457,10 @@ export function createMcpHandler(deps: McpDeps, token: string) {
         return;
       }
       const body = await readBody(req);
+      await makeRoom();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: id => { sessions.set(id, { transport }); },
+        onsessioninitialized: id => { sessions.set(id, { transport, seen: now() }); },
       });
       transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
       const mcp = createMcpServer(deps);
@@ -449,5 +477,5 @@ export function createMcpHandler(deps: McpDeps, token: string) {
     sessions.clear();
   }
 
-  return { handle, close };
+  return { handle, close, sessionCount: () => sessions.size };
 }

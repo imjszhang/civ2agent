@@ -6,6 +6,7 @@ import { runCli, type CliResult } from "./cli.js";
 import { FILE_TYPES, count, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
 import { Gate, runMutation } from "./gate.js";
 import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
+import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
 import { readRecord } from "./record.js";
@@ -55,6 +56,10 @@ export function createRouter(deps: RouteDeps) {
     }
     if (req.method !== "POST") {
       sendJson(res, 405, { ok: false, error: "usage", reason: "用 POST" });
+      return;
+    }
+    if (!contentTypeIs(req, "application/json")) {
+      sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/json" });
       return;
     }
     let body: Record<string, unknown>;
@@ -197,6 +202,10 @@ export function createRouter(deps: RouteDeps) {
   }
 
   async function handleGameRule(req: IncomingMessage, res: ServerResponse, url: URL) {
+    if (req.method === "POST" && !contentTypeIs(req, "application/json")) {
+      sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/json" });
+      return;
+    }
     const active = await readActive(options.gamesDir);
     if (!active) {
       sendJson(res, 400, { ok: false, error: "usage", reason: "没有正在进行的局" });
@@ -378,6 +387,10 @@ export function createRouter(deps: RouteDeps) {
       test: (url, req) => url.pathname === "/pack" && req.method === "POST",
       run: async (req, res) => {
         if (deny(req, res, false)) return;
+        if (!contentTypeIs(req, "application/zip", "application/octet-stream")) {
+          sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/zip" });
+          return;
+        }
         try {
           const body = await readBytes(req, PACK_LIMIT);
           const active = await readActive(options.gamesDir);
@@ -397,12 +410,25 @@ export function createRouter(deps: RouteDeps) {
       },
     },
     {
+      test: (url, req) => url.pathname === "/guides" && req.method === "GET",
+      run: async (req, res) => {
+        if (deny(req, res, false)) return;
+        const listed = await runSession(options.python, options.session, options.gamesDir, ["guides"], 8000, gate.leaseId());
+        sendJson(res, listed.ok === true ? 200 : 400, listed);
+      },
+    },
+    {
       test: url => url.pathname === "/rule",
       run: async (req, res, url) => { if (!deny(req, res, false)) await handleGameRule(req, res, url); },
     },
   ];
 
   return async function route(req: IncomingMessage, res: ServerResponse) {
+    const refused = refusedOrigin(req, options.token);
+    if (refused) {
+      sendJson(res, 403, { ok: false, error: "forbidden", reason: refused });
+      return;
+    }
     const url = new URL(req.url ?? "/", `http://${options.host}`);
     for (const entry of table) {
       if (entry.test(url, req)) { await entry.run(req, res, url); return; }

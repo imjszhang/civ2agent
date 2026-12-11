@@ -9,6 +9,14 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+- `checkpoint` checks that the game is this match before saving: the same civ, leader, human player and difficulty, and a turn no earlier than the one recorded. Otherwise it returns `wrong_game` and writes nothing.
+- A match records its game process. When that process leaves the match for the main menu, `checkpoint` and `context` mark the match `ended` with the reason. `checkpoint` then returns `game_over`, `resume` refuses the match, and the runner stops starting segments. A restarted game only gets `not_in_game`.
+- Once a match has started, `respond` refuses the main menu and the start dialogs with `session_policy`. A run of `respond` no longer starts a new game over a lost one.
+- The dashboard refuses, with 403 `forbidden`, a write whose `Origin` is another page, and any request whose `Host` is not loopback when there is no token. `/play`, `/rule` and `/pack` POSTs need a JSON or zip `Content-Type` (415 otherwise).
+- An uploaded pack entry cannot inflate past its declared size. At most 32 MCP sessions stay open; one idle for 30 minutes is closed, and the least recently used goes when the limit is reached.
+- `GET /guides` lists the guides whose markdown is on disk, and the page fills its guide list from it. `guides` and the runner fall back to `registry.example.json` when there is no local registry.
+- Tests use temporary guides instead of the local ones. GitHub Actions runs the Python, runner and dashboard tests and the Win32 MSVC build with `ctest`.
+
 ## [0.3.1] - 2026-12-06
 
 - The runner passes `CIV2AGENT_LEASE`, `CIV2AGENT_GAMES_DIR`, and `CIV2AGENT_PYTHON` into the agent. The dashboard token is not passed.

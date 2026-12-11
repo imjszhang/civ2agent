@@ -11,6 +11,7 @@ from civ2lib.dialogs import (
     choose, load_game, quit_game, save_game,
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
+from civ2lib.store import started
 
 class UsageError(Exception):
     pass
@@ -112,6 +113,28 @@ def session_guard(action):
         return None
     return fail("session_policy",
                 f"游戏局 {session.get('id')} 正在进行，{action} 由 civ2session.py 管理，agent 不能自己做")
+
+
+def respond_guard(connect_s):
+    """Once the match got going, a dialog outside it (the main menu, the start
+    dialogs, loading a save) only leads to another game."""
+    lock = active_session()
+    if not lock:
+        return None
+    try:
+        session = json.loads((Path(lock["dir"]) / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not started(session):
+        return None
+    screen = transact({"op": "menu"}, connect_s=connect_s)
+    if not screen.get("ok") or screen.get("in_game") is not False:
+        return None
+    title = (screen.get("dialog") or {}).get("title") or "游戏菜单"
+    return fail("session_policy",
+                f"游戏局 {session.get('id')} 已经开局，但游戏现在不在这一局里（屏幕上是「{title}」），"
+                "在这里回答只会开新游戏或读别的存档。运行 civ2session.py checkpoint 记下这局的结局，然后停下",
+                dialog=screen.get("dialog"))
 
 
 def local_save(args, connect_s):
@@ -385,7 +408,7 @@ def run(command, args, connect_s):
         return command.local(args, connect_s)
     req = command.build(command, args)
     if command.answers_dialog:
-        response = choose(req, connect_s=connect_s)
+        response = respond_guard(connect_s) or choose(req, connect_s=connect_s)
     else:
         response = transact(req, connect_s=connect_s)
     if command.after:

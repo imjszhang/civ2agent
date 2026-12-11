@@ -27,7 +27,12 @@ int main() {
   Expect(ContainsCjk("罗马"), "a character in the cjk block is cjk");
   std::string game;
   Expect(ToGameText("ABC", game) && game == "ABC", "ascii survives the code page");
-  Expect(ToGameText("罗马", game) && !game.empty(), "chinese has a code page form");
+  // The game uses the system code page. GBK keeps the character; a page that
+  // cannot hold it must refuse rather than substitute.
+  if (ToGameText("罗马", game))
+    Expect(!game.empty(), "chinese has a code page form");
+  else
+    Expect(game.empty(), "a code page without chinese refuses it");
   Expect(!ToGameText("\xff", game), "invalid utf-8 is refused");
   Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
   Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");

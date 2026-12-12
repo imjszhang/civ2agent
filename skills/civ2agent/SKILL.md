@@ -1,9 +1,9 @@
 ---
 name: civ2agent
-description: 通过 civ2agent MCP 或游戏主机上的 CLI 观战、操作、接续和复盘已有的《文明 II》游戏，管理对局笔记与策略。仅在用户请求实际连接游戏或读取对局数据时使用。
+description: 通过 civ2agent MCP 观战、操作、接续和复盘已有的《文明 II》游戏，管理对局笔记与策略。仅在用户请求实际连接游戏或读取对局数据时使用。
 ---
 
-先在已配置的 MCP 服务里找 server_info，调用它和 read_game，按工具 schema 确认可用能力。没有连接或需要本机 CLI 时读 [连接与操作](references/play.md)。不依赖当前项目目录。
+先在已配置的 MCP 服务里找 server_info，调用它和 read_game，按工具 schema 确认可用能力。没有连接时读 [连接与操作](references/play.md)，说明缺口后停止，不要改用主机命令行。不依赖当前项目目录。
 
 - 只观战或复盘时用 list_games、read_game、get_context、read_record，不领操作权。
 - 领取前若 source 为 page 或他人持有，先保持只读，等待交回。按实际回合差计数，自动换回合后重新检查目标，避免重复结束回合。

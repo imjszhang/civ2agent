@@ -21,3 +21,8 @@ runner/guides/registry.json
 runner/rules/registry.json
 runner/rules/*.md
 !runner/rules/basic.md
+
+# Atlas production bundle and browser test output
+dashboard/dist/
+dashboard/test-results/
+dashboard/playwright-report/

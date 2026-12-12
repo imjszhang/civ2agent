@@ -7,8 +7,8 @@ export const FILE_TYPES: Record<string, string> = {
 };
 
 export function count(value: unknown, max: number): number | null {
-  if (value === undefined) return null;
-  const n = typeof value === "number" ? value : Number(value);
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/u.test(value))) return null;
+  const n = Number(value);
   if (!Number.isInteger(n) || n < 1 || n > max) return null;
   return n;
 }
@@ -62,14 +62,21 @@ export function loginPage(wrong: boolean): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>civ2agent 登录</title>
-<link rel="stylesheet" href="app.css">
+<style>
+*{box-sizing:border-box}body{margin:0;display:grid;min-height:100vh;place-content:center;background:radial-gradient(ellipse at 36% 24%,#23565b,#0a252b 75%);font:15px/1.7 system-ui,sans-serif;color:#123338}
+main{width:min(90vw,410px);background:#f8f4e9;border-top:4px solid #d9b476;padding:36px;border-radius:7px;box-shadow:0 16px 40px #001d2344}
+h1{font:700 27px Georgia,serif;margin:0}h2{font:700 24px "Songti SC",SimSun,serif;margin:24px 0 12px}p{color:#5c6e69;font-size:14px}
+input,button{display:block;width:100%;padding:12px;border-radius:5px;font:inherit;border:1px solid #c9bea3;background:#fffdf7;margin-top:6px}
+button{cursor:pointer;margin-top:22px;background:#183e42;color:#fff6df;border:0}button:hover{background:#116e65}input:focus{outline:2px solid #bb8c43}
+</style>
 </head>
 <body>
-<header><h1>civ2agent</h1></header>
 <main>
+<h1>civ2agent</h1>
+<h2>登录文明观测台</h2>
 <form method="post" action="/login" class="panel">
-<p>${wrong ? "口令不对。" : "输入一次令牌，或在网址上带 ?token=。这台浏览器会记住，下次打开直接进入。"}</p>
-<label>令牌 <input type="password" name="token" autofocus></label>
+<p>${wrong ? "口令不对。" : "输入游戏主机设置的访问令牌。这台浏览器将在 180 天内保持登录。"}</p>
+<label>令牌 <input type="password" name="token" autocomplete="current-password" required autofocus></label>
 <button type="submit">进入</button>
 </form>
 </main>

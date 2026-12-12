@@ -1,12 +1,19 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
+import { parseUsage } from "./project.js";
+
 import type { CliResult } from "./cli.js";
 import { openGame } from "./session.js";
 
 const PARTS = ["index", "turns", "notes", "strategy", "snapshot", "runs", "run", "log", "brief", "rule"] as const;
 type Part = typeof PARTS[number];
 
+const decompress = promisify(gunzip);
 const TEXT_CAP = 60_000;
+const TURN_PAGE_SIZE = 200;
 
 export type RecordQuery = {
   id: string;
@@ -15,6 +22,7 @@ export type RecordQuery = {
   run?: string;
   offset?: number;
   limit?: number;
+  version?: number;
 };
 
 function usage(reason: string): CliResult {
@@ -38,15 +46,28 @@ async function readText(file: string): Promise<string | null> {
   }
 }
 
+function lines(text: string | null) {
+  return text ? text.split(/\r?\n/u).filter(line => line.trim()) : [];
+}
+
+function parseLine(line: string): unknown {
+  try { return JSON.parse(line); }
+  catch { return { raw: line.slice(0, 200) }; }
+}
+
 function jsonLines(text: string | null): unknown[] {
-  if (!text) return [];
-  const rows: unknown[] = [];
-  for (const line of text.split(/\r?\n/u)) {
-    if (!line.trim()) continue;
-    try { rows.push(JSON.parse(line) as unknown); }
-    catch { rows.push({ raw: line.slice(0, 200) }); }
+  return lines(text).map(parseLine);
+}
+
+// Identical pages survive SSE updates, reconnects and edits to unrelated files.
+// A changed line (including a partial append) invalidates only its own page.
+function turnPages(rows: string[]) {
+  const hashes: string[] = [];
+  for (let i = 0; i < rows.length; i += TURN_PAGE_SIZE) {
+    const page = rows.slice(i, i + TURN_PAGE_SIZE).join("\n");
+    hashes.push(createHash("sha256").update(page).digest("hex"));
   }
-  return rows;
+  return { turnPages: hashes, turnPageSize: TURN_PAGE_SIZE };
 }
 
 function windowOf<T>(items: T[], offset: number | undefined, limit: number | undefined, fallback: number, max: number): { rows: T[]; total: number; offset: number } {
@@ -85,17 +106,22 @@ async function names(dir: string, suffix: string): Promise<string[]> {
 }
 
 /** Read one review slice of a game folder. Saves are names only. No pipe. */
-export async function readRecord(gamesDir: string, query: RecordQuery): Promise<CliResult> {
+export async function readRecord(gamesDir: string, query: RecordQuery, page = false): Promise<CliResult> {
   const found = openGame(gamesDir, query.id);
   if (found.ok !== true) return found;
   const part = (query.part ?? "index") as Part;
   if (!PARTS.includes(part)) return usage(`part 只能是 ${PARTS.join("、")}`);
   const dir = found.dir;
-  if (part === "index") return index(dir);
+  if (part === "index") return index(dir, page);
   if (part === "turns") return turns(dir, query.offset, query.limit);
   if (part === "notes") return markdown(dir, "agent/notes.md", "notes");
   if (part === "brief") return markdown(dir, "brief.md", "brief");
-  if (part === "rule") return markdown(dir, "agent/rule.md", "rule");
+  if (part === "rule") {
+    if (query.version === undefined) return markdown(dir, "agent/rule.md", "rule");
+    const version = query.version;
+    if (!Number.isInteger(version) || version < 1 || version > 9999) return usage("法则版本无效");
+    return markdown(dir, `agent/rules/v${String(version).padStart(4, "0")}.md`, "rule");
+  }
   if (part === "strategy") return strategy(dir, query.turn);
   if (part === "snapshot") return snapshot(dir, query.turn);
   if (part === "runs") return runs(dir);
@@ -103,11 +129,18 @@ export async function readRecord(gamesDir: string, query: RecordQuery): Promise<
   return log(dir, query.offset, query.limit);
 }
 
-async function index(dir: string): Promise<CliResult> {
-  const session = record(JSON.parse(await readFile(path.join(dir, "session.json"), "utf8")));
+export async function ruleHash(dir: string) {
+  const rule = await readText(path.join(dir, "agent/rule.md"));
+  return rule === null ? null : createHash("sha256").update(rule).digest("hex");
+}
+
+async function index(dir: string, page: boolean): Promise<CliResult> {
+  let session;
+  try { session = record(JSON.parse(await readFile(path.join(dir, "session.json"), "utf8"))); }
+  catch { return usage("无法读取 session.json"); }
   if (!session) return usage("session.json 不是对象");
-  const turnsText = await readText(path.join(dir, "turns.jsonl"));
-  const logText = await readText(path.join(dir, "log.jsonl"));
+  const turnLines = lines(await readText(path.join(dir, "turns.jsonl")));
+  const logText = page ? null : await readText(path.join(dir, "log.jsonl"));
   const runsText = await readText(path.join(dir, "runs.jsonl"));
   const runRows = jsonLines(runsText).map(row => {
     const item = record(row) ?? {};
@@ -115,9 +148,16 @@ async function index(dir: string): Promise<CliResult> {
     return {
       segment: item.segment, target: item.target, status: item.status,
       turn_before: item.turn_before, turn_after: item.turn_after, summary,
+      model: item.model, adapter: item.adapter, usage: parseUsage(record(item.usage) ?? {}),
+      ruleHash: item.rule_hash, time: item.time, duration: item.duration_ms,
     };
   });
   const identity = record(session.identity);
+  const versions = jsonLines(await readText(path.join(dir, "agent/rules/log.jsonl")))
+    .map(record).filter(row => Number.isInteger(row?.version))
+    .map(row => ({ version: row!.version, time: row!.time, hash: row!.hash }));
+  const currentStrategy = await stat(path.join(dir, "agent", "strategy.md")).then(info => info.isFile() && info.size > 0).catch(() => false);
+  const snapshots = (await names(path.join(dir, "snapshots"), "")).filter(name => /^T\d{4}\.json(?:\.gz)?$/u.test(name));
   return {
     ok: true,
     id: session.id, title: session.title, status: session.status,
@@ -127,19 +167,20 @@ async function index(dir: string): Promise<CliResult> {
     spec: session.spec, request: session.request, guide: session.guide, rule: session.rule,
     segments: session.segments,
     saves: Array.isArray(session.saves) ? session.saves : [],
-    turns: jsonLines(turnsText).length,
-    snapshots: await names(path.join(dir, "snapshots"), ".json"),
-    strategies: await names(path.join(dir, "agent", "strategy"), ".md"),
+    turns: turnLines.length,
+    ...(page ? turnPages(turnLines) : {}),
+    currentStrategy, snapshots, versions, ruleHash: await ruleHash(dir),
+    strategies: (await names(path.join(dir, "agent", "strategy"), ".md")).filter(name => /^T\d{4}\.md$/u.test(name)),
     notes: (await readText(path.join(dir, "agent", "notes.md"))) !== null,
     runs: runRows,
-    log_lines: jsonLines(logText).length,
+    ...(page ? {} : { log_lines: lines(logText).length }),
   };
 }
 
 async function turns(dir: string, offset: number | undefined, limit: number | undefined): Promise<CliResult> {
-  const rows = jsonLines(await readText(path.join(dir, "turns.jsonl")));
-  const page = windowOf(rows, offset, limit, 40, 200);
-  return { ok: true, ...page };
+  const rows = lines(await readText(path.join(dir, "turns.jsonl")));
+  const page = windowOf(rows, offset, limit, 40, TURN_PAGE_SIZE);
+  return { ok: true, ...page, rows: page.rows.map(parseLine) };
 }
 
 async function markdown(dir: string, relative: string, field: string): Promise<CliResult> {
@@ -160,10 +201,18 @@ async function snapshot(dir: string, turn: number | undefined): Promise<CliResul
   if (turn === undefined) return usage("snapshot 需要 turn");
   const tag = turnTag(turn);
   if (!tag) return usage("turn 是 0 到 9999 的整数");
-  const text = await readText(path.join(dir, "snapshots", `${tag}.json`));
-  if (text === null) return usage(`没有快照 ${tag}`);
+  const file = path.join(dir, "snapshots", `${tag}.json`);
+  let text = await readText(file);
   try {
-    return { ok: true, turn, snapshot: JSON.parse(text) as unknown };
+    if (text === null) {
+      const compressed = await readFile(file + ".gz").catch(() => null);
+      if (!compressed) return usage(`没有快照 ${tag}`);
+      text = (await decompress(compressed, { maxOutputLength: 16 * 1024 * 1024 })).toString("utf8");
+    }
+    const state = record(JSON.parse(text));
+    if (!state || state.turn !== turn) return usage(`快照 ${tag} 回合不符`);
+    delete state.lease;
+    return { ok: true, turn, snapshot: state };
   } catch {
     return usage(`快照 ${tag} 不是 JSON`);
   }

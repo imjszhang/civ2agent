@@ -1,4 +1,5 @@
 """Back up the install, put it back, and checkpoint through the game menu."""
+import gzip
 import json
 import re
 import shutil
@@ -71,6 +72,7 @@ def turn_line(state):
     return {"time": now(), "turn": state.get("turn"), "year": state.get("year"), "gold": civ.get("gold"),
             "tax": civ.get("tax_rate"), "science": civ.get("science_rate"), "lux": civ.get("lux_rate"),
             "government": civ.get("government"), "research": civ.get("research_name"),
+            "beakers": civ.get("beakers"), "cost": civ.get("research_cost"),
             "techs": len(civ.get("techs") or []), "units": len(state.get("units") or []),
             "cities": [{"name": c.get("name"), "size": c.get("size"), "building": c.get("building_name")}
                        for c in state.get("cities") or []],
@@ -97,10 +99,12 @@ def archive_strategy(path):
     text = src.read_text(encoding="utf-8")
     if not text.strip():
         return None
-    found = re.search(r"第\s*(\d+)\s*回合", text)
+    # Never file a plan under the date of a goal ("到第 50 回合").
+    first = text.strip().splitlines()[0].lstrip("\ufeff# *>_`")
+    found = re.match(r"(?:第\s*(\d+)\s*回合|T\s*(\d+)\b)", first, re.IGNORECASE)
     if not found:
         return None
-    name = f"T{int(found.group(1)):04d}.md"
+    name = f"T{int(found.group(1) or found.group(2)):04d}.md"
     folder = path / "agent" / "strategy"
     folder.mkdir(exist_ok=True)
     dest = folder / name
@@ -148,9 +152,29 @@ def check_same_game(session, state):
                            "多半是另一局或更早的存档，这一回合不存", turn=turn, expected_turn=last)
 
 
+def save_snapshot(path, state):
+    """Keep the first visible board of each turn. Older readers still get the
+    original full JSON at T1 and every tenth turn. Never persist a lease."""
+    turn = state["turn"]
+    folder = path / "snapshots"
+    folder.mkdir(exist_ok=True)
+    plain = folder / f"T{turn:04d}.json"
+    compressed = plain.with_suffix(".json.gz")
+    if plain.exists() or compressed.exists():
+        return
+    board = {k: v for k, v in state.items() if k != "lease"}
+    if turn == 1 or turn % SNAPSHOT_EVERY == 0:
+        write_json(plain, board)
+    else:
+        raw = json.dumps(board, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        tmp = compressed.with_suffix(".gz.tmp")
+        tmp.write_bytes(gzip.compress(raw, compresslevel=3))
+        tmp.replace(compressed)
+
+
 def checkpoint(path=None, session=None):
     """Save this turn into saves/ through the game's menu, one line in
-    turns.jsonl, a snapshot every tenth turn. The first time, the save is also
+    turns.jsonl, a visible snapshot every turn. The first time, the save is also
     loaded back: the game then writes its own autosaves into saves/ too.
     Refused when the game holds another match or an earlier turn; a match its
     own game process left is marked ended."""
@@ -198,10 +222,7 @@ def checkpoint(path=None, session=None):
     turns = path / "turns.jsonl"
     if not any(t.get("turn") == turn for t in read_jsonl(turns)[-3:]):
         append_jsonl(turns, turn_line(state))
-    snap = path / "snapshots" / f"T{turn:04d}.json"
-    if (turn == 1 or turn % SNAPSHOT_EVERY == 0) and not snap.exists():
-        snap.parent.mkdir(exist_ok=True)
-        write_json(snap, state)
+    save_snapshot(path, state)
     result["pruned"] = prune(path, session)
     session.update(turn=turn, year=state.get("year"), latest_save=target.name,
                    game_pid=game_pid() or session.get("game_pid"), updated=now())

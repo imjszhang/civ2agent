@@ -47,6 +47,7 @@ test("a second mutation is rejected and observe does not spawn", async () => {
   assert.equal(second.ok, false);
   assert.equal(second.error, "busy");
   assert.equal(spawned, 1);
+  assert.equal(gate.pin(lease, true), false);
   release();
   assert.equal((await running).ok, true);
 });
@@ -86,6 +87,40 @@ test("a lease pinned for a runner outlives the idle time until it is unpinned", 
   assert.equal(gate.leaseId(), lease);
   now = 10_600;
   assert.equal(gate.leaseId(), null);
+});
+
+test("a pinned runner blocks writes and lease releases while allowing live reads", async () => {
+  const released: string[] = [];
+  const gate = new Gate(60_000, () => 0, (_, id) => { if (id) released.push(id); });
+  const lease = String(gate.claim("观察页").lease);
+  assert.equal(gate.pin(lease, true), true);
+  assert.equal(gate.pin(lease, true), false);
+  assert.equal(gate.pin("other", false), false);
+  assert.equal(gate.view().command, null);
+  assert.equal(await whenIdle(gate, async () => "read", reason => reason), "read");
+  // A page or MCP caller may already know the current lease.
+  const same = gate.claim("观察页");
+  assert.equal(same.lease, lease);
+  const other = gate.claim("乙");
+  assert.equal(other.error, "busy");
+  for (const id of [same.lease, other.lease]) {
+    const result = await runMutation(gate, "checkpoint", String(id), async () => assert.fail("unexpected write"));
+    assert.equal(result.error, "busy");
+    assert.match(String(result.reason), /Agent/u);
+  }
+  assert.equal(gate.release(lease).error, "busy");
+  assert.equal(gate.releaseNamed("观察页").error, "busy");
+  assert.equal(gate.releaseCurrent().error, "busy");
+  assert.equal(gate.releaseIdle(), false);
+  assert.equal(gate.leaseId(), lease);
+  assert.deepEqual(released, []);
+
+  assert.equal(gate.pin(lease, false), true);
+  assert.equal(gate.release(lease).ok, true);
+  assert.deepEqual(released, [lease]);
+  const next = gate.claim("乙");
+  assert.equal(gate.begin("checkpoint", String(next.lease)).ok, true);
+  gate.end("checkpoint", { ok: true });
 });
 
 test("a read does not block a mutation", async () => {
@@ -386,6 +421,7 @@ else console.log(JSON.stringify({ ok: true }));
   await writeFile(runner, `import { appendFileSync } from "node:fs";
 if (!process.env.CIV2AGENT_LEASE) process.exit(2);
 appendFileSync(process.env.RUN_LOG, process.argv.slice(2).join(" ") + "\\n");
+console.log(JSON.stringify({ok:true,outcome:"completed",cleanup:{status:"closed"}}));
 `);
   const locked = await startDashboard({ ...options("127.0.0.1", "", script, dir), runner });
   const previous = process.env.RUN_LOG;
@@ -393,6 +429,10 @@ appendFileSync(process.env.RUN_LOG, process.argv.slice(2).join(" ") + "\\n");
   try {
     const missing = await play(locked.url, "", { op: "run" });
     assert.equal(missing.ok, false);
+    for (const turns of [0, -1, 1.5, true, [2], "3x", "1e2"]) {
+      const invalid = await play(locked.url, "", { op: "run", request: "开局", turns });
+      assert.equal(invalid.ok, false);
+    }
     const started = await play(locked.url, "", { op: "run", request: "罗马人，国王", games: 2, turns: 3, guide: "jin-yuan" });
     assert.equal(started.ok, true, JSON.stringify(started));
     let text = "";

@@ -1,0 +1,58 @@
+<script lang="ts">
+const paths: Record<string, string> = {
+  temple: "M2 8L12 2L22 8ZM3 21H21M5 18H19M6 11V16M10 11V16M14 11V16M18 11V16",
+  map: "M3 5L9 3L15 6L21 3V19L15 21L9 18L3 21ZM9 3V18M15 6V21",
+  history: "M3 4V10H9M3.5 10A9 9 0 1 1 4 16M12 7V12L15 14",
+  book: "M3 4Q8 2 12 6Q16 2 21 4V20Q16 18 12 21Q8 18 3 20ZM12 6V21",
+  focus: "M3 9V3H9M15 3H21V9M21 15V21H15M9 21H3V15",
+  shrink: "M9 3V9H3M15 3V9H21M3 15H9V21M15 21V15H21",
+  flag: "M5 22V3C10 0 14 7 20 3V14C14 18 10 11 5 14",
+  cross: "M5 5L19 19M5 19L19 5",
+  clock: "M12 3A9 9 0 1 0 12.01 3M12 7V12L16 14",
+  coin: "M12 2A10 10 0 1 0 12.01 2M12 5A7 7 0 1 0 12.01 5M12 9L15 12L12 15L9 12Z",
+  layers: "M2 8L12 3L22 8L12 13ZM2 12L12 17L22 12M2 16L12 21L22 16",
+  grid: "M2 12L12 4L22 12L12 20ZM7 8L17 16M7 16L17 8",
+  target: "M12 2V7M12 17V22M2 12H7M17 12H22M12 4A8 8 0 1 0 12.01 4M12 10A2 2 0 1 0 12.01 10",
+  arrow: "M4 12H20M14 6L20 12L14 18",
+  back: "M20 12H4M10 6L4 12L10 18",
+  chev: "M9 5L16 12L9 19",
+  plus: "M5 12H19M12 5V19",
+  minus: "M5 12H19",
+  check: "M4 12L9 17L20 6",
+  scroll: "M5 3H19Q22 3 22 8H17M19 3Q17 3 17 8V18Q17 21 14 21H4Q2 21 2 16H13Q13 21 15 21M5 16V3M8 8H14M8 12H12",
+  trend: "M4 19L9 12L13 15L20 5M13 5H20V12",
+  pin: "M12 22C9 18 4 13 4 9A8 8 0 1 1 20 9C20 13 15 18 12 22ZM12 6A3 3 0 1 0 12.01 6",
+  flask: "M9 3H15M10 3V9L4 19Q3 21 6 21H18Q21 21 20 19L14 9V3M7 14H17",
+  arch: "M3 21H21M5 21V9H19V21M3 9H21V5H3ZM9 21V16A3 3 0 0 1 15 16V21M7 5V3M17 5V3",
+  play: "M7 4L20 12L7 20Z",
+  stop: "M5 5H19V19H5Z",
+  eye: "M2 12Q12 -3 22 12Q12 27 2 12ZM12 9A3 3 0 1 0 12.01 9",
+  controls: "M3 7H7M11 7H21M3 17H13M17 17H21M9 5A2 2 0 1 0 9.01 5M15 15A2 2 0 1 0 15.01 15",
+  shield: "M4 4L12 2L20 4V12Q20 18 12 22Q4 18 4 12Z",
+  upload: "M12 16V3M6 9L12 3L18 9M3 15V21H21V15",
+  download: "M12 3V16M6 10L12 16L18 10M3 15V21H21V15",
+  refresh: "M20 11A8 8 0 0 0 6 6L3 9M3 4V9H8M4 13A8 8 0 0 0 18 18L21 15M21 20V15H16",
+  film: "M3 3H21V21H3ZM7 3V21M17 3V21M7 12H17M3 8H7M3 16H7M17 8H21M17 16H21",
+  exit: "M11 4H4V20H11M9 12H21L16 7M21 12L16 17",
+  pause: "M7 5V19M17 5V19",
+};
+</script>
+<script setup lang="ts">
+defineProps<{ name: string; size?: number }>();
+</script>
+<template>
+  <svg
+    class="icon"
+    :width="size || 18"
+    :height="size || 18"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.65"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path :d="paths[name]" />
+  </svg>
+</template>

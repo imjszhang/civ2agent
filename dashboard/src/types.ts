@@ -49,6 +49,7 @@ export type CivBrief = {
 };
 
 export type CityBrief = {
+  id?: number;
   index?: number;
   name?: string;
   x?: number;
@@ -61,6 +62,7 @@ export type CityBrief = {
 };
 
 export type UnitBrief = {
+  role?: number;
   index?: number;
   name?: string;
   x?: number;
@@ -111,7 +113,11 @@ export type DiplomacyBrief = {
 export type DialogBrief = {
   title?: string;
   text?: string;
-  options?: { text?: string; disabled?: boolean }[];
+  via?: string;
+  selected?: number;
+  options?: { index?: number; text?: string; disabled?: boolean }[];
+  buttons?: string[];
+  edits?: string[];
 };
 
 export type SessionView = {
@@ -169,6 +175,9 @@ export type GatewayView = {
   last: GatewayLast | null;
   /** A background run of whole games, such as "正在玩第 1/3 局". */
   playing: string | null;
+  playError?: string | null;
+  playNotice?: string | null;
+  stopping?: boolean;
 };
 
 export type Snapshot = {

@@ -5,6 +5,8 @@ python -m unittest discover -s civ2agent/tests -p "test_*.py"
 """
 
 import contextlib
+import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -133,6 +135,22 @@ class Files(unittest.TestCase):
             os.environ["CIV2AGENT_GAME"] = self.old_game
         del os.environ["CIV2AGENT_GAMES_DIR"]
         self.tmp.cleanup()
+
+    def test_visible_turn_maps_are_write_once_without_lease(self):
+        tiles = [{"x": 4, "y": 2, "t": 130, "f": 16}]
+        for turn in (1, 2, 9, 10, 100):
+            state = {"turn": turn, "cities": [{"name": "罗马"}], "tiles": tiles, "lease": {"id": "private"}}
+            matchsaves.save_snapshot(self.dir, state)
+            matchsaves.save_snapshot(self.dir, {"turn": turn, "tiles": []})
+            self.assertIn("lease", state)
+            file = self.dir / "snapshots" / f"T{turn:04d}.json"
+            if turn in (2, 9):
+                self.assertFalse(file.exists())
+                raw = gzip.decompress(file.with_suffix(".json.gz").read_bytes())
+            else:
+                raw = file.read_bytes()
+            self.assertEqual(json.loads(raw), {"turn": turn, "tiles": tiles, "cities": [{"name": "罗马"}]})
+        self.assertEqual(len(list((self.dir / "snapshots").iterdir())), 5)
 
     def test_autosave_prefix_is_two_bytes(self):
         self.assertEqual(session.autosave_prefix("Hegemon"), "He")
@@ -269,8 +287,18 @@ class Lifecycle(unittest.TestCase):
         Path(self.tmp.name, ".active").write_text(json.dumps({"id": "x", "dir": self.tmp.name}), encoding="utf-8")
         code, out = run(["new", "--request", "再来一局"])
         self.assertEqual((code, out["error"]), (1, "illegal"))
+        self.assertNotIn("active", out)
         code, out = run(["list"])
         self.assertEqual((code, out["games"]), (0, []))
+
+    def test_new_reports_the_locked_directory_after_a_setup_failure(self):
+        with mock.patch.object(session, "transact", return_value={"ok": False, "error": "not_connected"}), \
+                mock.patch.object(session, "backup", return_value=[]), \
+                mock.patch.object(session, "ensure_menu", side_effect=session.SessionError("modal_open", "请应答")):
+            code, out = run(["new", "--spec", "{}"])
+        self.assertEqual((code, out["error"], out["status"]), (1, "modal_open", "failed"))
+        self.assertTrue(out["active"])
+        self.assertEqual(Path(out["dir"]).resolve(), Path(matchconfig.active_session()["dir"]))
 
     def test_context_without_a_game_uses_the_saved_turn(self):
         code, out = run(["new", "--request", "从存档看局面", "--id", "saved screen"])
@@ -412,10 +440,19 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(out["changed"])
         self.assertIsNone(out["archived"])
+        # Preserve the exact bytes supplied by another editor, including CRLF.
+        raw = "第一版法则\r\n".encode("utf-8")
+        (folder / "agent" / "rule.md").write_bytes(raw)
+        code, out = run(["rule", str(folder)])
+        self.assertEqual(out["text"], "第一版法则\n")
+        self.assertEqual(out["hash"], hashlib.sha256(raw).hexdigest())
         second = folder / "second.md"
         second.write_text("第二版法则\n", encoding="utf-8")
         code, out = run(["rule", str(folder), "--file", str(second)])
         self.assertEqual(out["archived"]["file"], "v0001.md")
+        archived = folder / "agent" / "rules" / "v0001.md"
+        self.assertEqual(archived.read_bytes(), raw)
+        self.assertEqual(out["archived"]["hash"], hashlib.sha256(archived.read_bytes()).hexdigest())
         self.assertEqual((folder / "agent" / "rules" / "v0001.md").read_text(encoding="utf-8"), "第一版法则\n")
         self.assertEqual((folder / "agent" / "rule.md").read_text(encoding="utf-8"), "第二版法则\n")
         code, out = run(["rule", str(folder), "--version", "1"])
@@ -437,6 +474,10 @@ class Lifecycle(unittest.TestCase):
         (folder / "agent" / "strategy.md").write_text("# 第 12 回合\n\n改成造移民。\n", encoding="utf-8")
         self.assertIsNone(session.archive_strategy(folder))
         self.assertEqual(saved.read_text(encoding="utf-8"), text)
+        (folder / "agent" / "strategy.md").write_text("长期目标：到第 60 回合\n", encoding="utf-8")
+        self.assertIsNone(session.archive_strategy(folder))
+        (folder / "agent" / "strategy.md").write_text("# T24 · 计划\n到第 60 回合", encoding="utf-8")
+        self.assertEqual(session.archive_strategy(folder), "T0024.md")
         (folder / "agent" / "strategy.md").write_text("没有回合号\n", encoding="utf-8")
         self.assertIsNone(session.archive_strategy(folder))
 
@@ -505,6 +546,126 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((code, out["turn"], out["saved"]), (0, 223, "T0223.SAV"))
         saved = self.saved()
         self.assertEqual((saved["turn"], saved["game_pid"]), (223, 5150))
+
+    def test_resume_reports_only_failures_after_taking_the_lock_as_active(self):
+        with self.game({"ok": True, "in_game": True}), mock.patch.object(session, "same_game", return_value=False):
+            code, out = run(["resume", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        self.assertNotIn("active", out)
+        self.assertNotIn("dir", out)
+        with self.game({"ok": True, "in_game": False}), \
+                mock.patch.object(session, "ensure_menu", side_effect=OSError("unavailable")):
+            code, out = run(["resume", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "cli_fault"))
+        self.assertTrue(out["active"])
+        self.assertEqual(Path(out["dir"]), self.folder.resolve())
+
+    def test_resume_preserves_the_saved_turn_if_the_snapshot_cannot_be_trusted(self):
+        for state, error in [
+            ({"ok": False, "error": "timeout", "reason": "超时"}, "timeout"),
+            ({"ok": True, "in_game": False}, "not_in_game"),
+            (self.snapshot(None), "game_fault"),
+            (self.snapshot(False), "game_fault"),
+            (self.snapshot(-1), "game_fault"),
+            (self.snapshot("223"), "game_fault"),
+            (self.snapshot(221), "wrong_game"),
+            (self.snapshot(223, leader="其他领袖"), "wrong_game"),
+        ]:
+            with self.subTest(state=state), self.game({"ok": True, "in_game": True}, state), \
+                    mock.patch.object(session, "same_game", return_value=True):
+                code, out = run(["resume", str(self.folder)])
+                self.assertNotEqual(code, 0)
+                self.assertEqual((out["error"], out["active"]), (error, True))
+                self.assertEqual((self.saved()["turn"], self.saved()["year"]), (222, 1792))
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223)), \
+                mock.patch.object(session, "same_game", return_value=True), mock.patch.object(session, "game_pid", return_value=4242):
+            code, out = run(["resume", str(self.folder)])
+        self.assertEqual((code, out["turn"], self.saved()["turn"]), (0, 223, 223))
+
+    def test_resume_does_not_report_ownership_if_the_lock_changes(self):
+        def changed():
+            session.write_json(session.lock_path(), {"dir": self.tmp.name, "id": "other"})
+            raise session.SessionError("game_fault", "启动失败")
+
+        with self.game({"ok": True, "in_game": False}), mock.patch.object(session, "ensure_menu", side_effect=changed):
+            code, out = run(["resume", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "game_fault"))
+        self.assertNotIn("active", out)
+        self.assertNotIn("dir", out)
+
+    def test_close_refuses_another_active_directory_without_touching_it(self):
+        with mock.patch.object(session, "game_running") as running, mock.patch.object(session, "reconcile") as restore:
+            code, out = run(["close", "--expected-dir", str(self.folder.parent / "other")])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        running.assert_not_called()
+        restore.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+        self.assertFalse((self.folder / "log.jsonl").exists())
+
+    def test_close_does_not_remove_a_replaced_lock(self):
+        def replace_lock(*args, **kwargs):
+            session.write_json(session.lock_path(), {"dir": self.tmp.name, "id": "other"})
+            return {}
+
+        with mock.patch.object(session, "game_running", return_value=False), \
+                mock.patch.object(session, "reconcile", side_effect=replace_lock):
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        self.assertEqual(matchconfig.active_session()["id"], "other")
+        self.assertEqual(self.saved()["status"], "active")
+
+    def test_close_reports_a_missed_checkpoint_even_when_the_game_exits(self):
+        with self.game({"ok": True, "in_game": True}), \
+                mock.patch.object(session, "game_running", side_effect=[True, False]), \
+                mock.patch.object(session, "same_game", return_value=True), \
+                mock.patch.object(session, "after_start"), \
+                mock.patch.object(session, "checkpoint", side_effect=session.SessionError("modal_open", "对话框未关")), \
+                mock.patch.object(session, "quit_game", return_value={"ok": True}):
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["ok"]), (0, True))
+        self.assertIn("对话框未关", out["warning"])
+        self.assertIsNone(matchconfig.active_session())
+        self.assertEqual(self.saved()["status"], "paused")
+
+    def test_close_keeps_the_lock_and_files_when_the_game_cannot_exit(self):
+        with self.game({"ok": True, "in_game": False}), \
+                mock.patch.object(session, "game_running", return_value=True), \
+                mock.patch.object(session, "quit_game", return_value={"ok": False}), \
+                mock.patch.object(session, "reconcile") as restore:
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        restore.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+        self.assertEqual(self.saved()["status"], "active")
+
+    def test_close_does_not_quit_when_the_match_cannot_be_verified(self):
+        with self.game({"ok": False, "error": "timeout"}), \
+                mock.patch.object(session, "game_running", return_value=True), \
+                mock.patch.object(session, "quit_game") as quit_game:
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "game_fault"))
+        quit_game.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+
+    def test_guarded_close_refuses_an_unidentified_game_during_setup(self):
+        session.write_json(self.folder / "session.json", dict(self.saved(), status="starting", identity=None))
+        with self.game({"ok": True, "in_game": True}), \
+                mock.patch.object(session, "game_running", return_value=True), \
+                mock.patch.object(session, "quit_game") as quit_game:
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        quit_game.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+
+    def test_close_does_not_quit_when_checkpoint_detects_the_wrong_game(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(1)), \
+                mock.patch.object(session, "game_running", return_value=True), \
+                mock.patch.object(session, "same_game", return_value=True), \
+                mock.patch.object(session, "after_start"), mock.patch.object(session, "quit_game") as quit_game:
+            code, out = run(["close", "--expected-dir", str(self.folder)])
+        self.assertEqual((code, out["error"]), (1, "wrong_game"))
+        quit_game.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["id"], "match")
 
     def test_the_game_leaving_the_match_ends_it(self):
         with self.game({"ok": True, "in_game": False}):

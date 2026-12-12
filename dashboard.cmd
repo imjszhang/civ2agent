@@ -8,10 +8,10 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "node_modules\.bin\tsx.cmd" (
+if not exist "node_modules\.bin\vite.cmd" (
   echo dashboard 依赖还没装。先在 dashboard 目录运行 npm ci
   exit /b 1
 )
 
-call node_modules\.bin\tsx.cmd src\server.ts
+call npm start
 exit /b %ERRORLEVEL%

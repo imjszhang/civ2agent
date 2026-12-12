@@ -49,7 +49,7 @@ export class Gate {
   }
 
   private expire(): void {
-    if (this.holder && !this.holder.pinned && !this.current && this.now() - this.holder.touched >= this.idleMs) {
+    if (this.holder && !this.hasWriter() && this.now() - this.holder.touched >= this.idleMs) {
       this.holder = null;
       this.publishHolder();
     }
@@ -61,12 +61,17 @@ export class Gate {
     return this.holder?.lease ?? null;
   }
 
+  /** A runner reserves writes for the whole batch, while reads can still use the pipe. */
+  private hasWriter(): boolean {
+    return this.current !== null || this.holder?.pinned === true;
+  }
+
   private busyReason(): string {
     if (this.current) {
       const label = LABELS[this.current.command];
       return label ? `${this.current.client} 正在${label}` : `${this.current.client} 正在执行 ${this.current.command}`;
     }
-    return "网关正忙";
+    return this.holder?.pinned ? `${this.holder.client} 的 Agent 任务仍在运行或收尾` : "网关正忙";
   }
 
   /** Why a mutation holds the pipe, or null when a read may start. */
@@ -113,11 +118,12 @@ export class Gate {
   }
 
   /**
-   * Keep this lease while a runner plays with it. The runner's writes go to
-   * the game directly and never touch this gate, so idle time says nothing.
+   * A runner writes to the game directly. Keep this lease exclusive until
+   * the runner exits, including while it saves the game after cancellation.
    */
   pin(lease: string, pinned: boolean): boolean {
-    if (!this.holder || this.holder.lease !== lease) return false;
+    this.expire();
+    if (!this.holder || this.holder.lease !== lease || (pinned && this.hasWriter())) return false;
     this.holder.pinned = pinned;
     this.holder.touched = this.now();
     return true;
@@ -126,10 +132,7 @@ export class Gate {
   release(lease: string): CliResult {
     this.expire();
     if (!this.holder || this.holder.lease !== lease) return { ok: false, error: "illegal", reason: "没有这张租约" };
-    if (this.current) return { ok: false, error: "busy", reason: this.busyReason() };
-    this.holder = null;
-    this.publishHolder();
-    return { ok: true };
+    return this.releaseCurrent();
   }
 
   /** Give back an idle lease by the holder's name, without the lease id. */
@@ -137,25 +140,19 @@ export class Gate {
     this.expire();
     const name = client.trim();
     if (!this.holder || this.holder.client !== name) return { ok: false, error: "illegal", reason: "没有这张租约" };
-    if (this.current) return { ok: false, error: "busy", reason: this.busyReason() };
-    this.holder = null;
-    this.publishHolder();
-    return { ok: true };
+    return this.releaseCurrent();
   }
 
   /** Drop whoever holds an idle lease. The page uses this when the lease id was lost. */
   releaseCurrent(): CliResult {
     this.expire();
-    if (this.current) return { ok: false, error: "busy", reason: this.busyReason() };
-    if (!this.holder) return { ok: true };
-    this.holder = null;
-    this.publishHolder();
-    return { ok: true };
+    if (!this.holder || this.releaseIdle()) return { ok: true };
+    return { ok: false, error: "busy", reason: this.busyReason() };
   }
 
   /** Drop a holder that is not running a command. The caller decides when that is safe. */
   releaseIdle(): boolean {
-    if (!this.holder || this.current) return false;
+    if (!this.holder || this.hasWriter()) return false;
     this.holder = null;
     this.publishHolder();
     return true;
@@ -165,7 +162,7 @@ export class Gate {
   begin(command: string, lease: string): CliResult {
     this.expire();
     if (!this.holder || this.holder.lease !== lease) return { ok: false, error: "illegal", reason: "没有这张租约，先 claim" };
-    if (this.current) return { ok: false, error: "busy", reason: this.busyReason() };
+    if (this.hasWriter()) return { ok: false, error: "busy", reason: this.busyReason() };
     this.holder.touched = this.now();
     this.current = { command, client: this.holder.client, since: this.stamp() };
     return { ok: true };

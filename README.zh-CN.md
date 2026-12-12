@@ -129,7 +129,7 @@ python cli\civ2session.py list
 
 `new --spec` 会备份用户的 `.SAV`、`CIV2.DAT` 和 `HALLFAME.DAT`，启动游戏，并回答开局对话框。第一个真正要选择的对话框（通常是研究项）留给玩家。`new --request` 只建目录；下一步是写 `spec.json`，再运行 `setup`。
 
-`checkpoint` 在回合开始、没有对话框、也没有城市窗口时运行一次。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每第 10 回合在 `snapshots/` 存一份局面。同一回合再存一次什么也不做。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
+`checkpoint` 在回合开始、没有对话框、也没有城市窗口时运行一次。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每回合在 `snapshots/` 保存玩家可见的局面。同一回合再存一次什么也不做。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
 
 同时只有一局在进行（`games/.active`）。锁还在别的局上时，`new`、`setup`、`resume` 会拒绝。
 
@@ -154,8 +154,9 @@ python cli\civ2session.py list
 | --- | --- |
 | `session.json` | 状态、spec、文明和领袖、回合、存档列表。 |
 | `brief.md`、`spec.json` | 用户的要求和开局设置。 |
-| `agent/` | agent 的工作目录。`notes.md` 和 `strategy.md` 由 agent 写。`playbook.md`、`context.md`、`rule.md`、`guide.md` 每一段由 runner 抄入。 |
+| `agent/` | agent 的工作目录。`notes.md` 和 `strategy.md` 由 agent 写。每段会刷新 `playbook.md`、`context.md` 和所选 `guide.md`。`rule.md` 保留玩家的修改。 |
 | `agent/strategy/T####.md` | 上一回合的策略，由 `checkpoint` 归档。这一回合已经有文件就不覆盖。 |
+| `snapshots/` | 首回合和每十回合为 `T####.json`，其余回合为 `T####.json.gz`。快照不含操作租约。 |
 | `saves/` | 只放 `.SAV`。游戏会把存档所在目录当成场景目录（里面有 `GAME.TXT` 就用它），所以这里不能放别的。 |
 | `turns.jsonl`、`log.jsonl`、`runs.jsonl` | 每回合一行、每次命令、每一段 agent。 |
 | `backup/` | 开局前用户的文件，带 SHA-256。 |
@@ -176,7 +177,9 @@ node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
 
 `targets.json` 不进 git。不写 `--target` 时用里面的 `default`。每一段都可以换一个。`harness.executable` 必须是真正的可执行文件，不能是 npm 的 `.cmd`。Windows 上的 Claude Code 没有沙箱，`permission` 写 `bypass`。Cursor Agent 的 `executable` 填版本目录里的 `node.exe`，不要填 `agent.cmd`，并在 cursor-login 的 backend 上加 `useCurrentUserHomeForLogin`。
 
-一段默认玩 `--segment-turns` 个回合（默认 5），最长 `--segment-minutes` 分钟（默认 60）。玩满 `--turns`（默认 10）、某一段失败，或回合没有往前走，就停下。Ctrl+C 会收尾。`--keep-open` 留下游戏和锁。
+Runner 先校验目标和参数，再开局或续玩。每段目标是推进 `--segment-turns` 个回合（默认 5），时限为 `--segment-minutes` 分钟（默认 60）。总目标从起始回合算起，默认推进 10 回合。比如从第 10 回合续玩 5 回合，到第 15 回合或游戏确认提前结束才算达标。某段只推进一部分会接着玩。没有推进、回合倒退、无法确认进度或运行失败时，Runner 会停下并报告原因。
+
+按 Ctrl+C 或在操作台点「停止安排并交回操作权」，Runner 会取消 Agent，等待当前会话操作结束，再尝试存盘、退出和恢复文件。命令行的 `--keep-open` 可以保留游戏和锁。操作台显示「停止中」时仍可观战，等 Runner 退出后才能接管。暂停、取消或失败后请查看收尾结果。若提示未能存盘或无法确认收尾，先检查游戏窗口及 `civ2session.py status`，不要手动删锁。
 
 只有 `--request`、没有 spec 时，第一段先写 `spec.json` 并 `setup`，再接着玩。每一回合 agent 重写 `strategy.md`，再按这一局的 `rule.md` 核对后才下令。新局默认用法则 `basic`，`--rule` 可以换一套，`--rule none` 不用。人在观察页里改这一局的法则，上一份留在该局的 `agent/rules/`。agent 不改它。
 
@@ -207,11 +210,23 @@ npm ci
 npm start
 ```
 
+`npm start` 会先用 Vite 构建前端。升级旧版后先运行一次 `npm ci`。打开 [文明观测台](http://127.0.0.1:4732/) 会优先显示现场，其次是最近一局。没有对局时可直接体验[只读示例](http://127.0.0.1:4732/#demo)。
+
+| 页面 | 可以做什么 |
+| --- | --- |
+| 开局 | 选择 Agent、攻略、法则、局数和回合数。勾选「固定开局参数」可指定文明、难度、地图大小、文明数量和蛮族活动。 |
+| 观战 | 拖动和缩放地图，点选城市、单位或地块。图层菜单可切换世界、地区、城市视角。点右上角操作台查看租约或接管游戏。手机可拖动手记上沿。 |
+| 复盘 | 拖动年表，按住空格或对照按钮查看之前的局面。选定历史计划后对照最新回合。旧局缺图时标出地图的实际回合。点「播放纪事」自动选取关键回合，浏览器支持录制时可导出视频。 |
+| 法则 | 编辑现场法则、比较草稿、查看旧版和恢复草稿。生效记录按分段开始时的文件摘要匹配。历史对局只读。 |
+| 实验室 | 同时比较最多四局的城市、人口、国库、科技、单位和 Token。可按相同设置依次运行多组 Agent 和法则。游戏会重新生成地图，起点可能不同。 |
+
+在示例里先选 T40，再点「对照 T48 的结果」。手记区分 Agent 自述、可见局面和推算。地图上的建筑轮廓随年份、人口和建筑数量变化，仅为示意。外国标记的颜色和名册中的文明编号对应，地图不推测国界。点地图后可用 `G` 切换格网、`Home` 复位，方向键左右切换回合。观战时切走页面会在本机浏览器记下回合，回来可以查看离开期间的变化。
+
 页面是 `http://127.0.0.1:4732`。MCP 是 `http://127.0.0.1:4732/mcp`。`GET /tools` 列出当前全部 MCP 工具的名字、说明、是否要租约，以及参数。登录方式和页面一样。端口用 `DASHBOARD_PORT` 改。默认只听 `127.0.0.1`，本机客户端不用令牌。要对局域网开放，设置 `DASHBOARD_HOST=0.0.0.0` 和 `DASHBOARD_TOKEN`。没有令牌时，进程拒绝绑到回环以外的地址。启动后会打出每个局域网地址。Windows 防火墙要自己放行这个端口，程序不会写规则。
 
 MCP 仍然要 `Authorization: Bearer <令牌>`。页面和 `/events` 用浏览器带不上这个头，所以打开 `/login`，提交同一个令牌。网址带 `?token=` 时同样登录，随后地址栏不再留这个参数。登录 cookie 是 `HttpOnly`，保存 180 天，这台浏览器下次打开直接进入。`/logout` 清掉它。页面的主操作是开局：写下怎么开、可选攻略、局数（1 到 20）和每局回合（1 到 500），然后「开局并玩」。它在跑游戏的电脑上按这个次数启动 `civ2-play.mjs`，一局结束再开下一局。正在进行的局用「接着玩这一局」。停下会结束这次安排并交回租约。回答对话框、结束回合、存盘、走一步、改产、设定税率收在「单步操作」里。`via` 为 `mouse` 的对话框仍会移动跑游戏那台电脑的鼠标，游戏窗口留在那块屏幕上。
 
-观察页的「历史记录」列出各局。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个包。不含开局前替用户备份的文件。已经存在的局和正在进行的局不会被覆盖。
+「复盘」里的文明档案列出各局。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个包。不含开局前替用户备份的文件。已经存在的局和正在进行的局不会被覆盖。
 
 同一时刻只有一局、一次会改局面的调用。`claim`（`client` 是显示在观察页上的名字）返回 `lease`。同一名字再领一次，交还它已经持有的那把；别人持有时返回 `busy`，并带上持有者名字和当前租约号。开局、续玩、存盘、收尾和代打都带上它。`release` 交回。没有命令在跑时，可以不带租约号，用持有者名字交回；观察页的「交回」直接清掉当前空闲持有者。空闲 10 分钟后租约放开（`GATE_LEASE_IDLE_MS`）。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条改动立刻返回 `busy`，不排队。租约记在注入的 DLL 里。观察页领取时向管道发 `lease` `hold`，交回时发 `release`；游戏还没开就先记下，连上后再补发。观察页拉起的命令带上 `CIV2AGENT_LEASE`，命令行把它放进每次请求。DLL 只拦住别人的写操作（移动、结束回合、跳过开场）；读局面不受租约限制。没人持有时，带租约的第一次写操作会采用这张租约，所以游戏由持有租约的进程启动、或 DLL 重新注入之后，租约仍然有效。空闲超过同一时限后，DLL 里的租约自动失效。游戏还没启动时 DLL 不在，挡不住另一个进程抢先开局；两边同时开局时，后连上的写操作会看到 `busy`。
 
@@ -224,9 +239,11 @@ MCP 仍然要 `Authorization: Bearer <令牌>`。页面和 `/events` 用浏览�
 ```text
 python -m unittest discover -s tests -p "test_*.py"
 cd runner && npm test
-cd dashboard && npm test
+cd dashboard && npm run check && npm test
 ctest --test-dir build -C Release
 ```
+
+`dashboard/` 中运行 `npx playwright install chromium` 后可用 `npm run test:ui` 做浏览器测试。已有 Chrome 可直接设 `ATLAS_BROWSER_CHANNEL=chrome`。测试使用临时游戏目录和模拟管道。
 
 `tests/smoke_hello.py` 和 `tests/session_check.py` 会启动真正的游戏。只在打算这么做时运行，并且不要有另一局还开着。`session_check.py` 自己会退出游戏，并核对安装目录里的存档和 `.DAT` 与开局前一致。
 

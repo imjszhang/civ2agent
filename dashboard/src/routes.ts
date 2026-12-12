@@ -9,7 +9,9 @@ import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, 
 import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
-import { readRecord } from "./record.js";
+import { pageRecord, readTargets, runVariants } from "./atlas.js";
+import { ruleHash } from "./record.js";
+import { validWorld } from "./world.js";
 import { readActive } from "./follow.js";
 import { RunnerManager } from "./runner.js";
 import { CHECKPOINT_MS, openGame, runSession, sessionEnv } from "./session.js";
@@ -47,6 +49,8 @@ export function createRouter(deps: RouteDeps) {
     return true;
   }
 
+  // A stop also invalidates requests that are still reading the target catalog.
+  let stopGeneration = 0;
   async function handlePlay(req: IncomingMessage, res: ServerResponse) {
     if (req.method === "GET") {
       const held = cookieValue(header(req, "cookie"), LEASE_COOKIE);
@@ -83,27 +87,35 @@ export function createRouter(deps: RouteDeps) {
     }
     const fromBody = typeof body.lease === "string" ? body.lease : "";
     const lease = fromBody || cookieValue(header(req, "cookie"), LEASE_COOKIE);
-    if (body.op === "release" || body.op === "stop") {
+    if (body.op === "stop") {
+      stopGeneration++;
+      runs.stop();
+      deps.publish();
+      sendJson(res, 200, {
+        ok: true, stopping: runs.stopping, playing: runs.playing || null,
+        holding: Boolean(lease && gate.leaseId() === lease),
+      });
+      return;
+    }
+    if (body.op === "release") {
       if (gate.view().command) {
         sendJson(res, 200, { ok: false, error: "busy", reason: gate.view().holder ? `${gate.view().holder} 正在执行` : "有命令在跑", holding: false });
         return;
       }
-      runs.stop();
       const result = lease && gate.leaseId() === lease ? gate.release(lease) : gate.releaseCurrent();
       deps.publish();
       const extra = result.ok === true ? { "set-cookie": setCookie(LEASE_COOKIE, "") } : undefined;
-      sendJson(res, 200, { ...result, holding: result.ok !== true, playing: null }, extra);
+      sendJson(res, 200, { ...result, holding: Boolean(lease && gate.leaseId() === lease), playing: runs.playing || null }, extra);
       return;
     }
     if (body.op === "run") {
       if (runs.busy) {
-        sendJson(res, 200, { ok: false, error: "busy", reason: runs.playing || "已经在玩", holding: true, playing: runs.playing });
+        sendJson(res, 200, { ok: false, error: "busy", reason: runs.playing || "已经在玩", holding: Boolean(lease && gate.leaseId() === lease), playing: runs.playing });
         return;
       }
       const request = typeof body.request === "string" ? body.request.trim() : "";
       const resume = typeof body.resume === "string" ? body.resume.trim() : "";
       const guide = typeof body.guide === "string" ? body.guide.trim() : "";
-      const rule = typeof body.rule === "string" ? body.rule.trim() : "";
       const games = count(body.games, 20) ?? (body.games === undefined ? 1 : null);
       const turns = count(body.turns, 500) ?? (body.turns === undefined ? 10 : null);
       if (!resume && !request) {
@@ -114,18 +126,41 @@ export function createRouter(deps: RouteDeps) {
         sendJson(res, 400, { ok: false, error: "usage", reason: "攻略名字只能是注册表里的英文标识" });
         return;
       }
-      if (rule && !/^[a-z0-9-]{1,40}$/u.test(rule)) {
-        sendJson(res, 400, { ok: false, error: "usage", reason: "法则名字只能是注册表里的英文标识，或 none" });
-        return;
-      }
       if (games === null || turns === null) {
         sendJson(res, 400, { ok: false, error: "usage", reason: "局数是 1 到 20，每局回合是 1 到 500" });
         return;
       }
-      if (resume && openGame(options.gamesDir, resume).ok !== true) {
-        sendJson(res, 400, { ok: false, error: "usage", reason: "没有这一局" });
+      if (body.spec !== undefined && (resume || !validWorld(body.spec))) {
+        sendJson(res, 400, { ok: false, error: "usage", reason: "请检查新对局的固定开局参数" });
         return;
       }
+      const total = resume ? 1 : games;
+      const generation = stopGeneration;
+      const plan = await runVariants(deps.runnerScript, body, total, resume);
+      if (!plan.ok) { sendJson(res, 400, plan); return; }
+      // The target catalog lookup can yield to another request.
+      if (generation !== stopGeneration || runs.shuttingDown) {
+        sendJson(res, 409, { ok: false, error: "cancelled", reason: "已取消本次安排" });
+        return;
+      }
+      if (runs.busy || gate.activity()) {
+        sendJson(res, 409, { ok: false, error: "busy", reason: "已有任务正在运行" });
+        return;
+      }
+      const found = resume ? openGame(options.gamesDir, resume) : null;
+      if (found && !found.ok) { sendJson(res, 400, found); return; }
+      const commands = plan.variants.map(({ target, rule }, index) => {
+        const args = [deps.runnerScript];
+        if (found) args.push("resume", found.dir, "--turns", String(turns));
+        else {
+          args.push("new", "--request", request, "--turns", String(turns), "--title", `第 ${index + 1} 局`);
+          if (body.spec) args.push("--spec", JSON.stringify(body.spec));
+          if (rule) args.push("--rule", rule);
+        }
+        if (guide) args.push("--guide", guide);
+        if (target) args.push("--target", target);
+        return args;
+      });
       let owned = lease;
       let cookie: string | undefined;
       if (!owned || gate.leaseId() !== owned) {
@@ -137,50 +172,16 @@ export function createRouter(deps: RouteDeps) {
         owned = claimed.lease;
         cookie = setCookie(LEASE_COOKIE, owned);
       }
-      const total = resume ? 1 : games;
-      const argsFor = (index: number): string[] | { ok: false; error: "usage"; reason: string } => {
-        const args = [deps.runnerScript];
-        if (resume) {
-          const found = openGame(options.gamesDir, resume);
-          if (found.ok !== true) return found;
-          args.push("resume", found.dir, "--turns", String(turns));
-        } else {
-          args.push("new", "--request", request, "--turns", String(turns), "--title", `第 ${index} 局`);
-          if (rule) args.push("--rule", rule);
-        }
-        if (guide) args.push("--guide", guide);
-        return args;
-      };
-      const first = argsFor(1);
-      if (!Array.isArray(first)) {
-        sendJson(res, 400, first);
+      if (!gate.pin(owned, true)) {
+        sendJson(res, 409, { ok: false, error: "busy", reason: "操作权已被占用" });
         return;
       }
-      const token = runs.token();
-      runs.playing = `正在玩第 1/${total} 局，每局 ${turns} 回合`;
-      gate.pin(owned, true);
-      deps.publish();
       const childEnv = sessionEnv(options.gamesDir, owned);
-      void (async () => {
-        let note = "";
-        try {
-          for (let index = 1; index <= total && token === runs.token(); index += 1) {
-            const args = argsFor(index);
-            if (!Array.isArray(args)) { note = args.reason; break; }
-            runs.playing = `正在玩第 ${index}/${total} 局，每局 ${turns} 回合`;
-            deps.publish();
-            const code = await runs.runOnce(args, childEnv, token);
-            if (token !== runs.token()) return;
-            if (code !== 0) { note = `第 ${index} 局没有完成`; break; }
-          }
-        } finally {
-          gate.pin(owned, false);
-        }
-        if (token !== runs.token()) return;
-        runs.playing = note;
+      childEnv.CIV2AGENT_PYTHON = options.python;
+      runs.start(commands, childEnv, turns, deps.publish, () => {
+        gate.pin(owned, false);
         gate.release(owned);
-        deps.publish();
-      })();
+      });
       sendJson(res, 200, { ok: true, holding: true, playing: runs.playing, games: total, turns }, cookie ? { "set-cookie": cookie } : undefined);
       return;
     }
@@ -201,6 +202,7 @@ export function createRouter(deps: RouteDeps) {
     sendJson(res, 200, { ...result, holding: Boolean(lease) && gate.leaseId() === lease });
   }
 
+  let writingRule = false;
   async function handleGameRule(req: IncomingMessage, res: ServerResponse, url: URL) {
     if (req.method === "POST" && !contentTypeIs(req, "application/json")) {
       sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/json" });
@@ -234,8 +236,34 @@ export function createRouter(deps: RouteDeps) {
       sendJson(res, 400, { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "请求不是 JSON" });
       return;
     }
+    if (body.id !== undefined && body.id !== active.id) {
+      sendJson(res, 409, { ok: false, error: "changed", reason: "现场已切换，请重新打开法则" });
+      return;
+    }
+    if (writingRule) {
+      sendJson(res, 409, { ok: false, error: "busy", reason: "正在写入法则，请稍后再试" });
+      return;
+    }
+    writingRule = true;
+    try {
+      if (body.expectedHash !== undefined && body.expectedHash !== await ruleHash(active.dir)) {
+        sendJson(res, 409, { ok: false, error: "changed", reason: "法则已被修改，请重新载入后对比草稿。" });
+        return;
+      }
+      const lock = await readActive(options.gamesDir);
+      if (!lock || active.dir !== lock.dir) {
+        sendJson(res, 409, { ok: false, error: "changed", reason: "现场已切换，请重新打开法则" });
+        return;
+      }
+      await writeRule(body, active.dir, lease, res);
+    } finally {
+      writingRule = false;
+    }
+  }
+
+  async function writeRule(body: Record<string, unknown>, dir: string, lease: string | null, res: ServerResponse) {
     if (typeof body.use === "string") {
-      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", active.dir, "--use", body.use], 8000, lease);
+      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", dir, "--use", body.use], 8000, lease);
       sendJson(res, result.ok === true ? 200 : 400, result);
       return;
     }
@@ -247,7 +275,7 @@ export function createRouter(deps: RouteDeps) {
     const file = path.join(folder, "rule.md");
     try {
       await writeFile(file, body.text, "utf8");
-      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", active.dir, "--file", file], 8000, lease);
+      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", dir, "--file", file], 8000, lease);
       sendJson(res, result.ok === true ? 200 : 400, result);
     } finally {
       await rm(folder, { recursive: true, force: true });
@@ -258,7 +286,7 @@ export function createRouter(deps: RouteDeps) {
     { test: url => url.pathname === "/mcp", run: async (req, res) => { await deps.mcp.handle(req, res); } },
     {
       test: (url, req) => req.method === "GET" && Boolean(options.token) && Boolean(url.searchParams.get("token")),
-      run: async (req, res, url) => {
+      run: async (_req, res, url) => {
         const given = url.searchParams.get("token") ?? "";
         if (!pageAllowed(`Bearer ${given}`, undefined, options.token)) {
           sendHtml(res, 401, loginPage(true));
@@ -336,6 +364,13 @@ export function createRouter(deps: RouteDeps) {
     },
     { test: url => url.pathname === "/play", run: async (req, res) => { if (!deny(req, res, false)) await handlePlay(req, res); } },
     {
+      test: (url, req) => url.pathname === "/targets" && req.method === "GET",
+      run: async (req, res) => {
+        if (deny(req, res, false)) return;
+        sendJson(res, 200, { ok: true, ...await readTargets(deps.runnerScript) });
+      },
+    },
+    {
       test: (url, req) => url.pathname === "/games" && req.method === "GET",
       run: async (req, res) => {
         if (deny(req, res, false)) return;
@@ -347,18 +382,7 @@ export function createRouter(deps: RouteDeps) {
       test: (url, req) => url.pathname === "/record" && req.method === "GET",
       run: async (req, res, url) => {
         if (deny(req, res, false)) return;
-        const part = url.searchParams.get("part") || "";
-        if (!["rule", "notes", "turns", "strategy"].includes(part)) {
-          sendJson(res, 400, { ok: false, error: "usage", reason: "part 只能是 rule、notes、turns、strategy" });
-          return;
-        }
-        const turnRaw = url.searchParams.get("turn");
-        const turn = turnRaw === null || turnRaw === "" ? undefined : Number(turnRaw);
-        const result = await readRecord(options.gamesDir, {
-          id: url.searchParams.get("id") || "",
-          part,
-          turn: Number.isInteger(turn) ? turn : undefined,
-        });
+        const result = await pageRecord(options.gamesDir, url.searchParams);
         sendJson(res, result.ok === true ? 200 : 400, result);
       },
     },
@@ -434,8 +458,7 @@ export function createRouter(deps: RouteDeps) {
       if (entry.test(url, req)) { await entry.run(req, res, url); return; }
     }
     const name = url.pathname === "/" ? "index.html" : path.basename(url.pathname);
-    const pub = name === "app.js" || name === "app.css";
-    if (!pub && deny(req, res, true)) return;
+    if (deny(req, res, true)) return;
     try {
       const body = await readFile(path.join(options.webDir, name));
       res.writeHead(200, { "content-type": FILE_TYPES[path.extname(name)] ?? "application/octet-stream", "cache-control": "no-cache" });

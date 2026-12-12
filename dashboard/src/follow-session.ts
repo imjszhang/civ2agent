@@ -1,10 +1,13 @@
 import path from "node:path";
+import { stat } from "node:fs/promises";
 import { commandFromLog, earlierUsage, freshTail, latestEvents, piecesFromRuntime, readActive, readAppended, readPlanBrief, readSession, type Tail } from "./follow.js";
 import { foldUsage, mergeRun, runChanged } from "./project.js";
 import { retainActions, retainCommands, retainThoughts } from "./retain.js";
 import type { Piece, Snapshot } from "./types.js";
 
-export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broadcast: (event: string, data: unknown) => void) {
+export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broadcast: (event: string, data: unknown) => void, onChange: () => void) {
+  let revision = "";
+  let checkAt = 0;
   let sessionDir: string | null = null;
   let eventsTail: Tail = freshTail();
   let logTail: Tail = freshTail();
@@ -52,13 +55,14 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
   }
 
   function clearSession() {
+    onChange();
     snapshot.earlier = null;
     broadcast("earlier", null);
     clearAgent();
     snapshot.commands = [];
     snapshot.session = null;
     broadcast("reset", { scope: "session" });
-    broadcast("session", null);
+    if (!sessionDir) broadcast("session", null);
   }
 
   return async function followSession() {
@@ -66,6 +70,8 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
     const dir = lock?.dir ?? null;
     if (dir !== sessionDir) {
       sessionDir = dir;
+      revision = "";
+      checkAt = 0;
       eventsTail = freshTail();
       logTail = freshTail();
       plannedFile = null;
@@ -77,6 +83,24 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
       }
     }
     if (!sessionDir) return;
+    if (Date.now() >= checkAt) {
+      checkAt = Date.now() + 1000;
+      const dir = sessionDir;
+      const files = ["session.json", "agent/strategy.md", "agent/strategy", "agent/rule.md", "turns.jsonl", "runs.jsonl", "snapshots"];
+      const stamp = (await Promise.all(files.map(file => stat(path.join(dir, file))
+        .then(s => s.mtimeMs).catch(() => 0)))).join(",");
+      if (stamp !== revision && lock) {
+        if (revision && stamp.split(",")[0] !== revision.split(",")[0]) {
+          const updated = await readSession(dir, lock);
+          if (updated?.title !== snapshot.session?.title || updated?.status !== snapshot.session?.status) {
+            snapshot.session = updated;
+            broadcast("session", snapshot.session);
+          }
+        }
+        broadcast("revision", { id: lock.id });
+      }
+      revision = stamp;
+    }
     const events = await latestEvents(sessionDir);
     if (events !== eventsTail.path) {
       snapshot.earlier = await earlierUsage(sessionDir, events);

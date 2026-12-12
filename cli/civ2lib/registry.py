@@ -1,4 +1,5 @@
 """Guides and rules kept beside a match, and the brief the agent reads."""
+import hashlib
 import json
 import shutil
 import sys
@@ -123,16 +124,18 @@ def archive_rule(path):
     src = path / "agent" / "rule.md"
     if not src.is_file():
         return None
-    text = src.read_text(encoding="utf-8")
-    if not text.strip():
+    # Match the runner's hash even when the rule was written on another OS.
+    raw = src.read_bytes()
+    if not raw.decode("utf-8").strip():
         return None
     folder = path / "agent" / "rules"
     folder.mkdir(parents=True, exist_ok=True)
     previous = rule_versions(path)
     number = (previous[-1].get("version") or 0) + 1 if previous else 1
     name = f"v{number:04d}.md"
-    (folder / name).write_text(text, encoding="utf-8")
-    record = {"version": number, "time": now(), "file": name, "bytes": len(text.encode("utf-8"))}
+    (folder / name).write_bytes(raw)
+    record = {"version": number, "time": now(), "file": name,
+              "hash": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
     append_jsonl(folder / "log.jsonl", record)
     return record
 
@@ -160,10 +163,13 @@ def rule_state(path, session, version=None):
         found = next((row for row in versions if row.get("version") == version), None)
         if found is None:
             raise SessionError("usage", f"没有第 {version} 版")
-        text = (path / "agent" / "rules" / found["file"]).read_text(encoding="utf-8")
-    else:
-        text = target.read_text(encoding="utf-8") if target.is_file() else ""
+        target = path / "agent" / "rules" / f"v{version:04d}.md"
+    raw = target.read_bytes() if version is not None or target.is_file() else None
+    # Bind an edit to the exact bytes that provided its text. Keep read_text's
+    # newline convention for the editor and existing CLI consumers.
+    text = (raw or b"").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     return {"ok": True, "dir": str(path), "rule": session.get("rule"), "text": text,
+            "id": session.get("id"), "hash": None if raw is None else hashlib.sha256(raw).hexdigest(),
             "version": version, "versions": versions}
 
 

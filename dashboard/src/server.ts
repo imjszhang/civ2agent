@@ -84,7 +84,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
 
   function publish() {
     const view = gate.view();
-    const next: GatewayView = { lan, ...view, playing: runs.playing || null };
+    const next: GatewayView = {
+      lan, ...view, playing: runs.playing || null, stopping: runs.stopping,
+      playError: runs.playError || null, playNotice: runs.playNotice || null,
+    };
     if (JSON.stringify(next) === JSON.stringify(snapshot.gateway)) return;
     snapshot.gateway = next;
     broadcast("gateway", next);
@@ -96,8 +99,12 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     broadcast("game", next);
   }
 
-  const followSession = createSessionFollower(options.gamesDir, snapshot, broadcast);
   const game = createGameFollower(pipePath, snapshot, gate, showGame, lease);
+  const followSession = createSessionFollower(options.gamesDir, snapshot, broadcast, () => {
+    // Different games can report the same turn. Never reuse another game's tiles.
+    game.markWrite();
+    showGame(emptyGame());
+  });
 
   function markWrite() {
     game.markWrite();
@@ -130,7 +137,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     runnerScript: options.runner ?? path.join(AGENT, "runner", "civ2-play.mjs"),
     markWrite,
   });
-  const server = createServer((req, res) => { void route(req, res); });
+  const server = createServer((req, res) => {
+    if (runs.shuttingDown) { res.writeHead(503).end(); return; }
+    void route(req, res);
+  });
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -159,15 +169,21 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     port: bound,
     url: `http://${pageHost}:${bound}`,
     async close() {
+      const drained = runs.shutdown();
+      publish();
+      await drained;
       stopped = true;
-      runs.stop();
       const held = gate.leaseId();
       if (held) lease.queueRelease(held);
       if (lease.hasPending()) await lease.syncLease().catch(() => undefined);
       for (const client of clients) client.end();
       clients.clear();
       await mcp.close();
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        // EventSource clients can start reconnecting during teardown.
+        server.closeAllConnections();
+      });
     },
   };
 }
@@ -177,11 +193,11 @@ function optionsFromEnv(): DashboardOptions {
     host: process.env.DASHBOARD_HOST || "127.0.0.1",
     port: Number(process.env.DASHBOARD_PORT || 4732),
     token: process.env.DASHBOARD_TOKEN || "",
-    python: process.env.CIV2AGENT_PYTHON || "python",
+    python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
     ctl: path.join(AGENT, "cli", "civ2ctl.py"),
     session: path.join(AGENT, "cli", "civ2session.py"),
     gamesDir: process.env.CIV2AGENT_GAMES_DIR || path.join(AGENT, "games"),
-    webDir: path.join(DASHBOARD, "web"),
+    webDir: path.join(DASHBOARD, "dist"),
     idleMs: Number(process.env.GATE_LEASE_IDLE_MS || 600_000),
   };
 }
@@ -199,6 +215,14 @@ if (invokedDirectly()) {
   const options = optionsFromEnv();
   startDashboard(options).then(running => {
     for (const line of listenLines(options.host, running.port)) console.log(line);
+    let closing = false;
+    const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      void running.close().catch(() => { process.exitCode = 1; });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
   }).catch(error => {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

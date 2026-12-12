@@ -314,7 +314,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="cmd", metavar="命令", parser_class=Parser)
     sub.required = True
     for command in COMMANDS:
-        p = sub.add_parser(command.name, help=command.help, description=command.help)
+        p = sub.add_parser(command.name, help=command.help.replace("%", "%%"), description=command.help)
         add_globals(p, suppress=True)
         for param in command.params:
             add_param(p, param)

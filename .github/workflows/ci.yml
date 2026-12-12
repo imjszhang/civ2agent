@@ -38,7 +38,8 @@ jobs:
         working-directory: dashboard
         run: |
           npm ci
-          npx tsc --noEmit -p .
+          npm run check
+          npm run build
           npm test
 
       - name: Build (MSVC, Win32)

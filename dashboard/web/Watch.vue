@@ -1,0 +1,168 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import Icon from "./Icon.vue";
+import MapCanvas from "./MapCanvas.vue";
+import Timeline from "./Timeline.vue";
+import Journal from "./Journal.vue";
+import Film from "./Film.vue";
+import { useAtlas } from "./atlas";
+import { useLive } from "./live";
+import { number, year } from "./model";
+
+const a = useAtlas(),
+  live = useLive();
+const civ = computed(
+  () =>
+    a.board.civ?.name ||
+    a.book?.index.civ ||
+    a.book?.index.title ||
+    (a.atLive && live.session?.title) ||
+    "文明观测台"
+);
+const progress = computed(() => (!a.row.cost ? 0 : Math.min(100, ((a.row.beakers || 0) / a.row.cost) * 100)));
+const stale = computed(() => a.board.turn != null && a.board.turn !== a.shown);
+const openGame = computed(() => a.atLive && !a.history && !a.comparing);
+const info = computed(() => {
+  if (a.error) return a.error;
+  if (a.chapter?.warning) return a.chapter.warning;
+  if (!openGame.value) return "";
+  if (live.gateway.stopping) return live.gateway.playing;
+  if (live.gateway.playError) return live.gateway.playError;
+  if (live.game.dialog) return "等待应答 · " + (live.game.dialog.title || "游戏对话框");
+  if (live.game.cityWindow) return "城市窗口 · " + (live.game.cityWindow.name || "等待关闭");
+  if (live.game.taxWindow) return "税率窗口已打开";
+  if (live.game.busy) return live.game.reason;
+  if (live.game.notice) return [live.game.notice.title, live.game.notice.text].filter(Boolean).join(" ");
+  if (!live.game.inGame) return live.gateway.playing || live.gateway.playNotice || live.game.reason || "等待游戏连接";
+  return "";
+});
+const sheet = ref(window.innerHeight < 710 ? 37 : 43);
+watch(
+  () => a.panel,
+  () => {
+    if (sheet.value < 30) sheet.value = 43;
+  }
+);
+const returnLabel = computed(() =>
+  a.source.mode === "record" ? (a.turn === a.latest ? "全部对局" : "回到最新") : a.demo ? "回到 T48" : "回到现场"
+);
+function returnToLatest() {
+  if (a.source.mode === "record" && a.turn === a.latest) a.navigate("games");
+  else a.go();
+}
+let startY = 0,
+  initial = 0;
+function lift(e: PointerEvent) {
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  startY = e.clientY;
+  initial = sheet.value;
+}
+function slide(e: PointerEvent) {
+  if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId))
+    sheet.value = Math.min(78, Math.max(12, initial + ((startY - e.clientY) * 100) / window.innerHeight));
+}
+function hold(e: PointerEvent) {
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  a.comparing = true;
+}
+</script>
+
+<template>
+  <div class="watch" :class="{ focused: a.focus || a.film }" :style="{ '--sheet': sheet + '%' }">
+    <div class="atlas">
+      <section class="viewport" aria-label="文明地图">
+        <MapCanvas :key="a.source.id || a.source.mode" />
+        <div class="shade"></div>
+        <div class="vitals">
+          <div class="standard"><Icon name="temple" :size="30" /></div>
+          <div class="identity">
+            <h1>{{ civ }}</h1>
+            <div :key="a.shown">{{ year(a.row.year) }} <b>·</b> 第 {{ a.shown ?? "—" }} 回合</div>
+          </div>
+          <div class="measures">
+            <button @click="a.selectPanel('cities')">
+              <Icon name="arch" />{{ number(a.row.cities?.length) }} 城
+            </button>
+            <span><Icon name="coin" />{{ number(a.row.gold) }} 金</span>
+            <span class="science"
+              ><Icon name="flask" />
+              <span>{{ a.row.research || "暂无研究" }}</span>
+              <small v-if="a.row.cost">{{ number(a.row.beakers) }} / {{ a.row.cost }}</small>
+              <i v-if="a.row.cost"><b :style="{ width: progress + '%' }"></b></i>
+            </span>
+          </div>
+        </div>
+        <div v-if="!a.board.tiles.length && !a.pending" class="nothing">
+          <Icon name="map" :size="42" />
+          <h2>
+            {{
+              a.loading || !live.ready
+                ? "正在展开地图"
+                : openGame && !live.game.inGame
+                  ? "等待游戏局面"
+                  : "暂无可见地图"
+            }}
+          </h2>
+          <p v-if="!a.loading && live.ready">
+            {{
+              openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
+            }}
+          </p>
+          <button class="primary" v-if="openGame" @click="a.controls = true">打开操作台</button>
+          <button class="primary" v-else-if="a.error" @click="a.refresh()">重新加载</button>
+        </div>
+        <button v-if="info" class="map-note glass" @click="openGame ? (a.controls = true) : a.refresh()">
+          {{ info }} <Icon name="chev" :size="14" />
+        </button>
+        <div
+          v-if="stale || a.comparing || (openGame && !a.current && a.board.turn != null)"
+          class="map-source glass"
+        >
+          {{ a.comparing ? "对照中 · " : ""
+          }}{{ a.board.turn != null ? "地图来自 T" + a.board.turn + " 快照" : "没有地图记录" }}
+        </div>
+        <button
+          v-if="a.previous != null && !a.film"
+          class="compare glass"
+          :class="{ archive: a.history }"
+          :aria-label="'按住对照 T' + a.previous"
+          :aria-pressed="a.comparing"
+          @pointerdown="hold"
+          @pointerup="a.comparing = false"
+          @pointercancel="a.comparing = false"
+          @lostpointercapture="a.comparing = false"
+          @contextmenu.prevent
+          @keydown.space.prevent="a.comparing = true"
+          @keyup.space="a.comparing = false"
+        >
+          <Icon name="history" :size="16" /><span>按住空格 · </span>对照 T{{ a.previous
+          }}<em>{{ a.priorStrategy.goals.length ? "计划" : "局面" }}</em>
+        </button>
+        <button v-if="a.history && !a.film" class="origin glass" :aria-label="returnLabel" @click="returnToLatest">
+          <span>T{{ a.turn }} · 只读</span><b>{{ returnLabel }}</b
+          ><Icon name="arrow" :size="16" />
+        </button>
+        <span v-else-if="!a.film" class="watermark"
+          >{{ a.demo ? "示例地图" : a.current ? "现场" : a.source.mode === "live" ? "等待连接" : "复盘" }}　/　{{
+            a.board.tiles.length
+          }}
+          格</span
+        >
+        <Film v-if="a.film" />
+      </section>
+      <Timeline v-if="!a.focus && !a.film" />
+    </div>
+    <aside v-if="!a.focus && !a.film" class="journal">
+      <button
+        class="grip"
+        aria-label="调整信息面板高度"
+        @pointerdown="lift"
+        @pointermove="slide"
+        @keydown.enter.prevent="sheet = sheet > 50 ? 43 : 72"
+        @keydown.space.prevent="sheet = sheet > 50 ? 43 : 72"
+        @dblclick="sheet = sheet > 50 ? 43 : 72"
+      ></button>
+      <Journal />
+    </aside>
+  </div>
+</template>

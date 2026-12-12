@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted } from "vue";
 import { useAtlas } from "./atlas";
 import { useLive } from "./live";
 import Icon from "./Icon.vue";
 import Watch from "./Watch.vue";
 import Library from "./Library.vue";
-import Start from "./Start.vue";
 import Rules from "./Rules.vue";
 import Lab from "./Lab.vue";
 import Controls from "./Controls.vue";
@@ -13,35 +12,16 @@ import Controls from "./Controls.vue";
 const a = useAtlas(),
   live = useLive();
 const nav = [
-  { key: "start", text: "开局", icon: "flag", click: () => a.start() },
   { key: "map", text: "观战", icon: "map", click: a.watchLive },
   { key: "games", text: "复盘", icon: "history", click: () => a.navigate("games") },
   { key: "rules", text: "法则", icon: "book", click: () => a.rules() },
-  { key: "lab", text: "实验室", icon: "flask", click: () => a.navigate("lab") },
+  { key: "lab", text: "对局比较", icon: "trend", click: () => a.navigate("lab") },
 ] as const;
 const active = computed(() => (a.page === "map" && a.history ? "games" : a.page));
 const sample = computed(() => a.page === "map" && a.demo);
-const started = live.connect();
-let first = true;
-watch([() => live.ready, () => live.present], async ([ready, present]) => {
-  if (!ready) return;
-  if (first) {
-    first = false;
-    if (location.hash === "#demo") {
-      await a.open("demo");
-      return;
-    }
-    if (present) {
-      a.watchLive();
-      return;
-    }
-    await live.refreshGames();
-    if (a.page !== "map" || live.present) return;
-    const latest = live.games[0];
-    if (latest) void a.open(latest.active ? "live" : "record", latest.id);
-    else void a.open("demo");
-  } else if (present && a.page === "map" && a.demo && location.hash !== "#demo") a.watchLive();
-});
+const waiting = computed(() => a.atLive && !a.history && !live.present);
+if (location.hash === "#demo") void a.open("demo");
+const disconnect = live.connect();
 function keydown(event: KeyboardEvent) {
   if (event.key === "Escape") {
     if (a.controls) a.controls = false;
@@ -51,6 +31,7 @@ function keydown(event: KeyboardEvent) {
   }
   if (
     a.page !== "map" ||
+    waiting.value ||
     a.controls ||
     a.film ||
     event.altKey ||
@@ -81,7 +62,7 @@ onMounted(() => {
   document.addEventListener("visibilitychange", a.visibility);
 });
 onBeforeUnmount(() => {
-  started();
+  disconnect();
   document.removeEventListener("keydown", keydown);
   window.removeEventListener("keyup", release);
   window.removeEventListener("blur", release);
@@ -110,11 +91,11 @@ onBeforeUnmount(() => {
         @click="a.controls = true"
         aria-label="现场状态与操作"
       >
-        <i></i>{{ sample && live.connected && !live.present ? "示例对局" : live.state }}
-        <span v-if="sample" class="demo-label">{{ live.present ? "示例 · 只读" : "只读" }}</span>
+        <i></i>{{ live.state }}
+        <span v-if="sample" class="demo-label">示例 · 只读</span>
       </button>
       <button
-        v-if="a.page === 'map'"
+        v-if="a.page === 'map' && !waiting"
         class="focus-button"
         @click="a.focus = !a.focus"
         :aria-label="a.focus ? '返回观战台' : '专注地图'"
@@ -129,7 +110,6 @@ onBeforeUnmount(() => {
   </header>
   <main>
     <Watch v-if="a.page === 'map'" />
-    <Start v-else-if="a.page === 'start'" />
     <Library v-else-if="a.page === 'games'" />
     <Rules v-else-if="a.page === 'rules'" />
     <Lab v-else />

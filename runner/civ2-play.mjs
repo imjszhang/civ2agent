@@ -80,7 +80,7 @@ async function control() {
   const controller = new AbortController();
   process.once("SIGINT", () => { say("stopping after this step (Ctrl+C again to force)"); controller.abort(); });
   if (process.send) {
-    // The Dashboard can request stop even before we have loaded the target.
+    // An IPC parent can cancel before the target has loaded.
     await new Promise(resolve => {
       const stop = () => { controller.abort(); resolve(); };
       process.once("disconnect", stop);

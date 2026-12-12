@@ -19,7 +19,8 @@ export const useLive = defineStore("live", () => {
     lan: false,
     command: null,
     last: null,
-    playing: null,
+    source: null,
+    revision: 0,
     holder: null,
     since: null,
   });
@@ -30,23 +31,23 @@ export const useLive = defineStore("live", () => {
   const revision = ref(0),
     games = ref<Game[]>([]),
     gamesError = ref(""),
-    guides = ref<Choice[]>([]),
-    rules = ref<Choice[]>([{ name: "basic", title: "基本" }]),
-    targets = ref<string[]>([]),
-    defaultTarget = ref("");
-  const running = computed(() => Boolean(gateway.value.playing));
-  const busy = computed(() => Boolean(gateway.value.command || running.value || pending.value));
-  const present = computed(() => Boolean(session.value || game.value.inGame || game.value.dialog || running.value));
-  const model = computed(() => run.value?.target || run.value?.adapter || "Agent");
+    rules = ref<Choice[]>([{ name: "basic", title: "基本" }]);
+  const busy = computed(() => Boolean(gateway.value.command || pending.value));
+  const present = computed(() => Boolean(session.value || game.value.inGame || game.value.dialog));
+  const owner = computed(() => {
+    if (!connected.value) return "连接中断，待确认";
+    const { source, holder } = gateway.value;
+    if (source === "mcp") return "MCP 客户端 · " + holder;
+    if (source === "page") return holding.value ? "手动 · 本浏览器" : "手动 · 其他浏览器";
+    return "无人持有";
+  });
   const state = computed(() => {
     if (!connected.value) return ready.value ? "连接中断 · 重连中" : "正在连接";
-    if (gateway.value.command) return "执行 " + gateway.value.command;
-    if (gateway.value.stopping) return "停止中";
-    if (gateway.value.playError) return gateway.value.playError;
-    if (running.value || (!gateway.value.playNotice && run.value?.status === "running")) return model.value + " 托管中";
+    const { source, command } = gateway.value;
+    if (command) return (source === "mcp" ? "MCP" : "手动") + " · " + command;
+    if (source) return owner.value;
     if (game.value.dialog) return "等待应答";
-    if (session.value || game.value.inGame) return "等待操作";
-    return "未开局";
+    return present.value ? "等待操作" : "等待开局";
   });
   let gamesRequest = 0,
     leaseRequest = 0;
@@ -77,10 +78,9 @@ export const useLive = defineStore("live", () => {
     if (pending.value) throw new Error("上一条操作尚未完成");
     pending.value = true;
     try {
-      const result = await api<{ holding: boolean; playing?: string; reason?: string }>("/play", body);
+      const result = await api<{ holding: boolean; reason?: string }>("/play", body);
       ++leaseRequest;
       holding.value = result.holding;
-      if (result.playing && !gateway.value.holder) void checkLease();
       return result;
     } catch (e) {
       void checkLease();
@@ -155,8 +155,13 @@ export const useLive = defineStore("live", () => {
       void refreshGames();
     });
     listen<GatewayView>("gateway", (data) => {
-      if (gateway.value.holder !== data.holder) void checkLease();
+      const changed = gateway.value.revision !== data.revision;
       gateway.value = data;
+      if (changed) {
+        ++leaseRequest;
+        holding.value = false;
+        if (data.source === "page") void checkLease();
+      }
     });
     listen<RunView>("run", (data) => {
       run.value = data;
@@ -170,20 +175,9 @@ export const useLive = defineStore("live", () => {
     });
     for (const event of ["action", "command", "thought", "prompt"])
       listen(event, (data) => push({ event, data } as Piece));
-    void api<{ guides: Choice[] }>("/guides")
-      .then((v) => {
-        guides.value = v.guides || [];
-      })
-      .catch(() => {});
     void api<{ rules: Choice[] }>("/rules")
       .then((v) => {
         if (v.rules?.length) rules.value = v.rules;
-      })
-      .catch(() => {});
-    void api<{ targets: string[]; default: string }>("/targets")
-      .then((v) => {
-        targets.value = v.targets;
-        defaultTarget.value = v.default;
       })
       .catch(() => {});
     return () => stream.close();
@@ -192,9 +186,8 @@ export const useLive = defineStore("live", () => {
     connected,
     ready,
     busy,
-    running,
     present,
-    model,
+    owner,
     state,
     gateway,
     session,
@@ -210,9 +203,6 @@ export const useLive = defineStore("live", () => {
     games,
     gamesError,
     rules,
-    guides,
-    targets,
-    defaultTarget,
     checkLease,
     play,
     revision,

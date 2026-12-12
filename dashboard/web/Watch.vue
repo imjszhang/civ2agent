@@ -22,18 +22,17 @@ const civ = computed(
 const progress = computed(() => (!a.row.cost ? 0 : Math.min(100, ((a.row.beakers || 0) / a.row.cost) * 100)));
 const stale = computed(() => a.board.turn != null && a.board.turn !== a.shown);
 const openGame = computed(() => a.atLive && !a.history && !a.comparing);
+const endpoint = new URL("/mcp", location.origin).href;
 const info = computed(() => {
   if (a.error) return a.error;
   if (a.chapter?.warning) return a.chapter.warning;
   if (!openGame.value) return "";
-  if (live.gateway.stopping) return live.gateway.playing;
-  if (live.gateway.playError) return live.gateway.playError;
   if (live.game.dialog) return "等待应答 · " + (live.game.dialog.title || "游戏对话框");
   if (live.game.cityWindow) return "城市窗口 · " + (live.game.cityWindow.name || "等待关闭");
   if (live.game.taxWindow) return "税率窗口已打开";
   if (live.game.busy) return live.game.reason;
   if (live.game.notice) return [live.game.notice.title, live.game.notice.text].filter(Boolean).join(" ");
-  if (!live.game.inGame) return live.gateway.playing || live.gateway.playNotice || live.game.reason || "等待游戏连接";
+  if (!live.game.inGame) return live.game.reason || "等待游戏连接";
   return "";
 });
 const sheet = ref(window.innerHeight < 710 ? 37 : 43);
@@ -68,7 +67,30 @@ function hold(e: PointerEvent) {
 </script>
 
 <template>
-  <div class="watch" :class="{ focused: a.focus || a.film }" :style="{ '--sheet': sheet + '%' }">
+  <div v-if="openGame && !live.present" class="waiting desk">
+    <section class="cover">
+      <MapCanvas preview />
+      <div class="cover-copy">
+        <div class="cover-mark"><Icon name="temple" :size="25" /> CIV2AGENT　/　示例地图</div>
+        <h1>文明观测台</h1>
+        <button @click="a.open('demo')"><Icon name="map" />查看只读示例 <Icon name="arrow" /></button>
+      </div>
+    </section>
+    <section class="standby paper">
+      <div class="eyebrow">观战　/　{{ live.connected ? "已连接游戏主机" : live.state }}</div>
+      <h2>{{ live.gateway.command ? "等待游戏画面" : "等待对局" }}</h2>
+      <p v-if="live.gateway.command">游戏主机正在执行 {{ live.gateway.command }}。画面就绪后将自动显示。</p>
+      <p v-else>请在 MCP 客户端开局或续玩。对局开始后，这里会自动显示现场地图。</p>
+      <label>MCP 服务地址<input readonly :value="endpoint" @click="($event.target as HTMLInputElement).select()" /></label>
+      <p class="hint" v-if="live.connected && !live.gateway.lan">当前仅限主机本机连接。远端客户端需要先在主机上启用局域网访问。</p>
+      <p class="hint">自动操作由 MCP 客户端决定。需要手动干预时，打开操作台查看操作权并接管。</p>
+      <div class="buttons">
+        <button class="primary" @click="a.navigate('games')"><Icon name="history" />历史对局</button>
+        <button class="secondary" @click="a.controls = true"><Icon name="controls" />打开操作台</button>
+      </div>
+    </section>
+  </div>
+  <div v-else class="watch" :class="{ focused: a.focus || a.film }" :style="{ '--sheet': sheet + '%' }">
     <div class="atlas">
       <section class="viewport" aria-label="文明地图">
         <MapCanvas :key="a.source.id || a.source.mode" />

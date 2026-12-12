@@ -7,10 +7,10 @@ import Icon from "./Icon.vue";
 
 const a = useAtlas(),
   live = useLive();
-const tab = ref<"actions" | "commands" | "thoughts">("actions");
+const tab = ref<"actions" | "commands" | "thoughts">("commands");
 const feed = ref<HTMLElement>();
 const stream = computed(() => live[tab.value]);
-const tabs = { actions: "行动", commands: "命令", thoughts: "思考" };
+const tabs = { commands: "对局命令", actions: "分段行动", thoughts: "分段思考" };
 const usage = computed(() => live.run?.usage);
 const model = computed(() => {
   const r = live.run;
@@ -42,7 +42,7 @@ watch(
   <div class="eyebrow">运行记录　/　{{ a.history ? "回顾" : a.demo ? "示例" : "现场" }}</div>
   <template v-if="a.demo">
     <h2>只读示例</h2>
-    <p>这里展示示例对局的局面和策略。连接真实游戏后，可查看 Agent、用量、工具调用和命令。</p>
+    <p>这里展示示例对局的局面和策略。进入现场可查看操作权和对局命令。</p>
     <dl>
       <dt>回合</dt>
       <dd>T{{ a.shown }}</dd>
@@ -51,25 +51,35 @@ watch(
       <dt>操作权</dt>
       <dd>无</dd>
     </dl>
-    <button class="primary wide" @click="a.start()">配置新局<Icon name="arrow" /></button>
+    <button class="primary wide" @click="a.watchLive()">前往现场<Icon name="arrow" /></button>
   </template>
   <template v-else-if="a.atLive && !a.history && !a.comparing">
-    <h2>{{ live.state }}</h2>
-    <p class="hint">
-      {{ live.session?.title }} · {{ live.gateway.holder ? "操作权归 " + live.gateway.holder : "操作权空闲" }}
-    </p>
+    <h2>{{ live.session?.title || "游戏现场" }}</h2>
     <dl>
-      <dt>Agent</dt>
-      <dd>{{ [live.run?.adapter, live.run?.target].filter(Boolean).join(" · ") || "等待运行" }}</dd>
-      <dt>状态</dt>
-      <dd>{{ formatStatus(live.run?.status) }}</dd>
+      <dt>操作权</dt>
+      <dd>{{ live.owner }}</dd>
+      <template v-if="live.connected && live.gateway.command">
+        <dt>执行中</dt>
+        <dd>{{ live.gateway.command }}</dd>
+      </template>
+    </dl>
+    <p class="hint" v-if="live.connected && live.gateway.source === 'mcp'">
+      MCP 客户端自行决策。它使用的模型和思考过程不会自动写入主机的分段记录。
+    </p>
+    <button class="link" @click="a.controls = true">打开操作台<Icon name="arrow" /></button>
+    <h3 v-if="live.run">主机最近的运行分段</h3>
+    <dl v-if="live.run">
+      <dt>分段 Agent</dt>
+      <dd>{{ [live.run.adapter, live.run.target].filter(Boolean).join(" · ") || "未回报" }}</dd>
+      <dt>记录状态</dt>
+      <dd>{{ formatStatus(live.run.status) }}</dd>
       <dt>模型</dt>
       <dd>{{ model }}</dd>
       <dt>推理强度</dt>
-      <dd>{{ live.run?.effort || "未设置" }}</dd>
+      <dd>{{ live.run.effort || "未设置" }}</dd>
       <dt>本段 Token</dt>
       <dd>{{ number(usage?.total) }}</dd>
-      <dt v-if="live.earlier">本局 Token</dt>
+      <dt v-if="live.earlier">分段合计</dt>
       <dd v-if="live.earlier">{{ number(live.earlier.total + (usage?.total || 0)) }}</dd>
     </dl>
     <p class="hint" v-if="usage">
@@ -91,14 +101,13 @@ watch(
         {{ "command" in item ? item.command + (item.ok ? " ✓" : " · " + (item.reason || item.error)) : item.text }}
       </p>
     </div>
-    <button class="link" @click="a.controls = true">打开操作台<Icon name="arrow" /></button>
   </template>
   <template v-if="!a.demo">
-    <h3>运行分段</h3>
+    <h3>主机分段记录</h3>
     <p class="hint" v-if="!history?.length">暂无分段记录</p>
     <div v-for="r in history" :key="r.segment" class="entry">
       <div class="spread">
-        <b>{{ r.target }} · 第 {{ r.segment }} 段</b>{{ formatStatus(r.status) }}
+        <b>{{ r.target || r.adapter || "Agent" }} · 第 {{ r.segment }} 段</b>{{ formatStatus(r.status) }}
       </div>
       <small
         >T{{ r.turn_before ?? "—" }} → T{{ r.turn_after ?? "—" }} · {{ r.model || "模型未回报" }} ·

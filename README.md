@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-06. Version 0.3.1.
+Updated 2026-12-12. Version 0.3.1.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -161,7 +161,9 @@ Inside a match folder:
 | `turns.jsonl`, `log.jsonl`, `runs.jsonl` | One turn, every command, every agent stretch. |
 | `backup/` | The user's files from before the match, with SHA-256 hashes. |
 
-## Let an agent play
+## Standalone CLI runner
+
+Start the runner in a terminal on the game host. The dashboard can show its recorded segments but cannot start or stop it. To automate a game through the gateway, [connect an MCP client](#dashboard-and-mcp). That path requires no runner setup.
 
 `runner/civ2-play.mjs` starts an agent CLI in the match's `agent/` directory for a few turns at a time, then checkpoints and records the run. The agent uses the same two command lines a person uses. Harnesses: Codex, Claude Code, DeepSeek Harness, OpenCode, Cursor Agent, through [js-agent-runtime](https://github.com/imjszhang/js-agent-runtime).
 
@@ -179,7 +181,7 @@ node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
 
 The runner validates the target and arguments before starting or resuming a game. Each stretch aims for `--segment-turns` turns (default 5) within `--segment-minutes` minutes (default 60). The overall goal stays fixed at the starting turn plus `--turns` (default 10). Starting at turn 10 with five turns requested means reaching turn 15 or a confirmed end of the match. Partial progress can continue in another stretch. A failed stretch, a stalled or decreasing turn, or an unknown turn after play stops the run with a reason.
 
-Ctrl+C and the dashboard Stop button cancel the agent. The runner waits for the current session operation, then tries to save, quit and restore files. The CLI flag `--keep-open` leaves the game and lock in place. You can watch while the dashboard waits for the runner to exit and release control. If saving or cleanup is uncertain, check the game window and `civ2session.py status` before taking over. Leave the lock file in place.
+Press Ctrl+C in the runner's terminal to cancel the agent. The runner waits for the current session operation, then tries to save, quit and restore files. The CLI flag `--keep-open` leaves the game and lock in place. If saving or cleanup is uncertain, check the game window and `civ2session.py status` before taking over. Leave the lock file in place.
 
 With `--request` and no spec, the first stretch writes `spec.json` and runs `setup`, then plays. Each turn the agent rewrites `strategy.md` and checks it against this game's `rule.md` before giving orders. A new game starts from the selected rule, `basic` unless `--rule` names another. The person can edit that file from the dashboard; the previous text stays in the game's `agent/rules/`. The agent does not edit it. `--rule none` skips the file.
 
@@ -202,7 +204,7 @@ A guide is a Markdown file next to `runner/guides/registry.json`. Register it th
 
 ## Dashboard and MCP
 
-The dashboard is a local page for the live match, plus an MCP server at `/mcp` so another machine can start, resume, checkpoint, close, and play. The gateway only forwards. Rules stay in `civ2session.py` and `civ2ctl.py`.
+Start the gateway on the Windows computer running the game. **An MCP client initiates automated play and decides each move.** It can run on the game host or another computer. The gateway executes game commands through `civ2session.py` and `civ2ctl.py`. The dashboard lets you watch, review and intervene manually. It never launches an agent.
 
 ```text
 cd dashboard
@@ -210,27 +212,41 @@ npm ci
 npm start
 ```
 
-`npm start` builds the Vue UI with Vite before starting the server. Run `npm ci` once after upgrading. [Open the dashboard](http://127.0.0.1:4732/) to follow the live game, open the newest archive or explore the [read-only demo](http://127.0.0.1:4732/#demo) if the library is empty.
+`npm start` builds the Vue UI with Vite before starting the server. Run `npm ci` once after upgrading. [Open the dashboard](http://127.0.0.1:4732/) to wait for a live match or explore the [read-only demo](http://127.0.0.1:4732/#demo).
 
 | Page | What to try |
 | --- | --- |
-| 开局 · Start | Select an agent, guide, rules, games and turn limit. Optionally fix the civilization, difficulty, map size, number of civilizations and barbarian activity. |
 | 观战 · Watch | Pan and zoom, click a city, unit or square and change the map layers. Open the controls at top right to inspect the lease or take over. On a phone, drag the top of the journal to resize it. |
 | 复盘 · Review | Scrub the timeline and hold Space or the comparison button for the earlier map. Pin a plan to compare it to the latest turn. Sparse archives identify the actual map turn. Play a highlight film and export it in browsers with recording support. |
 | 法则 · Rules | Edit the live rules, preview changes and load an old version as a draft. Match rule text to the hash recorded at the start of each agent segment. Archived games are read-only. |
-| 实验室 · Lab | Compare up to four games by cities, population, treasury, technologies, units and token usage. Run agent and rule combinations in sequence. Shared settings still generate independent maps and starting positions. |
+| 对局比较 · Compare | Compare up to four games by cities, population, treasury, technologies, units and token usage. |
 
 In the demo, select T40 and choose 对照 T48 的结果. The journal distinguishes agent reports from observations and derived estimates. City silhouettes illustrate the year, population and building count. Foreign markers use the same colors as the roster. The map never infers borders. With the map focused, `G` toggles the grid and `Home` resets the view. The arrow keys step between turns. When you leave a live game, the browser stores the last viewed turn locally for a recap on return.
 
 The page is `http://127.0.0.1:4732`. MCP is `http://127.0.0.1:4732/mcp`. `GET /tools` lists every MCP tool that is registered now: name, description, whether it needs a lease, and its parameters. It accepts the same login as the page. Set `DASHBOARD_PORT` to change the port. The default bind is `127.0.0.1`, and a local client needs no token. To listen on the LAN, set `DASHBOARD_HOST=0.0.0.0` and `DASHBOARD_TOKEN`. Without a token the process refuses to bind beyond loopback. Startup then prints each LAN address. Allow that port in Windows Firewall yourself; the program does not add a rule.
 
-MCP still wants `Authorization: Bearer <token>`. The page and `/events` do not accept that header from a browser, so open `/login` and post the same token. A `?token=` query logs in the same way, then the browser is sent to the address without that parameter. The login cookie is `HttpOnly` and lasts 180 days, so that browser opens the page directly next time. `/logout` clears it. The page's main controls start games: a request, an optional guide, how many games (1–20), and how many turns each game lasts (1–500). It runs `civ2-play.mjs` that many times on the computer that has the game. "接着玩这一局" continues the match already open. Stop ends that run and gives the lease back. Step-by-step controls (answer a dialog, end the turn, checkpoint, move, production, tax) stay folded away. A dialog whose `via` is `mouse` still moves the mouse on the computer that runs the game. Leave that game window on its screen.
+With a token configured, send `Authorization: Bearer <token>` on MCP requests. In the browser, enter the same token at `/login`. A `?token=` query also logs you in and redirects to the address without that parameter. The dashboard and `/events` use an `HttpOnly` login cookie that lasts 180 days. `/logout` clears it.
 
 The page lists past games under 复盘. `GET /pack/<id>` downloads that game's zip, and `POST /pack` uploads one in the same shape. The user's pre-game backup is left out. An existing game, and the game in progress, are not overwritten.
 
-One match and one mutating call at a time. `claim` (with a `client` name shown on the page) returns a `lease`. The same name claimed again gets the lease it already holds. A claim that finds someone else gets `busy` plus the holder name and the current lease. Start, resume, checkpoint, close, and play commands carry that lease. `release` gives it back. With no command in progress it can name the holder instead of the lease id, and the page's release button clears whoever is idle. The lease drops after 10 idle minutes (`GATE_LEASE_IDLE_MS`). When the game is not running and no command is in progress, the next claim from someone else takes an idle lease. A second mutation returns `busy` immediately and does not queue. The lease is kept in the injected DLL. The page sends `lease` `hold` when it claims and `release` when it gives the lease back; if the game is not open yet it remembers the lease and sends `hold` once the pipe answers. Commands the page starts carry `CIV2AGENT_LEASE`, and the command line puts that on every request. The DLL refuses a write (a move, an end of turn, skipping the intro) that does not carry the held lease. A read is not refused. When nobody holds a lease, the first write that carries one adopts it, so a game started by that process, or a DLL injected again, still honors the lease. The same idle limit drops the lease inside the DLL. Until the game is running there is no DLL to stop another process from starting it; if two starts race, the write that connects second gets `busy`.
+### Automate a game with an MCP client
 
-`list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either; while a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway; use `checkpoint`, `resume_game`, and `close_game`.
+1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` in every call that changes the game.
+2. Call `start_game` with a `spec` using the `spec.json` fields above. To resume, find the match in `list_games` and pass its `id` to `resume_game`. This attaches to the same live match or loads the latest save. The client manages the agent’s conversation history.
+3. Read `state` and `dialog`, decide what to do and call tools such as `respond`, `move` and `end-turn`. Repeat each turn. Call `checkpoint` once at the start of each turn with dialogs and city windows closed.
+4. To pause or finish, call `close_game` and then `release`. To hand off a live match, just call `release`.
+
+`list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either. While a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway. Use `checkpoint`, `resume_game`, and `close_game`.
+
+### Take manual control
+
+The controls at top right show who holds the lease and whether it came from the dashboard or MCP. Claim control when the lease is free. If an MCP client or another browser has it, wait for any command to finish and confirm the takeover. This invalidates the old lease without stopping the MCP client process. After you release control, the client must call `claim` again and read the latest state before continuing.
+
+You can answer a dialog, end a turn, checkpoint, move a unit, change production or set taxes. A dialog whose `via` is `mouse` moves the game host's mouse. Keep the game window visible there.
+
+The gateway accepts one change at a time. A conflicting call returns `busy` immediately without disclosing the lease. The gateway checks the source of every lease. An MCP client can renew or release its lease by name. The browser needs its original lease even if the names match. Disconnecting does not transfer control. An idle lease expires after 10 minutes by default (`GATE_LEASE_IDLE_MS`).
+
+The gateway syncs the lease to the game's DLL, which checks writes and allows reads. Before the game starts, the DLL cannot prevent a separate process from launching a match. See the [gateway protocol](protocol.md#局域网网关) for details.
 
 ## Tests
 
@@ -249,15 +265,15 @@ From `dashboard/`, use `npx playwright install chromium` then `npm run test:ui` 
 
 ## Environment
 
-`.env` in the project root fills variables that are not already set. `CIV2AGENT_LEASE` is not read from `.env`; the dashboard sets it for one call.
+`.env` in the project root fills variables that are not already set. `CIV2AGENT_LEASE` is set by the gateway for each call and ignored in `.env`.
 
 | Variable | Meaning |
 | --- | --- |
 | `CIV2AGENT_GAME` | Directory that contains `civ2.exe`. The process value wins, then `.env`, then `game.json`. |
 | `CIV2AGENT_GAMES_DIR` | Where match folders live. Default `games/`. |
 | `CIV2AGENT_PYTHON` | Python used by the runner and the dashboard. |
-| `CIV2AGENT_LEASE` | Set by the dashboard on its own commands. The command line sends it on each pipe request, and the DLL allows writes that carry it. |
+| `CIV2AGENT_LEASE` | Set by the gateway on its own commands. The command line sends it on each pipe request, and the DLL allows writes that carry it. |
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |
 | `DASHBOARD_TOKEN` | Required when the bind is not loopback. |
-| `GATE_LEASE_IDLE_MS` | How long an idle MCP lease is kept. Default 600000. |
+| `GATE_LEASE_IDLE_MS` | How long the gateway keeps an idle lease, in milliseconds. Default 600000. |

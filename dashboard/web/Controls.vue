@@ -18,7 +18,12 @@ const liveView = computed(() => a.atLive && !a.history && !a.comparing && a.page
 const canAct = computed(
   () => liveView.value && live.holding && !live.busy && live.connected && game.value.connected && !game.value.busy
 );
-const canStart = computed(() => !live.busy && live.connected);
+const canTransfer = computed(() => !live.busy && live.connected);
+const confirming = ref<number>();
+watch(() => gate.value.revision, () => {
+  confirming.value = undefined;
+  note.value = "";
+});
 const form = ref({
   unit: game.value.activeUnit != null && game.value.activeUnit >= 0 ? game.value.activeUnit : undefined,
   x: a.chosen?.x,
@@ -40,20 +45,13 @@ watch(
   { immediate: true }
 );
 async function execute(op: string, tool?: string, args?: Record<string, unknown>) {
+  const revision = confirming.value;
+  confirming.value = undefined;
   failed.value = false;
   note.value = "正在执行…";
   try {
-    const result = await live.play({ op, tool, args });
-    if (op === "stop") {
-      note.value = ""; // Follow the gateway until the child exits and the lease is released.
-      return;
-    }
-    note.value =
-      result.reason ||
-      (
-        { claim: "已取得操作权", release: "操作权已交回" } as Record<string, string>
-      )[op] ||
-      "操作完成";
+    const result = await live.play({ op, tool, args, revision });
+    note.value = result.reason || (op === "release" ? "操作权已交回" : op === "act" ? "操作完成" : "已取得操作权");
   } catch (e) {
     failed.value = true;
     note.value = message(e);
@@ -95,45 +93,42 @@ function respond(text?: string, index?: number) {
         </dd>
         <dt v-if="live.session">会话</dt>
         <dd v-if="live.session">{{ formatStatus(live.session.status) }}</dd>
-        <dt>Agent</dt>
-        <dd>
-          {{
-            live.running ? gate.playing : live.run ? live.model + " · " + formatStatus(live.run.status) : "未运行"
-          }}
-        </dd>
         <dt>操作权</dt>
-        <dd>{{ live.holding ? "本页持有" : gate.holder || "无人持有" }}</dd>
+        <dd>{{ live.owner }}</dd>
         <dt v-if="gate.command">执行中</dt>
         <dd v-if="gate.command">{{ gate.command }} {{ gate.since?.slice(11, 19) }}</dd>
         <dt v-if="gate.last">最近操作</dt>
-        <dd v-if="gate.last">{{ gate.last.command }} · {{ gate.last.ok ? "完成" : gate.last.reason || "失败" }}</dd>
+        <dd v-if="gate.last">
+          {{ gate.last.source === "mcp" ? "MCP · " + gate.last.client : "手动" }} ·
+          {{ gate.last.command }} · {{ gate.last.ok ? "完成" : gate.last.reason || "失败" }}
+        </dd>
       </dl>
-      <p v-if="gate.playError" role="alert" class="bad">{{ gate.playError }}</p>
-      <p v-else-if="gate.playNotice" role="status" class="feedback">{{ gate.playNotice }}</p>
       <p role="status" v-if="note" :class="['feedback', { bad: failed }]">{{ note }}</p>
+      <template v-if="live.holding">
+        <p class="hint">手动操作结束后请交回操作权。MCP 客户端需要重新领取操作权并核对局面。</p>
+        <button class="secondary wide" :disabled="!canTransfer" @click="execute('release')">交回操作权</button>
+      </template>
       <button v-if="!liveView && live.present" class="primary wide" @click="a.watchLive()">
         进入现场 <Icon name="arrow" />
       </button>
-      <button v-else-if="!live.present" class="primary wide" @click="a.start()">
-        <Icon name="flag" />配置新对局
-      </button>
-      <template v-else-if="liveView">
-        <button
-          v-if="live.running"
-          class="danger wide"
-          :disabled="!live.connected || !!gate.command || live.pending || gate.stopping"
-          @click="execute('stop')"
-        >
-          <Icon name="stop" />{{ gate.stopping ? "停止中…" : "停止安排并交回操作权" }}
-        </button>
-        <button
-          v-else-if="live.session"
-          class="primary wide"
-          :disabled="!canStart"
-          @click="a.start(live.session.id)"
-        >
-          接着玩这一局 <Icon name="arrow" />
-        </button>
+      <p v-else-if="!live.present" class="hint">请在 MCP 客户端开局或续玩。对局开始后可在现场手动干预。</p>
+      <template v-if="liveView && (live.present || gate.holder)">
+        <template v-if="!live.holding">
+          <button v-if="!gate.holder" class="primary wide" :disabled="!canTransfer" @click="execute('claim')">
+            取得操作权
+          </button>
+          <section v-else-if="confirming != null" class="box">
+            <h3>从 {{ live.owner }} 接管？</h3>
+            <p>接管会立即撤销对方的操作权。<span v-if="gate.source === 'mcp'">MCP 客户端仍会运行，请在客户端暂停自动操作。</span></p>
+            <div class="buttons">
+              <button class="danger" :disabled="!canTransfer" @click="execute('takeover')">确认接管</button>
+              <button class="secondary" @click="confirming = undefined">取消</button>
+            </div>
+          </section>
+          <button v-else class="secondary wide" :disabled="!canTransfer" @click="confirming = gate.revision">
+            {{ gate.command ? "等待当前操作完成" : "手动接管" }}
+          </button>
+        </template>
         <section v-if="game.notice" class="entry">
           <h3>{{ game.notice.title || "提示" }}</h3>
           <p>{{ game.notice.text }}</p>
@@ -182,57 +177,34 @@ function respond(text?: string, index?: number) {
             </button>
           </div>
         </section>
-        <template v-if="!live.running">
-          <div class="buttons">
-            <button v-if="!live.holding" class="secondary" :disabled="!canStart" @click="execute('claim')">
-              取得操作权
-            </button>
-            <button
-              v-if="live.holding || gate.holder"
-              class="secondary"
-              :disabled="!canStart"
-              @click="execute('release')"
-            >
-              {{ live.holding ? "交回操作权" : "交回空闲租约" }}
-            </button>
-          </div>
-          <details :open="live.holding">
-            <summary>单步操作</summary>
-            <fieldset :disabled="!canAct || !game.inGame">
-              <div class="buttons">
-                <button class="secondary" @click="act('checkpoint')">存盘</button>
-                <button class="primary" @click="act('end-turn')">结束回合 <Icon name="arrow" /></button>
-              </div>
-              <form class="step" @submit.prevent="act('move', { unit: form.unit, x: form.x, y: form.y })">
-                <label>单位编号<input type="number" min="0" v-model.number="form.unit" required /></label>
-                <label>X<input type="number" min="0" v-model.number="form.x" required /></label>
-                <label>Y<input type="number" min="0" v-model.number="form.y" required /></label>
-                <button class="secondary">走一步</button>
-              </form>
-              <form class="step" @submit.prevent="act('produce', { city: form.city, item: form.item })">
-                <label>城市编号<input type="number" min="0" v-model.number="form.city" required /></label>
-                <label>生产项目<input v-model.trim="form.item" required /></label>
-                <button class="secondary">改产</button>
-              </form>
-              <form class="step" @submit.prevent="act('rates', { tax: form.tax, science: form.science })">
-                <label>税收 0–10<input type="number" min="0" max="10" v-model.number="form.tax" required /></label>
-                <label
-                  >科研 0–10<input type="number" min="0" max="10" v-model.number="form.science" required
-                /></label>
-                <button class="secondary">设定</button>
-              </form>
-            </fieldset>
-          </details>
-        </template>
+        <details v-if="live.present" :open="live.holding">
+          <summary>单步操作</summary>
+          <fieldset :disabled="!canAct || !game.inGame">
+            <div class="buttons">
+              <button class="secondary" @click="act('checkpoint')">存盘</button>
+              <button class="primary" @click="act('end-turn')">结束回合 <Icon name="arrow" /></button>
+            </div>
+            <form class="step" @submit.prevent="act('move', { unit: form.unit, x: form.x, y: form.y })">
+              <label>单位编号<input type="number" min="0" v-model.number="form.unit" required /></label>
+              <label>X<input type="number" min="0" v-model.number="form.x" required /></label>
+              <label>Y<input type="number" min="0" v-model.number="form.y" required /></label>
+              <button class="secondary">走一步</button>
+            </form>
+            <form class="step" @submit.prevent="act('produce', { city: form.city, item: form.item })">
+              <label>城市编号<input type="number" min="0" v-model.number="form.city" required /></label>
+              <label>生产项目<input v-model.trim="form.item" required /></label>
+              <button class="secondary">改产</button>
+            </form>
+            <form class="step" @submit.prevent="act('rates', { tax: form.tax, science: form.science })">
+              <label>税收 0–10<input type="number" min="0" max="10" v-model.number="form.tax" required /></label>
+              <label
+                >科研 0–10<input type="number" min="0" max="10" v-model.number="form.science" required
+              /></label>
+              <button class="secondary">设定</button>
+            </form>
+          </fieldset>
+        </details>
       </template>
-      <button
-        v-if="!live.present && gate.holder"
-        class="secondary wide"
-        :disabled="!canStart"
-        @click="execute('release')"
-      >
-        {{ live.holding ? "交回操作权" : "交回空闲租约" }}
-      </button>
       <footer class="spread">
         <button class="link" @click="a.navigate('games')"><Icon name="history" />历史对局</button>
         <form method="post" action="/logout">

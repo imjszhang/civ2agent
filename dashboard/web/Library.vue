@@ -58,8 +58,8 @@ async function importPack() {
           <button class="secondary" :disabled="busy" @click="upload?.click()">
             <Icon name="upload" />{{ busy ? "正在导入" : "导入复盘包" }}
           </button>
-          <button class="primary" @click="a.start()">
-            <Icon name="flag" />{{ live.session ? "继续现场" : "开新局" }}
+          <button v-if="live.present" class="primary" @click="a.watchLive()">
+            <Icon name="map" />回到现场
           </button>
         </div>
       </header>
@@ -71,7 +71,7 @@ async function importPack() {
       <div v-if="!matches.length" class="blank">
         <Icon name="history" :size="38" />
         <h2>{{ query ? "没有匹配的记录" : "还没有对局记录" }}</h2>
-        <p>{{ query ? "试试其他文明或编号。" : "开局或导入 ZIP 复盘包后，回合与历史地图会出现在这里。" }}</p>
+        <p>{{ query ? "试试其他文明或编号。" : "通过 MCP 客户端开局，或导入 ZIP 复盘包，查看回合与历史地图。" }}</p>
         <button v-if="!query" class="link" @click="a.open('demo', '', 40)">
           回看示例中的东进计划 <Icon name="arrow" />
         </button>
@@ -95,7 +95,6 @@ async function importPack() {
         <div class="buttons">
           <button class="link" @click="a.open('record', g.id)">复盘</button>
           <button class="link" @click="a.rules({ id: g.id, mode: g.active ? 'live' : 'record' })">法则</button>
-          <button class="link" v-if="g.status !== 'ended'" @click="a.start(g.id)">继续</button>
           <a
             class="link"
             :href="'/pack/' + encodeURIComponent(g.id)"

@@ -6,13 +6,6 @@ export const FILE_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
 };
 
-export function count(value: unknown, max: number): number | null {
-  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/u.test(value))) return null;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > max) return null;
-  return n;
-}
-
 export function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
   return Array.isArray(value) ? value[0] : value;

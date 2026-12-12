@@ -5,8 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { pageRecord, readTargets, runVariants } from "../src/atlas.js";
-import { validWorld } from "../src/world.js";
+import { pageRecord } from "../src/atlas.js";
 import { readRecord } from "../src/record.js";
 
 async function game(): Promise<{ dir: string; id: string; done: () => Promise<void> }> {
@@ -131,47 +130,4 @@ test("page version lookup uses a fixed name and run summaries identify the rules
   assert.equal((await query("part=rule&version=1")).rule, "原文");
   assert.equal((await query("part=rule&version=0")).ok, false);
   assert.equal((await query("part=rule&version=../notes")).ok, false);
-});
-
-test("experiments share validated dialog choices and only publish registered target names", async (t) => {
-  const sample = await game();
-  t.after(sample.done);
-  const runner = path.join(sample.dir, "runner.mjs");
-  await writeFile(
-    path.join(sample.dir, "targets.json"),
-    JSON.stringify({
-      default: "beta",
-      targets: { alpha: { exe: "path" }, beta: { auth: "private" }, "../skip": {} },
-    })
-  );
-  assert.deepEqual(await readTargets(runner), { targets: ["alpha", "beta"], default: "beta" });
-  const variants = [
-    { target: "alpha", rule: "basic" },
-    { target: "beta", rule: "none" },
-  ];
-  assert.deepEqual(await runVariants(runner, { variants }, 2, ""), { ok: true, variants });
-  assert.equal((await runVariants(runner, { variants }, 1, "")).ok, false);
-  assert.equal((await runVariants(runner, { variants }, 2, sample.id)).ok, false);
-  assert.equal((await runVariants(runner, { target: "unknown" }, 1, "")).ok, false);
-  assert.equal((await runVariants(runner, { variants: [[]] }, 1, "")).ok, false);
-  assert.equal((await runVariants(runner, { target: ["alpha"] }, 1, "")).ok, false);
-  assert.equal((await runVariants(runner, { rule: "../file" }, 1, "")).ok, false);
-  const world = {
-    tribe: "罗马",
-    map_size: "large",
-    civs: 7,
-    barbarians: "roaming",
-    difficulty: "king",
-    rules: "standard",
-  };
-  assert.equal(validWorld(world), true);
-  for (const input of [
-    "world.json",
-    null,
-    [world],
-    { ...world, civs: 8 },
-    { ...world, difficulty: "constructor" },
-    { ...world, id: "other" },
-  ])
-    assert.equal(validWorld(input), false);
 });

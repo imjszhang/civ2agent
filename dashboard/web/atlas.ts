@@ -7,7 +7,7 @@ import { useLive } from "./live";
 import { plannedSites, parseStrategy, strategyTurn } from "./strategy";
 import { demoBook, demoFrame, demoStrategy } from "./demo";
 
-export type Page = "map" | "games" | "start" | "rules" | "lab";
+export type Page = "map" | "games" | "rules" | "lab";
 export type Panel = "journal" | "cities" | "tile" | "goals" | "checks" | "run" | "source" | "recap";
 export type Mode = "demo" | "live" | "record";
 export type Source = { mode: Mode; id: string };
@@ -27,7 +27,7 @@ export const useAtlas = defineStore("atlas", () => {
   const ruleDrafts = new Map<string, { base: string; text: string }>();
   const page = ref<Page>("map"),
     panel = ref<Panel>("journal"),
-    source = ref<Source>({ mode: "demo", id: "" });
+    source = ref<Source>({ mode: "live", id: "" });
   const book = shallowRef<Book>(),
     error = ref(""),
     loading = ref(false),
@@ -44,7 +44,6 @@ export const useAtlas = defineStore("atlas", () => {
     target = ref<Point>();
   const notice = ref(""),
     film = ref(false),
-    resumeId = ref(""),
     ruleSource = ref<Source>(source.value);
   const demo = computed(() => source.value.mode === "demo");
   const atLive = computed(() => source.value.mode === "live");
@@ -198,12 +197,7 @@ export const useAtlas = defineStore("atlas", () => {
     if (!document.hidden) remember();
     page.value = next;
     controls.value = focus.value = film.value = comparing.value = false;
-    if (next !== "start") resumeId.value = "";
-    if (next === "games" || next === "lab" || next === "start") void live.refreshGames();
-  }
-  function start(id = "") {
-    resumeId.value = id;
-    navigate("start");
+    if (next === "games" || next === "lab") void live.refreshGames();
   }
   function rules(s?: Source) {
     ruleSource.value =
@@ -221,6 +215,7 @@ export const useAtlas = defineStore("atlas", () => {
   const frameCache = new Map<number, Promise<GameView>>();
   async function refresh() {
     const stamp = ++ticket;
+    const revision = live.revision;
     const { mode, id } = source.value;
     loading.value = !book.value;
     error.value = "";
@@ -231,7 +226,12 @@ export const useAtlas = defineStore("atlas", () => {
     } catch (e) {
       if (stamp === ticket) error.value = message(e);
     } finally {
-      if (stamp === ticket) loading.value = false;
+      if (stamp === ticket) {
+        loading.value = false;
+        // The session and its first revision can arrive together. Finish loading
+        // the book before checking for updates so unchanged pages can be reused.
+        if (revision !== live.revision && id && id === live.session?.id && page.value === "map") void refresh();
+      }
     }
   }
   async function open(mode: Mode, id = "", t?: number) {
@@ -247,9 +247,7 @@ export const useAtlas = defineStore("atlas", () => {
     await refresh();
   }
   function watchLive() {
-    if (live.present) void open("live", live.session?.id);
-    else if (live.games[0]?.active) void open("live", live.games[0].id);
-    else void open("demo");
+    void open("live", live.session?.id);
   }
   async function chapterAt(t: number, liveNow = false): Promise<Chapter> {
     if (demo.value) return { turn: t, board: demoFrame(t), text: demoStrategy(t) };
@@ -305,20 +303,22 @@ export const useAtlas = defineStore("atlas", () => {
   watch(
     () => live.revision,
     () => {
-      if (page.value === "map" && (atLive.value || (source.value.id && source.value.id === live.session?.id)))
+      if (!loading.value && page.value === "map" && source.value.id && source.value.id === live.session?.id)
         void refresh();
     }
   );
-  watch([() => live.session?.id, () => live.running], ([id, running]) => {
-    const last = source.value.id;
-    if (!atLive.value || page.value !== "map" || id === last) return;
-    // A batch releases .active between games. Stay tuned until the next game
-    // unless the viewer deliberately stopped the timeline to inspect a turn.
-    if (last && (history.value || film.value || (!id && !running))) {
-      source.value = { mode: "record", id: last };
-      void refresh();
-    } else if (id) void open("live", id);
-  });
+  watch(
+    () => live.session?.id ?? "",
+    (id) => {
+      const last = source.value.id;
+      if (!atLive.value || page.value !== "map" || id === last) return;
+      // Stay on the game being reviewed. Live viewers follow the next session.
+      if (last && (history.value || film.value)) {
+        source.value = { mode: "record", id: last };
+        void refresh();
+      } else watchLive();
+    }
+  );
   watch(
     () => live.game,
     (game, prev) => {
@@ -381,9 +381,7 @@ export const useAtlas = defineStore("atlas", () => {
     chosen,
     target,
     film,
-    resumeId,
     navigate,
-    start,
     rules,
     locate,
     selectPanel,

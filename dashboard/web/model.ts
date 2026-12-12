@@ -11,6 +11,15 @@ export const year = (y?: number | null) =>
   y == null ? "纪年未知" : (y < 0 ? "公元前 " + -y : "公元 " + y) + " 年";
 export const rate = (n?: number) => (n == null ? "—" : n * 10 + "%");
 export const gov = ["无政府", "专制", "君主", "共产", "原教旨", "共和", "民主"];
+export const difficulties = {
+  chieftain: "酋长",
+  warlord: "军阀",
+  prince: "王子",
+  king: "国王",
+  emperor: "皇帝",
+  deity: "神级",
+};
+export const sizes = { small: "小", medium: "中", large: "大" };
 const inks = ["#445964", "#2d5680", "#5d4784", "#1d6866", "#71421f", "#345a37", "#7f4367", "#425883"];
 export const foreignInk = (civ?: number) => inks[civ ?? 0] || inks[0];
 export const status: Record<string, string> = {

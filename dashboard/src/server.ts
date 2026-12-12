@@ -3,7 +3,6 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDotenv } from "../../dotenv.mjs";
-import type { CliResult } from "./cli.js";
 import { createGameFollower } from "./follow-game.js";
 import { createSessionFollower } from "./follow-session.js";
 import { Gate } from "./gate.js";
@@ -13,7 +12,6 @@ import { createLeaseSync } from "./lease-sync.js";
 import { bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
 import { loadPlayTools } from "./play.js";
 import { createRouter } from "./routes.js";
-import { RunnerManager } from "./runner.js";
 import type { GameView, GatewayView, Snapshot } from "./types.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -30,8 +28,6 @@ export type DashboardOptions = {
   gamesDir: string;
   webDir: string;
   idleMs: number;
-  /** civ2-play.mjs. Tests pass a short script so a run does not start the game. */
-  runner?: string;
   /** Named pipe of the injected DLL. Tests pass a pipe that is not the game. */
   pipe?: string;
 };
@@ -68,11 +64,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   const lease = createLeaseSync(pipePath, options.idleMs, () => gate, () => stopped);
   gate = new Gate(options.idleMs, Date.now, lease.pushLease);
   const snapshot: Snapshot = {
-    game: emptyGame(), session: null, gateway: { lan, holder: null, command: null, since: null, last: null, playing: null },
+    game: emptyGame(), session: null, gateway: { lan, ...gate.view() },
     run: null, earlier: null, prompt: "", thoughts: [], actions: [], commands: [],
   };
   const clients = new Set<ServerResponse>();
-  const runs = new RunnerManager();
 
   function send(res: ServerResponse, event: string, data: unknown) {
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -83,11 +78,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   }
 
   function publish() {
-    const view = gate.view();
-    const next: GatewayView = {
-      lan, ...view, playing: runs.playing || null, stopping: runs.stopping,
-      playError: runs.playError || null, playNotice: runs.playNotice || null,
-    };
+    const next: GatewayView = { lan, ...gate.view() };
     if (JSON.stringify(next) === JSON.stringify(snapshot.gateway)) return;
     snapshot.gateway = next;
     broadcast("gateway", next);
@@ -111,15 +102,6 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     publish();
   }
 
-  function gameDown(): boolean {
-    return !snapshot.game.connected && !runs.busy && !runs.playing;
-  }
-
-  function claimClient(client: string): CliResult {
-    if (gate.holderName() !== client.trim() && gameDown()) gate.releaseIdle();
-    return gate.claim(client);
-  }
-
   const deps: McpDeps = {
     python: options.python,
     ctl: options.ctl,
@@ -129,16 +111,13 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     playTools,
     readSnapshot: () => snapshot.game,
     onActivity: markWrite,
-    gameDown,
   };
   const mcp = createMcpHandler(deps, options.token);
   const route = createRouter({
-    options, playTools, gate, mcp, snapshot, clients, send, publish, claimClient, runs,
-    runnerScript: options.runner ?? path.join(AGENT, "runner", "civ2-play.mjs"),
-    markWrite,
+    options, playTools, gate, mcp, snapshot, clients, send, publish, markWrite,
   });
   const server = createServer((req, res) => {
-    if (runs.shuttingDown) { res.writeHead(503).end(); return; }
+    if (stopped) { res.writeHead(503).end(); return; }
     void route(req, res);
   });
 
@@ -169,9 +148,6 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     port: bound,
     url: `http://${pageHost}:${bound}`,
     async close() {
-      const drained = runs.shutdown();
-      publish();
-      await drained;
       stopped = true;
       const held = gate.leaseId();
       if (held) lease.queueRelease(held);

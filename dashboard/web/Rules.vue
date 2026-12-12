@@ -133,7 +133,7 @@ async function save(replace: boolean) {
     });
     a.ruleDrafts.delete(s.id);
     if (ticket !== token) return;
-    a.toast(result.changed === false ? "法则没有变化" : "法则已更新，下一段将读取新版本");
+    a.toast(result.changed === false ? "法则没有变化" : "现场法则已更新");
     await load(s);
   } catch (e) {
     if (ticket === token) error.value = message(e);
@@ -171,8 +171,8 @@ async function save(replace: boolean) {
       </header>
       <section v-if="!id && !sample" class="blank">
         <h2>还没有正在进行的对局</h2>
-        <p>从文明档案选择一局即可查阅法则。新局可以在开局时选择法则。</p>
-        <button class="primary" @click="a.start()">创建新对局</button>
+        <p>从文明档案选择一局即可查阅法则。对局开始后，可以在这里编辑现场法则。</p>
+        <button class="primary" @click="a.navigate('games')">查看文明档案</button>
       </section>
       <div v-else class="codex">
         <aside>
@@ -252,7 +252,7 @@ async function save(replace: boolean) {
               >
                 放弃草稿
               </button>
-              <small v-else>保存后自动归档上一版，下一段 Agent 会读取新法则。</small>
+              <small v-else>保存后自动归档上一版。使用 MCP 时，请让客户端重新读取法则。</small>
               <button class="primary" :disabled="!edit || !changed" @click="save(false)">保存修改</button>
             </div>
             <div class="rule-switch">

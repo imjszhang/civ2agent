@@ -165,20 +165,7 @@ export type ActionView = { kind: "tool" | "say"; text: string; time: string };
 export type CommandView = { time: string; command: string; ok: boolean; error: string; reason: string };
 export type ThoughtView = { text: string; done: boolean };
 
-export type GatewayLast = { command: string; ok: boolean; reason: string };
-
-export type GatewayView = {
-  lan: boolean;
-  holder: string | null;
-  command: string | null;
-  since: string | null;
-  last: GatewayLast | null;
-  /** A background run of whole games, such as "正在玩第 1/3 局". */
-  playing: string | null;
-  playError?: string | null;
-  playNotice?: string | null;
-  stopping?: boolean;
-};
+export type GatewayView = import("./gate.js").GateView & { lan: boolean };
 
 export type Snapshot = {
   game: GameView;

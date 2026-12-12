@@ -25,7 +25,9 @@ const excerpt = computed(
     (a.strategy.raw
       ? "未识别本回合做法，可查看策略原文。"
       : a.atLive && !a.history
-        ? "等待 Agent 写入本回合策略。"
+        ? a.shown == null
+          ? "对局开始后，这里会显示局面变化和已记录的策略。"
+          : "尚无本回合的策略记录。"
         : "本回合没有策略存档。以下内容来自可见局面。")
 );
 const headline = computed(
@@ -112,7 +114,7 @@ const previousText = computed(() => (a.priorStrategy.goals.length ? "计划" : "
 function articleLabel() {
   if (a.demo) return a.history || a.comparing ? "示例复盘" : "示例纪事";
   if (a.comparing || a.history) return "只读复盘";
-  return a.current ? "现场纪事" : "存盘记录";
+  return a.current || a.shown == null ? "现场纪事" : "存盘记录";
 }
 </script>
 
@@ -145,7 +147,8 @@ function articleLabel() {
       </button>
       <article class="story">
         <div class="eyebrow">
-          第 {{ a.shown ?? "—" }} 回合　/　{{ articleLabel() }}{{ a.strategy.title ? "　·　Agent 自述" : "" }}
+          <template v-if="a.shown != null">第 {{ a.shown }} 回合　/　</template>
+          {{ articleLabel() }}{{ a.strategy.title ? "　·　Agent 自述" : "" }}
         </div>
         <h2>{{ headline }}</h2>
         <p v-if="a.strategy.plan && !a.strategy.title" class="sub">Agent 计划</p>

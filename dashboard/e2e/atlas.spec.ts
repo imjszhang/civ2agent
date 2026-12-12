@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { expect, test, type Page } from "@playwright/test";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -94,7 +96,7 @@ async function fixture(live = false) {
   return folder;
 }
 
-// A private pipe and stub CLI/runner isolate all game mutations. The page, gateway,
+// A private pipe and stub CLI isolate all game mutations. The page, gateway,
 // session list, rule editor, stored records and SSE are the production code.
 test.beforeEach(async ({ page }, info) => {
   errors.length = 0;
@@ -102,8 +104,7 @@ test.beforeEach(async ({ page }, info) => {
   dir = await mkdtemp(path.join(tmpdir(), "atlas-ui-"));
   gamesDir = path.join(dir, "games");
   await mkdir(gamesDir);
-  const ctl = path.join(dir, "stub.py"),
-    runner = path.join(dir, "runner.mjs");
+  const ctl = path.join(dir, "stub.py");
   await writeFile(
     ctl,
     `import sys, json, os
@@ -111,18 +112,6 @@ with open(os.path.join(os.environ['CIV2AGENT_GAMES_DIR'],'commands.txt'),'a') as
     f.write(json.dumps(sys.argv[1:])+'\\n')
 print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','kind':'observe','input_schema':{}}]}))
 `
-  );
-  await writeFile(
-    runner,
-    `import { appendFileSync } from 'node:fs';
-import path from 'node:path';
-appendFileSync(path.join(process.env.CIV2AGENT_GAMES_DIR,'jobs.txt'),process.argv.slice(2).join(" ")+"\\n");
-console.log(JSON.stringify({ok:true,outcome:"completed",cleanup:{status:"closed"}}));
-`
-  );
-  await writeFile(
-    path.join(dir, "targets.json"),
-    JSON.stringify({ default: "alpha", targets: { alpha: {}, beta: {} } })
   );
   const pipe = process.platform === "win32" ? "\\\\.\\pipe\\atlas-" + randomUUID() : "/tmp/" + randomUUID();
   board = undefined;
@@ -147,7 +136,6 @@ console.log(JSON.stringify({ok:true,outcome:"completed",cleanup:{status:"closed"
     gamesDir,
     webDir: path.resolve("dist"),
     pipe,
-    runner,
     ctl,
     session: path.resolve("../cli/civ2session.py"),
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
@@ -231,7 +219,7 @@ test("legacy turns name the exact map source, archived rules are read only and p
     .locator("input[type=file]")
     .setInputFiles({ name: "second.zip", mimeType: "application/zip", buffer: zip });
   await expect(page.locator(".record")).toHaveCount(2);
-  await nav(page, "实验室");
+  await nav(page, "对局比较");
   await expect(page.locator("tbody")).toContainText("test-model");
   await expect(page.locator("tbody")).toContainText("1,900");
   await expect(page.locator("tbody tr")).toHaveCount(2);
@@ -370,7 +358,7 @@ test("a live comparison refreshes turn and token totals without moving its curso
   const folder = await fixture(true);
   await page.goto(dash.url);
   await expect(page.locator(".watermark")).toContainText("现场");
-  await nav(page, "实验室");
+  await nav(page, "对局比较");
   const row = page.locator("tbody tr").first();
   await expect(row).toContainText("1,900");
   const plot = page.getByRole("slider");
@@ -393,55 +381,67 @@ test("a live comparison refreshes turn and token totals without moving its curso
   await expect(plot).toHaveAttribute("aria-valuenow", selected!);
 });
 
-test("two configurations run sequentially with distinct targets and rules", async ({ page }) => {
+test("waiting room has no runner controls and links to the read-only demo", async ({ page }) => {
   await page.goto(dash.url);
-  await nav(page, "实验室");
-  await nav(page, "配置实验");
-  await page.locator("textarea").fill("优先发展科学");
-  await page.getByLabel("固定开局参数").check();
-  await page.getByLabel("文明", { exact: true }).fill("埃及");
-  await page.getByLabel("难度").selectOption("prince");
-  await page.locator(".variant").nth(1).locator("select").first().selectOption("beta");
-  await nav(page, "启动 2 局实验");
-  const jobs = path.join(gamesDir, "jobs.txt");
-  await expect.poll(async () => readFile(jobs, "utf8").catch(() => "")).toContain("--rule none --target beta");
-  const rows = (await readFile(jobs, "utf8")).trim().split("\n");
-  expect(rows).toHaveLength(2);
-  expect(rows[0]).toContain("--rule basic");
-  for (const row of rows) {
-    expect(row).toContain('"tribe":"埃及"');
-    expect(row).toContain('"difficulty":"prince"');
-  }
+  await expect(page.getByLabel("MCP 服务地址")).toHaveValue(dash.url + "/mcp");
+  await expect(btn(page, "开局")).toHaveCount(0);
+  await nav(page, "查看只读示例");
+  await expect(page.locator(".watermark")).toContainText("示例地图");
+  await nav(page, "对局比较");
+  await expect(btn(page, "配置实验")).toHaveCount(0);
+  await nav(page, "观战");
+  await expect(page.locator(".standby")).toContainText("等待对局");
 });
 
-test("stop waits for cleanup, keeps control and cancels the remaining games", async ({ page }) => {
-  const done = path.join(gamesDir, "done");
-  await writeFile(path.join(dir, "runner.mjs"), `
-    import { existsSync } from "node:fs";
-    import { setTimeout } from "node:timers/promises";
-    process.on("message", async ({ type }) => {
-      if (type !== "stop") return;
-      process.send({ type: "closing" });
-      for (let n=0;n<200 && !existsSync(${JSON.stringify(done)});n++) await setTimeout(40);
-      console.log(JSON.stringify({ ok:false, outcome:"cancelled", cleanup:{status:"closed", saved:true} }));
-      process.exitCode = 1;
-      process.disconnect();
+test("MCP controls play until explicit manual takeover, then must reclaim", async ({ page }) => {
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+  async function call(name: string, args: Record<string, string>) {
+    const result = await client.callTool({ name, arguments: args });
+    const [block] = result.content as { text: string }[];
+    return JSON.parse(block.text);
+  }
+  try {
+    const first = await call("claim", { client: "观察页" });
+    expect(first.ok).toBe(true);
+    await page.goto(dash.url);
+    await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
+    await fixture(true);
+    await expect(page.locator(".watermark")).toContainText("现场");
+    await nav(page, "操作台");
+    await expect(btn(page, "贸易")).toBeDisabled();
+    await expect(btn(page, "交回操作权")).toHaveCount(0);
+    const foreign = await page.request.post(dash.url + "/play", {
+      data: { op: "act", lease: first.lease, tool: "end-turn" },
     });
-    process.send({ type: "ready" });
-  `);
-  await page.goto(dash.url);
-  await nav(page, "开局");
-  await page.locator("textarea").fill("沿岸发展");
-  await page.locator('[name="games"]').fill("3");
-  await nav(page, "开局并玩");
-  await expect(page.locator(".state")).toContainText("托管中");
-  await nav(page, "操作台");
-  await nav(page, "停止安排并交回操作权");
-  await expect(btn(page, "停止中…")).toBeDisabled();
-  await expect(page.locator(".drawer")).toContainText("本页持有");
-  await writeFile(done, "");
-  await expect(page.locator(".drawer")).toContainText("第 1/3 局已取消，已存盘并收尾");
-  await expect(page.locator(".drawer")).toContainText("无人持有");
+    expect((await foreign.json()).ok).toBe(false);
+    await nav(page, "手动接管");
+    await expect(btn(page, "确认接管")).toBeVisible();
+    expect((await call("release", { lease: first.lease })).ok).toBe(true);
+    const second = await call("claim", { client: "观察页" });
+    await expect(btn(page, "确认接管")).toHaveCount(0);
+    await nav(page, "手动接管");
+    await nav(page, "确认接管");
+    await expect(page.locator(".drawer")).toContainText("手动 · 本浏览器");
+    expect(await call("read_game", {})).toMatchObject({ holder: "观察页", source: "page" });
+    expect((await call("checkpoint", { lease: second.lease })).error).toBe("illegal");
+    expect((await call("release", { client: "观察页" })).ok).toBe(false);
+    const denied = await call("claim", { client: "观察页" });
+    expect(denied.error).toBe("busy");
+    expect(denied.lease).toBeUndefined();
+    await nav(page, "贸易");
+    await expect(page.getByRole("status")).toHaveText("操作完成");
+    await nav(page, "交回操作权");
+    await expect(page.locator(".drawer")).toContainText("无人持有");
+    const next = await call("claim", { client: "观察页" });
+    expect(next.ok).toBe(true);
+    expect(next.lease).not.toEqual(second.lease);
+    await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
+    await expect(btn(page, "贸易")).toBeDisabled();
+    await expect(page.locator(".drawer")).toContainText("手动 · respond · 完成");
+  } finally {
+    await client.close();
+  }
 });
 
 test("timeline dragging, touch comparison and pinned plan evidence stay on the selected turns", async ({
@@ -478,32 +478,18 @@ test("timeline dragging, touch comparison and pinned plan evidence stay on the s
   await expect(page.locator(".identity")).toContainText("第 48 回合");
 });
 
-test("a batch crosses a gap between active locks without mixing maps at the same turn", async ({ page }) => {
+test("live observation follows successive games without mixing maps at the same turn", async ({ page }) => {
   const folder = await fixture();
   const active = path.join(gamesDir, ".active");
-  const done = path.join(gamesDir, "done");
-  await writeFile(
-    path.join(dir, "runner.mjs"),
-    [
-      "import { existsSync } from 'node:fs';",
-      "import { setTimeout } from 'node:timers/promises';",
-      "for (let n=0;n<500 && !existsSync(" + JSON.stringify(done) + ");n++) await setTimeout(40);",
-      'console.log(JSON.stringify({ ok:true, outcome:"completed", cleanup:{status:"closed"} }));',
-    ].join("\n")
-  );
   await page.goto(dash.url);
-  await nav(page, "开局");
-  await page.locator("textarea").fill("沿岸发展");
-  await page.locator('[name="games"]').fill("2");
-  await nav(page, "开局并玩");
-  await expect(page.locator(".state")).toContainText("托管中");
+  await expect(page.locator(".standby")).toContainText("等待对局");
   board = snapshot(48);
   await writeFile(active, JSON.stringify({ id: "test", dir: folder, since: "2026-04-01" }));
   await expect(page.locator(".watermark")).toContainText("现场");
   await expect(page.locator(".story h2")).toHaveText("奥斯蒂亚建城");
   board = undefined;
   await rm(active);
-  await expect(page.locator(".watermark")).toContainText("等待连接");
+  await expect(page.locator(".standby")).toContainText("等待对局");
   const next = path.join(gamesDir, "next");
   await mkdir(path.join(next, "agent"), { recursive: true });
   await writeFile(
@@ -519,20 +505,20 @@ test("a batch crosses a gap between active locks without mixing maps at the same
   await expect(page.locator(".watermark")).toContainText("1 格");
   board = undefined;
   await rm(active);
-  await writeFile(done, "");
-  await expect(page.locator(".origin")).toContainText("全部对局");
-  await expect(page.locator(".story h2")).toHaveText("在北岸建城");
+  await expect(page.locator(".standby")).toContainText("等待对局");
 });
 
-test("login protects the compiled app, agent list and historical frames until logout", async ({ page }) => {
+test("login protects the compiled app and historical frames until logout", async ({ page }) => {
   await fixture();
   await page.goto(dash.url);
   await expect(page).toHaveURL(dash.url + "/login");
   const frame = dash.url + "/record?id=test&part=snapshot&turn=48";
   expect((await page.request.get(frame)).status()).toBe(401);
-  expect((await page.request.get(dash.url + "/targets")).status()).toBe(401);
   await page.getByLabel("令牌").fill("test-token");
   await nav(page, "进入");
+  for (const route of ["/targets", "/guides"]) expect((await page.request.get(dash.url + route)).status()).toBe(404);
+  await nav(page, "复盘");
+  await page.locator(".record-title").click();
   await expect(page.locator(".identity")).toContainText("测试文明");
   expect((await page.request.get(frame)).ok()).toBeTruthy();
   await nav(page, "操作台");

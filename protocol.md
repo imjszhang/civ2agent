@@ -1,6 +1,6 @@
 # civ2agent 命令行接口
 
-日期：2026-12-06，协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
+日期：2026-12-12，协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
 
 agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent` 和它通信。agent 只调用命令行，不读进程内存，也不直接连管道。
 
@@ -249,7 +249,7 @@ python civ2agent\cli\civ2session.py guides
 
 ## 局域网网关
 
-`dashboard` 在观察页之外提供 MCP（Streamable HTTP），路径 `/mcp`。局域网里的 agent 用它开局、续玩、存盘、收尾，以及代打。游戏规则仍由 `civ2session.py` 和 `civ2ctl.py` 执行，网关只串行转发。
+游戏主机上的 `dashboard` 提供两个入口。MCP 客户端通过 `/mcp`（Streamable HTTP）发起自动对局、读取局面并决定下一步，网关把游戏操作交给 `civ2session.py` 和 `civ2ctl.py` 执行。浏览器用于观战、复盘和手动干预。网关不启动 Runner，也不控制 MCP 客户端进程。
 
 ```text
 cd civ2agent\dashboard
@@ -264,21 +264,37 @@ npm start
 
 所有路径先过两道检查，不通过返回 403 和 `forbidden`：没有令牌时，`Host` 必须是 `127.0.0.1`、`localhost` 或 `::1`（挡住 DNS 重绑定）；`GET`、`HEAD`、`OPTIONS` 以外的请求带了 `Origin` 时，它必须就是 `http://<Host>`（挡住别的网页发来的修改）。`POST /play`、`POST /rule` 的请求体必须是 `Content-Type: application/json`，`POST /pack` 必须是 `application/zip` 或 `application/octet-stream`，否则返回 415 和 `usage`。上传的包每一项解压时不能超过它声明的大小。MCP 会话最多 32 个，空闲 30 分钟的先关；满了再开新会话时关掉最久没用的那个。
 
-`GET /guides` 返回 `civ2session.py guides` 的结果，`GET /rules` 返回 `civ2session.py rules` 的结果。观察页的攻略下拉框从 `/guides` 填。`GET /targets` 仅返回 runner 配置中的 Agent 名称与默认名称。`GET /events` 通过 SSE 推送局面、运行和操作权，`revision` 事件通知浏览器按对局编号刷新存盘与策略。
+### 观察页与操作权
 
-`POST /play` 的 `op=run` 可传 `target`。多局实验可传与 `games` 等长的 `variants` 数组，每项包含 `target`、`rule`，依次运行。`resume` 不接受 `variants` 或 `spec`。新局的可选 `spec` 只接受对象，包含 `tribe`、`difficulty`、`map_size`、`civs`、`barbarians` 和 `rules: "standard"`，取值见开局参数。所有局共用同一份设置，地图仍由游戏生成。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。
+`GET /events` 通过 SSE 推送现场信息。初始 `snapshot.gateway` 和后续 `gateway` 事件包含操作权来源 `source`（`mcp`、`page` 或无人持有时的 `null`）、持有者名称 `holder`、操作权版本号 `revision` 和执行中的命令 `command`。最近一次操作的来源和名称保存在 `last.source` 和 `last.client`，不会随操作权转移而改变。每次换发或交回租约，版本号都会变化。来源由网关按入口确定。客户端自填的名字和磁盘上的 Agent 分段记录都不能用来判断当前操作权。单独的 `revision` 事件通知浏览器按对局编号刷新存盘与策略。
 
-观察页的主操作是开局：写下怎么开、可选攻略、局数（1 到 20）和每局回合（1 到 500），然后「开局并玩」。它在跑游戏的电脑上按这个次数启动 `civ2-play.mjs`，一局结束再开下一局。正在进行的局可以用「接着玩这一局」。「停止安排并交回操作权」会取消剩余各局并请求 Runner 收尾。单步操作收在折叠里：回答当前对话框、结束回合、存盘、走一步、改产、设定税率。`via` 为 `mouse` 的对话框仍移动跑游戏这台电脑的鼠标，游戏窗口留在那块屏幕上。
+`GET /play` 的 `holding` 表示浏览器的租约 cookie 是否仍持有页面操作权。`POST /play` 只接受以下四种 `op`。页面上的领取和接管成功时，网关设置新的租约 cookie。也可以在请求体中传 `lease`，优先于 cookie。
 
-`POST /play` 的 `op=stop` 可重复请求。返回的 `stopping: true` 表示已请求停止。运行和停止期间，观察页和 MCP 的游戏写操作及 `release` 返回 `busy`，退出登录也不会提前释放操作权。仍可读取局面。Runner 退出后，网关交回本次租约，通过 SSE 的 `gateway` 发送 `playNotice` 或 `playError`。空闲时 `stop` 不会交回别人的租约。停止通常等待 30 秒，开局、续玩和收尾各自可等 16 分钟，让 Python 的 15 分钟超时先处理。强制终止后，网关提示存盘和收尾未确认。游戏局的 `.active` 锁仍由 Python 管理。
+| `op` | 行为 |
+| --- | --- |
+| `claim` | 无人持有时领取操作权。续领需要原页面租约，同名不能代领。 |
+| `takeover` | 确认接管时发送看到的操作权版本号，例如 `{"op":"takeover","revision":3}`。没有持有者或版本已变化时返回 `changed`，有命令在执行时返回 `busy`。成功时原租约立即失效，网关向页面发放新租约。 |
+| `act` | 持页面租约调用一次 `tool`，参数放在 `args`。仅支持 `respond`、`end-turn`、`checkpoint`、`move`、`produce` 和 `rates`。 |
+| `release` | 交回本页面的租约。成功时清除租约 cookie。 |
 
-同一时刻只有一局、一条变更。先 `claim`（参数 `client` 是调用方的名字，显示在观察页上）取得 `lease`。同一 `client` 再 `claim` 时交还它已经持有的那把。别人持有时返回 `busy`，并带上 `holder` 和当前 `lease`。开局、续玩、存盘、收尾和代打都要带上它。`release` 交回：有命令在跑时返回 `busy`；没有命令在跑时可以不带 `lease`，改用 `client` 交回持有者自己的那把。观察页的「交回」不带租约号，清掉当前空闲持有者。没有命令在跑、空闲超过 10 分钟（`GATE_LEASE_IDLE_MS`）时租约自动放开。游戏没在跑、也没有命令在执行时，下一次别人的 `claim` 直接接过空闲租约。第二条变更立刻返回 `busy`，说明是谁在做什么，不排队。读取局面不占住写操作。
+接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
+
+`GET /rules` 返回 `civ2session.py rules` 的结果。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。保存法则只修改本局文件。MCP 客户端可通过 `read_record` 读取 `part=rule`。
+
+### MCP 客户端
+
+1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。租约有效期内，同一 MCP 名称再次领取会得到原租约。
+2. 携带 `lease` 调用 `start_game` 或 `resume_game`。循环读取局面，由客户端决定并发出每条操作，在每回合开始、没有对话框和城市窗口时调用 `checkpoint`。
+3. 暂停或结束时调用 `close_game`，随后用 `release` 交回租约。只移交现场时直接 `release`。MCP 可以用 `lease` 或持有者的 `client` 名称交回 MCP 租约。
+
+网关一次只执行一条变更。执行期间第二条变更、交回和接管都立即返回 `busy`，不会排队。其他调用方领取已有租约时返回 `busy`、`holder` 和 `source`，不返回租约号。页面和 MCP 的租约不能互用，来源或租约号不匹配的写入返回 `illegal`。游戏断线不会转移操作权。没有命令在执行时，租约空闲满 10 分钟后自动失效（`GATE_LEASE_IDLE_MS`）。交回或到期只影响操作权，游戏局的 `.active` 锁仍由 Python 管理。
 
 管理工具：
 
-- `list_games`、`game_status`、`read_game`、`read_record`、`pack_game`：不需要租约。`read_game` 是观察页内存里的局面（连接、回合、年份、文明、对话框、城市窗口、税率窗口），不连管道。`read_record` 读一局目录里的复盘材料，不连游戏。`part` 为 `index`（目录和各段摘要）、`turns`（每回合一行）、`notes`、`strategy`（当前或某一回合）、`snapshot`（某一回合的快照）、`runs`、`run`（一段的 `result.json`）、`log`（命令摘要）、`brief`、`rule`。存档只列名字。`log` 每次最多 100 行，不带完整局面。`pack_game` 返回下载路径。`GET /record?id=<id>&part=index|turns|notes|strategy|snapshot|brief|rule` 为网页提供只读切片。`index` 返回回合数、快照与策略文件名、法则版本和分段摘要，不读取命令日志。`turns` 支持 `offset` 和 `limit`，每页最多 200 行。网页的 `index` 还返回 `turnPageSize` 和各页摘要 `turnPages`，同一局里摘要相同的页可以复用。`snapshot` 要带 `turn`，自动解压并核对回合。旧局只有稀疏快照时，页面使用所选回合之前最近的地图并标明来源。`strategy` 可选 `turn`，`rule` 可选 `version`。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个格式的包，请求体就是 zip，`Content-Type` 为 `application/zip`。两条都要和页面一样登录。包是这一局的目录，不含 `backup/`。已经存在的局，以及正在进行的局，拒绝覆盖。`game_status`、`read_record`、`pack_game` 和 `resume_game` 的 `id` 只能是 `games/` 下的一层目录名。
+- `list_games`、`game_status`、`read_game`、`read_record`、`pack_game`：不需要租约。`read_game` 是观察页内存里的局面（连接、回合、年份、文明、对话框、城市窗口、税率窗口），同时返回当前操作权的 `source` 和 `holder`，不连管道。`read_record` 读一局目录里的复盘材料，不连游戏。`part` 为 `index`（目录和各段摘要）、`turns`（每回合一行）、`notes`、`strategy`（当前或某一回合）、`snapshot`（某一回合的快照）、`runs`、`run`（一段的 `result.json`）、`log`（命令摘要）、`brief`、`rule`。存档只列名字。`log` 每次最多 100 行，不带完整局面。`pack_game` 返回下载路径。`GET /record?id=<id>&part=index|turns|notes|strategy|snapshot|brief|rule` 为网页提供只读切片。`index` 返回回合数、快照与策略文件名、法则版本和分段摘要，不读取命令日志。`turns` 支持 `offset` 和 `limit`，每页最多 200 行。网页的 `index` 还返回 `turnPageSize` 和各页摘要 `turnPages`，同一局里摘要相同的页可以复用。`snapshot` 要带 `turn`，自动解压并核对回合。旧局只有稀疏快照时，页面使用所选回合之前最近的地图并标明来源。`strategy` 可选 `turn`，`rule` 可选 `version`。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个格式的包，请求体就是 zip，`Content-Type` 为 `application/zip`。两条都要和页面一样登录。包是这一局的目录，不含 `backup/`。已经存在的局，以及正在进行的局，拒绝覆盖。`game_status`、`read_record`、`pack_game` 和 `resume_game` 的 `id` 只能是 `games/` 下的一层目录名。
 - `start_game`：`lease` 和 `spec`（对象，键与上面的 spec.json 相同），可选 `title`、`request`、`id`。交给 `civ2session.py new --spec`，可能要数分钟，开始时发一条进度「正在开局」。
-- `resume_game`、`checkpoint`、`close_game`：`close_game` 的 `status` 为 `paused` 或 `ended`，可选 `keep_running`。
+- `resume_game` 需要 `lease` 和 `id`。它接入同局现场或读取最近存档。客户端自行管理 Agent 的会话上下文。
+- `checkpoint` 和 `close_game` 都需要 `lease`。`close_game` 的 `status` 为 `paused` 或 `ended`，可选 `keep_running`。
 
 代打工具来自 `civ2ctl.py tools`，启动网关时注册：
 
@@ -290,9 +306,11 @@ npm start
 
 每个工具的返回内容是命令行的那一行 JSON。`ok` 不为 true 时，MCP 结果标为错误。
 
-管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免观察页退出后游戏一直被锁住。观察页领取和交回时发这两条；游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
+管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免网关退出后游戏一直被锁住。网关在领取和交回时发这两条，接管时先释放原租约再同步新租约。游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
-## 让 agent 玩
+## 独立命令行 Runner
+
+在游戏主机的终端启动 `runner/civ2-play.mjs`，用 Ctrl+C 请求停止。它独立于网关运行，观察页可展示写入本局目录的分段记录。
 
 `runner/civ2-play.mjs` 用 [js-agent-runtime](https://github.com/imjszhang/js-agent-runtime) 启动一个 agent 命令行来玩游戏局，可以选 Codex、Claude Code、DeepSeek Harness、OpenCode 或 Cursor Agent。agent 和人一样只用 `civ2ctl.py`、`civ2session.py`。
 
@@ -312,7 +330,7 @@ node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
 - `targets.json`（不进 git）：名字到 js-agent-runtime 的 target（`harness`、`backend`），`default` 是不给 `--target` 时用的。每段都可以换一个 agent。
 - 每一段：`civ2session.py context` 写好 agent 目录（`playbook.md`、`brief.md`、`context.md`、`notes.md`、`rule.md`，选了攻略时还有全文 `guide.md`），agent 在 `agent/` 里运行，目标是往后玩 `--segment-turns` 个回合（默认 5）。有 `guide.md` 时这一段开始通读一次。每一回合都按画面覆盖 `strategy.md`，再按 `rule.md` 核对，通过后才操作。之后在 `runs.jsonl` 记一行（状态、回合、用量、agent 的总结），运行记录在 `runs/`。玩够 `--turns`（默认 10）、某段失败或 agent 没有往前玩就停下，然后 `close`。Ctrl+C 也会停下并 `close`；`--keep-open` 不收尾。
 - `new`、`resume` 的最后一行 JSON 保留 `ok`、`dir`（已知时）和 `segments`。每段的 `status` 来自 Runtime。任务的 `outcome` 可以是 `completed`、`cancelled`、`timed_out`、`failed`、`no_progress`、`setup_failed`、`config_error`、`session_error` 或 `close_failed`。达到固定的目标回合或确认 `ended`，且所需收尾成功，才返回 `ok: true` 和退出码 0。其余情况退出码非零。开局前先做静态计划校验，实际登录与凭据检查由 Runtime 负责。
-- `cleanup.status` 为 `closed`、`skipped` 或 `failed`。执行和收尾同时失败时保留原任务结果，并在 `cleanup` 中报告收尾错误。`cleanup.saved: true` 表示收尾检查点成功，可能沿用了同回合已有存档。`cleanup.warning` 单独报告存盘警告。缺少备份清单时，`cleanup.restoreWarning` 提示无法确认文件恢复。观察页收到任一种警告都会停止后续各局。
+- `cleanup.status` 为 `closed`、`skipped` 或 `failed`。执行和收尾同时失败时保留原任务结果，并在 `cleanup` 中报告收尾错误。`cleanup.saved: true` 表示收尾检查点成功，可能沿用了同回合已有存档。`cleanup.warning` 单独报告存盘警告。缺少备份清单时，`cleanup.restoreWarning` 提示无法确认文件恢复。
 - `--guide`：传给 `new` 或 `resume`，名字须已在 `runner/guides/registry.json` 注册。不选则和以前一样，没有攻略。
 - `new --request`：第一段的 agent 按用户的原话写 `spec.json` 并 `setup`，然后接着玩。
 - agent 要运行 Python 和 `civ2ctl.py`（命名管道），少数对话框要用真实鼠标。js-agent-runtime 0.2.1 起 `run()` 在 Windows 上可用：超时和中断用 `taskkill /T /F` 结束进程树，比 POSIX 的进程组弱，根进程退出后它拉起的后台进程可能还在。`harness.executable` 必须是原生 `.exe`，不能是 npm 的 `.cmd`。0.2.2 起 Cursor Agent 也能在 Windows 上跑：`executable` 填版本目录里的 `node.exe`（不要填 `agent.cmd`），`cursor-login` 要加 `useCurrentUserHomeForLogin: true`。Windows 上 Claude Code 没有沙箱，用 `permission: bypass`。Codex、DeepSeek Harness、OpenCode 的沙箱在 Windows 上还没验证过。

@@ -3,7 +3,7 @@
 .desk .sheet { max-width:1240px; padding:clamp(30px,6vh,74px) clamp(24px,5vw,66px) 80px; margin:auto; display:flex; flex-direction:column; gap:26px; min-height:100% }
 .desk-head { display:flex; gap:22px; align-items:center; justify-content:space-between; padding-bottom:26px; border-bottom:1px solid #beb18d; flex-wrap:wrap }
 .desk-head .eyebrow { margin-bottom:8px }
-.desk-head h1,.setup h1 { font-size:clamp(31px,3.1vw,44px); letter-spacing:.04em }
+.desk-head h1 { font-size:clamp(31px,3.1vw,44px); letter-spacing:.04em }
 .desk .blank { display:flex; flex-flow:column; align-items:center; justify-content:center; text-align:center; background:#e9e8d894; padding:34px 20px; min-height:300px; gap:18px; border:1px solid var(--line); color:var(--muted); border-radius:10px }
 .blank h2 { color:var(--ink) }
 .desk .filters input { max-width:370px }
@@ -13,7 +13,7 @@
 .record-title:hover { color:var(--teal) }
 .record-title i { display:grid; place-items:center; border-radius:50%; width:46px; height:46px; flex-shrink:0; background:#e9e2cc; color:#896234 }
 .record .buttons { gap:20px }
-.launch { display:grid; grid-template-columns:1.15fr 1fr; background:var(--paper) }
+.waiting { display:grid; grid-template-columns:1.15fr 1fr; background:var(--paper) }
 .cover { position:sticky; top:0; height:calc(100dvh - var(--mast)); overflow:hidden; isolation:isolate }
 .cover .map-canvas { pointer-events:none }
 .cover::after { content:""; position:absolute; inset:0; background:linear-gradient(180deg,#08272e70,transparent 38%,#0c232890 60%,#0a262cf5 88%); pointer-events:none }
@@ -21,15 +21,12 @@
 .cover .compass { bottom:32px; right:42px; width:116px }
 .cover-mark { display:flex; align-items:center; color:var(--gold); font:600 14px Georgia,serif; letter-spacing:.19em; gap:10px }
 .cover-copy h1 { font-size:clamp(46px,5.2vw,80px); letter-spacing:.06em; margin:15px 0 }
-.cover-copy p { font:500 clamp(18px,1.5vw,26px)/1.5 var(--serif); margin-bottom:26px }
 .cover-copy button { color:var(--gold); font-size:15px; gap:10px }
 .cover-copy button:hover { color:var(--cream) }
-.setup { display:flex; padding:clamp(24px,3.6vh,52px) clamp(22px,5vw,85px); min-height:100%; align-items:center }
-.setup form,.experiment { display:flex; flex-direction:column; gap:clamp(15px,2vh,22px); max-width:740px; margin:auto; width:100% }
-.setup h1 { margin-top:-13px }
-.form-grid { display:grid; grid-template-columns:1fr 1fr; gap:17px }
-.form-grid .full { grid-column:1/-1 }
-.setup .wide { min-height:54px }
+.standby { display:flex; flex-direction:column; justify-content:center; gap:20px; padding:clamp(30px,6vw,90px); min-width:0 }
+.standby h2 { font-size:clamp(28px,3vw,42px) }
+.standby label { margin-top:8px }
+.standby input { font-family:monospace }
 .codex { display:grid; grid-template-columns:248px minmax(0,1fr); gap:clamp(30px,5vw,74px) }
 .codex aside { border-right:1px solid var(--line); padding-right:24px }
 .codex aside h3 { margin-bottom:20px }
@@ -64,9 +61,6 @@
 .lab tr>:first-child { position:sticky; left:0; background:var(--paper) }
 .lab tr>:first-child button { max-width:160px; overflow:hidden; white-space:normal; overflow-wrap:anywhere; text-align:left }
 .lab th { font-weight:550; color:var(--muted); font-size:13px }
-.variant { padding:16px 0 20px; border-bottom:1px solid var(--line); display:grid; grid-template-columns:auto 1fr 1fr auto; align-items:center; gap:22px }
-.experiment { margin:0; max-width:850px }
-.experiment>button { align-self:flex-start }
 .drawer { position:fixed; inset:0 0 0 auto; margin:0; max-height:none; height:100%; width:min(475px,100%); max-width:100%; padding:0; border:0; box-shadow:-15px 0 60px #07191740; overscroll-behavior:contain }
 .drawer[open] { animation:enter .2s ease-out }
 @keyframes enter { from { transform:translateX(25px); opacity:.4 } }
@@ -93,24 +87,20 @@
   .record .buttons { gap:13px }
   .codex { grid-template-columns:195px minmax(0,1fr); gap:26px }
   .codex aside { padding-right:14px }
-  .launch { grid-template-columns:.75fr 1fr }
+  .waiting { grid-template-columns:.75fr 1fr }
   .cover .compass { display:none }
 }
 @media(max-width:760px) {
   .desk .sheet { padding:26px 20px 45px; gap:20px }
   .desk-head { padding-bottom:20px; gap:16px }
   .desk-head .primary,.desk-head .secondary { font-size:14px; padding:8px 14px }
-  .launch { display:block }
+  .waiting { display:block }
+  .standby { padding:30px 22px; gap:16px; min-height:calc(100% - 210px) }
   .cover { position:relative; height:210px }
   .cover::after { background:linear-gradient(75deg,#06252bda 0%,#0b252876 56%,#0a292d0a),linear-gradient(0deg,#0c282ffc,transparent 85%) }
   .cover-copy { bottom:22px; right:20px }
   .cover-copy h1 { margin:0 0 5px; font-size:38px }
-  .cover-copy p { margin-bottom:10px }
-  .cover-mark,.setup .eyebrow { display:none }
-  .setup { display:block; padding:23px 20px 40px; min-height:auto }
-  .setup h1 { font-size:24px; margin-top:0 }
-  .setup form { position:relative }
-  .setup .spread { position:absolute; top:0; right:0 }
+  .cover-mark { display:none }
   .codex { display:flex; flex-direction:column; gap:16px }
   .codex aside { display:contents }
   .codex .version-list { display:flex; align-items:center; gap:12px; overflow-x:auto; padding-bottom:14px; border-bottom:1px solid var(--line); white-space:nowrap }
@@ -128,8 +118,6 @@
   .lab .plot .switches button { padding:6px 5px; font-size:13px }
   .plot text { font-size:11px }
   .lab tr>:first-child button { max-width:94px }
-  .variant { gap:9px; font-size:13px }
-  .variant label select { padding:8px }
   .record { grid-template-columns:1fr 1fr }
   .record .buttons { grid-column:1/-1; justify-content:space-between }
   .drawer-inner { padding:22px 18px }

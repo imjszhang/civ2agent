@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { runCli } from "../src/cli.js";
 import { Gate, runMutation, whenIdle } from "../src/gate.js";
 import { listenLines } from "../src/lan.js";
@@ -28,13 +30,13 @@ const fixture: CtlTool[] = [
 
 test("a second mutation is rejected and observe does not spawn", async () => {
   const gate = new Gate(60_000, () => 0);
-  const claimed = gate.claim("甲");
+  const claimed = gate.claim("甲", "mcp");
   assert.equal(claimed.ok, true);
   const lease = String(claimed.lease);
   let spawned = 0;
   let release = () => {};
   const hold = new Promise<void>(resolve => { release = resolve; });
-  const running = runMutation(gate, "start_game", lease, async () => {
+  const running = runMutation(gate, "start_game", lease, "mcp", async () => {
     spawned += 1;
     await hold;
     return { ok: true };
@@ -43,124 +45,133 @@ test("a second mutation is rejected and observe does not spawn", async () => {
   const skipped = await whenIdle(gate, async () => { spawned += 10; return "ran"; }, reason => reason);
   assert.equal(spawned, 1);
   assert.match(skipped, /开局/);
-  const second = await runMutation(gate, "close_game", lease, async () => { spawned += 100; return { ok: true }; });
+  const second = await runMutation(gate, "close_game", lease, "mcp", async () => { spawned += 100; return { ok: true }; });
   assert.equal(second.ok, false);
   assert.equal(second.error, "busy");
   assert.equal(spawned, 1);
-  assert.equal(gate.pin(lease, true), false);
+  assert.equal(gate.takeover(gate.view().revision).error, "busy");
+  assert.equal(gate.release(lease, "mcp").error, "busy");
+  assert.equal(gate.releaseNamed("甲").error, "busy");
+  assert.equal(gate.leaseId(), lease);
   release();
   assert.equal((await running).ok, true);
 });
 
-test("a mutation without a lease is rejected, and an idle lease can be claimed again", () => {
-  const gate = new Gate(60_000, () => 0);
-  const denied = gate.begin("start_game", "");
-  assert.equal(denied.ok, false);
-  assert.equal(denied.error, "illegal");
-
+test("ongoing writes prevent expiry, and an expired lease cannot be taken over", () => {
   let now = 1_000;
-  const idle = new Gate(500, () => now);
-  const first = idle.claim("甲");
-  assert.equal(first.ok, true);
-  assert.equal(idle.begin("start_game", String(first.lease)).ok, true);
+  const gate = new Gate(500, () => now);
+  assert.equal(gate.begin("start_game", "", "mcp").error, "illegal");
+  const first = gate.claim("甲", "mcp");
+  const revision = gate.view().revision;
+  assert.equal(gate.begin("start_game", String(first.lease), "mcp").ok, true);
   now = 10_000;
-  assert.equal(idle.claim("乙").ok, false);
-  idle.end("start_game", { ok: true });
-  now = 20_000;
-  const second = idle.claim("乙");
+  assert.equal(gate.claim("乙", "mcp").error, "busy");
+  assert.equal(gate.takeover(revision).error, "busy");
+  gate.end("start_game", { ok: true });
+  now += 499;
+  assert.equal(gate.view().revision, revision);
+  now++;
+  assert.equal(gate.takeover(revision).error, "changed");
+  assert.equal(gate.leaseId(), null);
+  assert.equal(gate.view().source, null);
+  assert.ok(gate.view().revision > revision);
+  assert.equal(gate.takeover(gate.view().revision).error, "changed");
+  const second = gate.claim("乙", "page");
   assert.equal(second.ok, true);
   assert.notEqual(second.lease, first.lease);
 });
 
-test("a lease pinned for a runner outlives the idle time until it is unpinned", () => {
-  let now = 0;
-  const gate = new Gate(500, () => now);
-  const held = gate.claim("观察页");
-  const lease = String(held.lease);
-  assert.equal(gate.pin("other", true), false);
-  assert.equal(gate.pin(lease, true), true);
-  now = 10_000;
-  assert.equal(gate.leaseId(), lease);
-  assert.equal(gate.claim("乙").ok, false);
-  assert.equal(gate.pin(lease, false), true);
-  now = 10_400;
-  assert.equal(gate.leaseId(), lease);
-  now = 10_600;
+test("MCP can reclaim and release by name, without disclosing a lease to another client", () => {
+  const gate = new Gate(60_000, () => 0);
+  const held = gate.claim("甲", "mcp");
+  const revision = gate.view().revision;
+  assert.equal(gate.claim("甲", "mcp").lease, held.lease);
+  assert.equal(gate.view().revision, revision);
+  const other = gate.claim("乙", "mcp");
+  assert.equal(other.error, "busy");
+  assert.equal(other.holder, "甲");
+  assert.equal(other.source, "mcp");
+  assert.equal("lease" in other, false);
+  assert.equal(gate.releaseNamed("乙").ok, false);
+  assert.equal(gate.releaseNamed("甲").ok, true);
   assert.equal(gate.leaseId(), null);
 });
 
-test("a pinned runner blocks writes and lease releases while allowing live reads", async () => {
-  const released: string[] = [];
-  const gate = new Gate(60_000, () => 0, (_, id) => { if (id) released.push(id); });
-  const lease = String(gate.claim("观察页").lease);
-  assert.equal(gate.pin(lease, true), true);
-  assert.equal(gate.pin(lease, true), false);
-  assert.equal(gate.pin("other", false), false);
-  assert.equal(gate.view().command, null);
-  assert.equal(await whenIdle(gate, async () => "read", reason => reason), "read");
-  // A page or MCP caller may already know the current lease.
-  const same = gate.claim("观察页");
-  assert.equal(same.lease, lease);
-  const other = gate.claim("乙");
-  assert.equal(other.error, "busy");
-  for (const id of [same.lease, other.lease]) {
-    const result = await runMutation(gate, "checkpoint", String(id), async () => assert.fail("unexpected write"));
-    assert.equal(result.error, "busy");
-    assert.match(String(result.reason), /Agent/u);
-  }
-  assert.equal(gate.release(lease).error, "busy");
-  assert.equal(gate.releaseNamed("观察页").error, "busy");
-  assert.equal(gate.releaseCurrent().error, "busy");
-  assert.equal(gate.releaseIdle(), false);
-  assert.equal(gate.leaseId(), lease);
-  assert.deepEqual(released, []);
+test("a longer MCP name cannot recover a lease by sharing its first 80 characters", () => {
+  const gate = new Gate(60_000, () => 0);
+  const prefix = "a".repeat(80);
+  const held = gate.claim(prefix, "mcp");
+  assert.equal(held.ok, true);
+  const denied = gate.claim(prefix + "1", "mcp");
+  assert.equal(denied.error, "usage");
+  assert.equal("lease" in denied, false);
+  assert.equal(gate.leaseId(), held.lease);
+});
 
-  assert.equal(gate.pin(lease, false), true);
-  assert.equal(gate.release(lease).ok, true);
-  assert.deepEqual(released, [lease]);
-  const next = gate.claim("乙");
-  assert.equal(gate.begin("checkpoint", String(next.lease)).ok, true);
+test("page and MCP leases stay separate even with the same name or a known id", async () => {
+  for (const source of ["mcp", "page"] as const) {
+    const gate = new Gate(60_000, () => 0);
+    const other = source === "mcp" ? "page" : "mcp";
+    const lease = String(gate.claim("观察页", source).lease);
+    assert.equal(gate.owns(lease, source), true);
+    assert.equal(gate.owns(lease, other), false);
+    assert.equal(gate.view().source, source);
+    assert.equal("lease" in gate.view(), false);
+    const denied = gate.claim("观察页", other, lease);
+    assert.equal(denied.error, "busy");
+    assert.equal("lease" in denied, false);
+    const result = await runMutation(gate, "checkpoint", lease, other, async () => assert.fail("unexpected write"));
+    assert.equal(result.error, "illegal");
+    assert.equal(gate.release(lease, other).error, "illegal");
+    if (source === "page") {
+      assert.equal(gate.releaseNamed("观察页").error, "illegal");
+      assert.equal(gate.claim("观察页", "page").error, "busy");
+      assert.equal(gate.claim("观察页", "page", "stale").error, "busy");
+      assert.equal(gate.claim("观察页", "page", lease).lease, lease);
+    }
+    assert.equal(gate.release(lease, source).ok, true);
+  }
+});
+
+test("takeover atomically replaces an idle holder and invalidates stale requests", () => {
+  const transitions: [string | null, string | null][] = [];
+  const gate = new Gate(60_000, () => 0, (next, prev) => transitions.push([prev, next?.lease ?? null]));
+  const old = String(gate.claim("观察页", "mcp").lease);
+  const seen = gate.view().revision;
+  const taken = gate.takeover(seen);
+  assert.equal(taken.ok, true);
+  const lease = String(taken.lease);
+  assert.notEqual(lease, old);
+  assert.equal(gate.view().holder, "观察页");
+  assert.equal(gate.view().source, "page");
+  assert.ok(gate.view().revision > seen);
+  assert.equal(gate.takeover(seen).error, "changed");
+  assert.equal(gate.begin("checkpoint", old, "mcp").error, "illegal");
+  assert.equal(gate.release(old, "mcp").error, "illegal");
+  assert.equal(gate.begin("checkpoint", lease, "page").ok, true);
   gate.end("checkpoint", { ok: true });
+  assert.equal(gate.release(lease, "page").ok, true);
+  assert.deepEqual(transitions, [[null, old], [old, lease], [lease, null]]);
+});
+
+test("a stale takeover cannot replace a new lease with the same name and source", () => {
+  const gate = new Gate(60_000, () => 0);
+  assert.ok(Number.isSafeInteger(gate.view().revision) && gate.view().revision > 0);
+  const first = gate.claim("甲", "mcp");
+  const seen = gate.view().revision;
+  assert.equal(gate.release(String(first.lease), "mcp").ok, true);
+  const next = gate.claim("甲", "mcp");
+  assert.equal(gate.takeover(seen).error, "changed");
+  assert.equal(gate.leaseId(), next.lease);
 });
 
 test("a read does not block a mutation", async () => {
   const gate = new Gate(60_000, () => 0);
-  const held = gate.claim("甲");
-  const result = await runMutation(gate, "resume_game", String(held.lease), async () => ({ ok: true }));
+  const held = gate.claim("甲", "mcp");
+  const read = whenIdle(gate, async () => "ran", reason => reason);
+  const result = await runMutation(gate, "resume_game", String(held.lease), "mcp", async () => ({ ok: true }));
   assert.equal(result.ok, true);
-  assert.equal(await whenIdle(gate, async () => "ran", reason => reason), "ran");
-});
-
-test("the same client gets its lease back, and a lost id can be given back by name", () => {
-  const gate = new Gate(60_000, () => 0);
-  const held = gate.claim("local-gateway");
-  assert.equal(held.ok, true);
-  const again = gate.claim("local-gateway");
-  assert.equal(again.ok, true);
-  assert.equal(again.lease, held.lease);
-  const other = gate.claim("别人");
-  assert.equal(other.ok, false);
-  assert.equal(other.holder, "local-gateway");
-  assert.equal(other.lease, held.lease);
-  assert.equal(gate.begin("start_game", String(held.lease)).ok, true);
-  assert.equal(gate.releaseNamed("local-gateway").ok, false);
-  gate.end("start_game", { ok: true });
-  assert.equal(gate.releaseNamed("local-gateway").ok, true);
-  assert.equal(gate.leaseId(), null);
-  assert.equal(gate.releaseCurrent().ok, true);
-});
-
-test("an idle lease can be dropped, and a running command keeps it", () => {
-  const gate = new Gate(60_000, () => 0);
-  const held = gate.claim("甲");
-  assert.equal(gate.releaseIdle(), true);
-  assert.equal(gate.leaseId(), null);
-  const next = gate.claim("乙");
-  assert.equal(next.ok, true);
-  assert.notEqual(next.lease, held.lease);
-  assert.equal(gate.begin("resume_game", String(next.lease)).ok, true);
-  assert.equal(gate.releaseIdle(), false);
-  assert.equal(gate.claim("丙").ok, false);
+  assert.equal(await read, "ran");
 });
 
 test("game ids stay inside one directory level", async () => {
@@ -307,7 +318,51 @@ if (args[0] === "tools") {
   }
 });
 
-test("the page gives back a lease whose id was lost", async () => {
+test("MCP drives the match through leased session and play commands, while reads stay unleased", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ2-mcp-play-"));
+  const script = path.join(dir, "fake.mjs");
+  await mkdir(path.join(dir, "match"));
+  await writeFile(path.join(dir, "match", "session.json"), "{}");
+  await writeFile(script, `const args = process.argv.slice(2);
+console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.stringify(fixture)} }
+  : { ok: true, args, received: process.env.CIV2AGENT_LEASE }));
+`);
+  const dash = await startDashboard(options("127.0.0.1", "", script, dir));
+  const client = new Client({ name: "player", version: "1" });
+  async function call(name: string, args: Record<string, unknown>) {
+    const result = await client.callTool({ name, arguments: args });
+    const [block] = result.content as { text: string }[];
+    return JSON.parse(block.text);
+  }
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+    const { lease } = await call("claim", { client: "player" });
+    assert.equal(typeof lease, "string");
+    const spec = { tribe: "罗马" };
+    const start = await call("start_game", { lease, spec });
+    assert.deepEqual(start.args, ["new", "--spec", JSON.stringify(spec)]);
+    assert.equal(start.received, lease);
+    assert.equal((await call("status", {})).received, undefined);
+    const move = await call("move", { lease, unit: 2, x: 4, y: 6 });
+    assert.equal(move.received, lease);
+    assert.deepEqual(move.args.slice(2, 4), ["call", "move"]);
+    assert.deepEqual(JSON.parse(move.args[4]), { unit: 2, x: 4, y: 6 });
+    assert.equal((await call("checkpoint", { lease })).received, lease);
+    const close = await call("close_game", { lease, status: "paused" });
+    assert.deepEqual(close.args, ["close", "--status", "paused"]);
+    assert.equal(close.received, lease);
+    const resume = await call("resume_game", { lease, id: "match" });
+    assert.deepEqual(resume.args, ["resume", path.join(dir, "match")]);
+    assert.equal(resume.received, lease);
+    assert.equal((await call("release", { lease })).ok, true);
+  } finally {
+    await client.close();
+    await dash.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a page needs its original lease to release or renew without takeover", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ2-release-"));
   const script = path.join(dir, "fake.mjs");
   await writeFile(script, `const args = process.argv.slice(2);
@@ -319,17 +374,22 @@ else console.log(JSON.stringify({ ok: true }));
     const first = await play(dash.url, "", { op: "claim", client: "local-gateway" });
     assert.equal(first.ok, true);
     const released = await play(dash.url, "", { op: "release" });
-    assert.equal(released.ok, true, JSON.stringify(released));
-    const again = await play(dash.url, "", { op: "claim", client: "观察页" });
-    assert.equal(again.ok, true);
-    assert.notEqual(again.lease, first.lease);
+    assert.equal(released.ok, false);
+    const denied = await play(dash.url, "", { op: "claim", client: "local-gateway" });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.lease, undefined);
+    const cookie = `civ2agent_lease=${first.lease}`;
+    const again = await play(dash.url, cookie, { op: "claim", client: "local-gateway" });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.equal(again.lease, first.lease);
+    assert.equal((await play(dash.url, cookie, { op: "release" })).ok, true);
   } finally {
     await dash.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("a claim takes an idle lease when the game is not running", async () => {
+test("an idle lease cannot be claimed by another page even while disconnected", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ2-down-"));
   const script = path.join(dir, "fake.mjs");
   await writeFile(script, `const args = process.argv.slice(2);
@@ -342,8 +402,10 @@ else console.log(JSON.stringify({ ok: true }));
     const first = await play(dash.url, "", { op: "claim", client: "local-gateway" });
     assert.equal(first.ok, true);
     const second = await play(dash.url, "", { op: "claim", client: "启动检查" });
-    assert.equal(second.ok, true, JSON.stringify(second));
-    assert.notEqual(second.lease, first.lease);
+    assert.equal(second.ok, false);
+    assert.equal(second.lease, undefined);
+    assert.equal((await play(dash.url, "", { op: "takeover" })).ok, false);
+    assert.equal((await play(dash.url, "", { op: "release", lease: first.lease })).ok, true);
   } finally {
     await dash.close();
     await rm(dir, { recursive: true, force: true });
@@ -410,44 +472,29 @@ else console.log(JSON.stringify({ ok: true, args }));
   }
 });
 
-test("run plays the requested number of games and refuses an empty request", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "civ2-run-"));
+test("the page cannot run or stop an agent even when it holds a lease", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ2-manual-"));
   const script = path.join(dir, "fake.mjs");
-  const runner = path.join(dir, "play.mjs");
-  const log = path.join(dir, "runs.txt");
-  await writeFile(script, `if (process.argv[2] === "tools") console.log(JSON.stringify({ ok: true, tools: [] }));
-else console.log(JSON.stringify({ ok: true }));
-`);
-  await writeFile(runner, `import { appendFileSync } from "node:fs";
-if (!process.env.CIV2AGENT_LEASE) process.exit(2);
-appendFileSync(process.env.RUN_LOG, process.argv.slice(2).join(" ") + "\\n");
-console.log(JSON.stringify({ok:true,outcome:"completed",cleanup:{status:"closed"}}));
-`);
-  const locked = await startDashboard({ ...options("127.0.0.1", "", script, dir), runner });
-  const previous = process.env.RUN_LOG;
-  process.env.RUN_LOG = log;
+  await writeFile(script, 'console.log(JSON.stringify({ ok: true, tools: [] }));');
+  const dash = await startDashboard(options("127.0.0.1", "", script, dir));
   try {
-    const missing = await play(locked.url, "", { op: "run" });
-    assert.equal(missing.ok, false);
-    for (const turns of [0, -1, 1.5, true, [2], "3x", "1e2"]) {
-      const invalid = await play(locked.url, "", { op: "run", request: "开局", turns });
-      assert.equal(invalid.ok, false);
+    const { lease } = await play(dash.url, "", { op: "claim" });
+    assert.equal(typeof lease, "string");
+    for (const body of [
+      { op: "run", request: "开局" }, { op: "run", resume: "game" }, { op: "stop" },
+      { op: "act", tool: "start_game" }, { op: "act", tool: "resume_game" }, { op: "act", tool: "close_game" },
+    ]) {
+      const response = await fetch(`${dash.url}/play`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, lease }),
+      });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).ok, false);
     }
-    const started = await play(locked.url, "", { op: "run", request: "罗马人，国王", games: 2, turns: 3, guide: "jin-yuan" });
-    assert.equal(started.ok, true, JSON.stringify(started));
-    let text = "";
-    for (let i = 0; i < 50 && text.trim().split(/\n/u).length < 2; i += 1) {
-      try { text = await (await import("node:fs/promises")).readFile(log, "utf8"); } catch { /* not written yet */ }
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    const lines = text.trim().split(/\n/u);
-    assert.equal(lines.length, 2, text);
-    assert.match(lines[0] ?? "", /new --request 罗马人，国王 --turns 3 --title 第 1 局 --guide jin-yuan/u);
-    assert.match(lines[1] ?? "", /第 2 局/u);
+    assert.equal((await play(dash.url, "", { op: "release", lease })).ok, true);
   } finally {
-    if (previous === undefined) delete process.env.RUN_LOG;
-    else process.env.RUN_LOG = previous;
-    await locked.close();
+    await dash.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -514,7 +561,7 @@ test("MCP sessions are capped and idle ones expire", async () => {
   let now = 0;
   const handler = createMcpHandler({
     python: process.execPath, ctl: "", session: "", gamesDir: tmpdir(), gate: new Gate(60_000, () => 0),
-    playTools: fixture, readSnapshot: () => ({}) as never, onActivity: () => {}, gameDown: () => true,
+    playTools: fixture, readSnapshot: () => ({}) as never, onActivity: () => {},
   }, "", { maxSessions: 2, idleMs: 1_000, now: () => now });
   const server = createServer((req, res) => { void handler.handle(req, res); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

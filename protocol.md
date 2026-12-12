@@ -191,7 +191,7 @@ python civ2agent\cli\civ2ctl.py skip-intro
 
 ## 游戏局
 
-`cli/civ2session.py` 管理 agent 自己玩的游戏：按用户的要求开一局，每局一个目录 `civ2agent/games/<id>/`（不进 git），以后可以从这个目录接着玩。输出和退出码与 `civ2ctl.py` 相同。游戏里的每一步都通过 `civ2ctl.py` 的玩家操作完成：开局设置在游戏的开局对话框里选，存档走游戏菜单，所以画面上都看得到。
+`cli/civ2session.py` 管理 agent 自己玩的游戏：按用户的要求开一局，每局一个目录 `~/.civ2agent/games/<id>/`（不进 git），以后可以从这个目录接着玩。输出和退出码与 `civ2ctl.py` 相同。游戏里的每一步都通过 `civ2ctl.py` 的玩家操作完成：开局设置在游戏的开局对话框里选，存档走游戏菜单，所以画面上都看得到。
 
 ```text
 python civ2agent\cli\civ2session.py new --spec spec.json [--title 名字] [--request 用户的原话] [--guide jin-yuan]
@@ -207,18 +207,18 @@ python civ2agent\cli\civ2session.py guides
 
 - `new --spec`：建目录，备份用户的文件，启动游戏，按 spec 回答开局对话框，进入第一回合。游戏开局时的消息（「在一开始」、初学者指导）按确定，内容记进 `session.json` 的 `setup`；第一个要做选择的对话框（如研究项）留给 agent，返回 `dialog`。spec 没写到、又要做选择的开局对话框返回 `modal_open`：用 `civ2ctl.py respond` 回答，再运行 `setup 目录` 接着开局。
 - `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同一回合再运行什么也不存），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。`.SAV` 只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
-- 局结束：`session.json` 记下游戏进程号 `game_pid`。这局已经开始后，同一个游戏进程不在对局里（回到主菜单）时，`checkpoint` 和 `context` 把局标成 `ended`，在 `end` 里记时间、回合、年份和原因，`checkpoint` 返回 `game_over`。进程号不同或认不出（游戏重开过）时只返回 `not_in_game`，不改状态。已经 `ended` 的局，`checkpoint` 和 `resume` 都拒绝，`close` 保留 `ended`。runner 读到 `ended` 就不再开下一段。
+- 局结束：`session.json` 记下游戏进程号 `game_pid`。这局已经开始后，同一个游戏进程不在对局里（回到主菜单）时，`checkpoint` 和 `context` 把局标成 `ended`，在 `end` 里记时间、回合、年份和原因，`checkpoint` 返回 `game_over`。进程号不同或认不出（游戏重开过）时只返回 `not_in_game`，不改状态。已经 `ended` 的局，`checkpoint` 和 `resume` 都拒绝，`close` 保留 `ended`。
 - `respond`：这局已经开始（有身份、状态不是 `setup`、`starting`、`failed`），而游戏不在对局里时返回 `session_policy`，不回答主菜单和开局对话框，避免在别的局上点下去。开局阶段的 `respond` 照常。
 - `resume 目录`：启动游戏（已在运行且就是这局时直接接上），读这局最新的存档，核对文明、领袖是这一局。
-- `--guide`：可选。名字在 `runner/guides/registry.json` 注册，一项一个名字，带 `title` 和同目录下的一份 md（`file`）。现在是 `jin-yuan`（金元帝国，`jin-yuan.md`）和 `jin-yuan-rush`（金元帝国·神级快攻，`jin-yuan-rush.md`）。要加一份，把 md 放到这个目录并在注册表写上名字，不要把别的攻略或 docx 放进来。`guides` 列出已注册、且 md 在磁盘上的；没有本地 `registry.json` 时用 `registry.example.json`。`context` 把全文写入 `agent/guide.md`。agent 一段开始时通读。不选则没有 `guide.md`。无论有没有攻略，每一回合都覆盖 `strategy.md`：长期、中期、短期目标各自写明做到第几回合；现在的回合还没过那个回合，而且目标对得上，就原样沿用；过了、做到了或对不上，才改那一个并写上新的回合。这一回合的做法按这些目标重写。有攻略时，对不上还包括和攻略对不上。违反 `rule.md` 里生效的法则也算对不上：写完策略后核对，不通过就改写再核对，通过后才下令。`resume --guide` 在读档之前记下攻略，可以给已经开的局加上或换上。未知名字直接拒绝。
-- `close`：存盘点，离开并退出游戏，恢复用户的文件，解锁。`--status ended` 表示这局已经结束。Runner 使用 `--expected-dir DIR` 核对当前锁的目录。目录不符、收尾时锁已更换或无法核实运行中的游戏时，拒绝继续收尾。`close` 的 `ok: true` 可以带 `warning`，表示本回合没有存上。
+- `--guide` 选择资料库攻略。开局时复制，续玩时可显式更换。
+- `close`：存盘点，离开并退出游戏，恢复用户的文件，解锁。`--status ended` 表示这局已经结束。调用方可使用 `--expected-dir DIR` 核对当前锁的目录。目录不符、收尾时锁已更换或无法核实运行中的游戏时，拒绝继续收尾。`close` 的 `ok: true` 可以带 `warning`，表示本回合没有存上。
 - `status`、`list`：一局的 `session.json`、最近几回合和游戏状态；所有局的概要。
 
 目录里：
 
 - `session.json`：状态（`setup`、`starting`、`active`、`paused`、`ended`、`failed`）、用户的要求、spec、开局时每个对话框选了什么、文明和领袖、现在的回合、存档列表、agent 运行的段数。
 - `brief.md`：用户的要求和开局设置。`spec.json`：开局设置。
-- `agent/`：agent 的工作目录。`notes.md` 是 agent 的长期笔记；`strategy.md` 由 agent 每回合自己写，末尾有「法则核对」，`checkpoint` 按首行的「第 N 回合」或 `TN`把上一份抄进 `agent/strategy/T####.md`（同一回合已有归档则不覆盖）；`playbook.md`、`brief.md`、`context.md`、`guide.md` 由 runner 每段写入（没选攻略时不放 `guide.md`）。`rule.md` 在开局时从选中的法则抄入，默认是 `basic`。这一局里改过的法则留在 `agent/rules/v####.md`，下一段不会把 `rule.md` 盖回模板。`--rule none` 不用法则。
+- `agent/`：agent 的工作目录。`notes.md` 是 agent 的长期笔记；`strategy.md` 由 agent 每回合自己写，末尾有「法则核对」，`checkpoint` 按首行的「第 N 回合」或 `TN`把上一份抄进 `agent/strategy/T####.md`（同一回合已有归档则不覆盖）；`playbook.md`、`brief.md`、`context.md` 由 context 生成，`guide.md` 在选择攻略时复制。`rule.md` 在开局时从选中的法则抄入，默认是 `basic`。这一局里改过的法则留在 `agent/rules/v####.md`，下一段不会把 `rule.md` 盖回模板。`--rule none` 不用法则。
 - `log.jsonl`：这局里每次 `civ2ctl.py`、`civ2session.py` 调用的请求和响应（`state` 只记概要）。`turns.jsonl`：每回合一行。`runs.jsonl`、`runs/`：每段 agent 运行的结果和记录。`runs.jsonl` 的 `rule_hash` 是该段启动时 `agent/rule.md` 的 SHA-256，未启用时为 `null`。替换前的法则摘要记在 `agent/rules/log.jsonl` 的 `hash`。老记录可缺少这两个字段。
 - `saves/`：只放 .SAV，包括游戏自己的自动存档。游戏读档时会把存档所在目录当作覆盖目录（那里有 GAME.TXT 就用它），所以这里不能放别的。
 - `backup/`：开局前用户的文件和 `manifest.json`（SHA-256）。
@@ -308,34 +308,24 @@ npm start
 
 管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免网关退出后游戏一直被锁住。网关在领取和交回时发这两条，接管时先释放原租约再同步新租约。游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
-## 独立命令行 Runner
+## 资料与交接
 
-在游戏主机的终端启动 `runner/civ2-play.mjs`，用 Ctrl+C 请求停止。它独立于网关运行，观察页可展示写入本局目录的分段记录。
+`server_info` 列出当前工具及游戏协议版本。攻略、法则和开局预设分别通过 `list_guides`、`list_rules`、`list_presets` 列出，用 `read_guide`、`read_rule`、`read_preset` 传 name 读取 text。将预设 JSON 解析为 spec。start_game 可同时传 guide、rule 和 request。
 
-`runner/civ2-play.mjs` 用 [js-agent-runtime](https://github.com/imjszhang/js-agent-runtime) 启动一个 agent 命令行来玩游戏局，可以选 Codex、Claude Code、DeepSeek Harness、OpenCode 或 Cursor Agent。agent 和人一样只用 `civ2ctl.py`、`civ2session.py`。
+`get_context` 传 id 获取已记录的回合、身份、目标、开局参数、攻略、法则、策略、笔记。另读 state 核实实时画面。`write_notes` 和 `write_strategy` 传 id、lease 和 text，全文替换当前活动局文件，正文不超过 500 KB。用户法则由人编辑，Agent 读取并记录核对结果。
 
-```text
-cd civ2agent\runner
-npm ci
-copy targets.example.json targets.json          # 填上本机的可执行文件路径和登录方式
-node civ2-play.mjs targets
-node civ2-play.mjs probe --target claude
-node civ2-play.mjs new --spec spec.json --turns 20 --target claude
-node civ2-play.mjs new --request "用罗马人，国王难度，小地图" --turns 20
-node civ2-play.mjs new --request "用罗马人，国王难度，小地图" --guide jin-yuan --turns 20
-node civ2-play.mjs resume ..\games\<id> --turns 30 --target codex
-node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
-```
+`list_saves` 传 id 列出原生存档。用 `import_save` 传 lease、新 id 和 base64 的 data 导入，原始上限 16 MiB。首次 resume_game 时读取身份，已有游戏现场时拒绝接入无身份的存档。pack_game 默认导出完整包，review=true 仅分享回合与快照。下载路径使用同一令牌。上传包不能覆盖任何现有目录，saves 下只允许 SAV。只从可信来源导入。
 
-- `targets.json`（不进 git）：名字到 js-agent-runtime 的 target（`harness`、`backend`），`default` 是不给 `--target` 时用的。每段都可以换一个 agent。
-- 每一段：`civ2session.py context` 写好 agent 目录（`playbook.md`、`brief.md`、`context.md`、`notes.md`、`rule.md`，选了攻略时还有全文 `guide.md`），agent 在 `agent/` 里运行，目标是往后玩 `--segment-turns` 个回合（默认 5）。有 `guide.md` 时这一段开始通读一次。每一回合都按画面覆盖 `strategy.md`，再按 `rule.md` 核对，通过后才操作。之后在 `runs.jsonl` 记一行（状态、回合、用量、agent 的总结），运行记录在 `runs/`。玩够 `--turns`（默认 10）、某段失败或 agent 没有往前玩就停下，然后 `close`。Ctrl+C 也会停下并 `close`；`--keep-open` 不收尾。
-- `new`、`resume` 的最后一行 JSON 保留 `ok`、`dir`（已知时）和 `segments`。每段的 `status` 来自 Runtime。任务的 `outcome` 可以是 `completed`、`cancelled`、`timed_out`、`failed`、`no_progress`、`setup_failed`、`config_error`、`session_error` 或 `close_failed`。达到固定的目标回合或确认 `ended`，且所需收尾成功，才返回 `ok: true` 和退出码 0。其余情况退出码非零。开局前先做静态计划校验，实际登录与凭据检查由 Runtime 负责。
-- `cleanup.status` 为 `closed`、`skipped` 或 `failed`。执行和收尾同时失败时保留原任务结果，并在 `cleanup` 中报告收尾错误。`cleanup.saved: true` 表示收尾检查点成功，可能沿用了同回合已有存档。`cleanup.warning` 单独报告存盘警告。缺少备份清单时，`cleanup.restoreWarning` 提示无法确认文件恢复。
-- `--guide`：传给 `new` 或 `resume`，名字须已在 `runner/guides/registry.json` 注册。不选则和以前一样，没有攻略。
-- `new --request`：第一段的 agent 按用户的原话写 `spec.json` 并 `setup`，然后接着玩。
-- agent 要运行 Python 和 `civ2ctl.py`（命名管道），少数对话框要用真实鼠标。js-agent-runtime 0.2.1 起 `run()` 在 Windows 上可用：超时和中断用 `taskkill /T /F` 结束进程树，比 POSIX 的进程组弱，根进程退出后它拉起的后台进程可能还在。`harness.executable` 必须是原生 `.exe`，不能是 npm 的 `.cmd`。0.2.2 起 Cursor Agent 也能在 Windows 上跑：`executable` 填版本目录里的 `node.exe`（不要填 `agent.cmd`），`cursor-login` 要加 `useCurrentUserHomeForLogin: true`。Windows 上 Claude Code 没有沙箱，用 `permission: bypass`。Codex、DeepSeek Harness、OpenCode 的沙箱在 Windows 上还没验证过。
-- `--python` 或 `CIV2AGENT_PYTHON` 指定运行命令行的 Python。
-- 运行时游戏窗口要留在屏幕上，不要动鼠标（`via` 为 `mouse` 的对话框会用真实鼠标点）。
+`python cli/civ2library.py 操作` 从标准输入读取一个 UTF-8 JSON 对象，输出一行 JSON。观察页 POST /library 将操作名放在 op 字段，支持下表前两行。
+
+| 操作 | 字段 |
+|---|---|
+| list、read、put、history | kind 为 guides、rules 或 presets。除 list 外传 name。read 可选 version。put 传 text，更新需另带上次读取的 previous。 |
+| saves、import_save、export_save | id，导入另传 data，导出另传 name，文件数据采用 base64。 |
+| get_context、write_notes、write_strategy | id，写操作另传 text。仅供本机独占时直接使用。 |
+| migrate | 无需输入，只复制旧版数据，要求先关闭现场。 |
+
+数据根目录默认 ~/.civ2agent，支持 CIV2AGENT_HOME。library 存放可复用资料，games 保存独立对局。主机 CLI 负责数据规则，网关负责来源隔离和租约。直接在主机上运行命令有本机文件权限，不属于远程认证边界。
 
 ## 调试
 

@@ -11,7 +11,7 @@ const cases = JSON.parse(readFileSync(path.join(
 ), "utf8"));
 
 test("a .env file fills only unset keys and keeps quotes", () => {
-  const saved = Object.fromEntries(cases.keys.map(key => [key, process.env[key]]));
+  const saved = Object.fromEntries(cases.keys.map((key: string) => [key, process.env[key]]));
   for (const key of cases.keys) delete process.env[key];
   Object.assign(process.env, cases.preset);
   const dir = mkdtempSync(path.join(tmpdir(), "civ2-dotenv-"));

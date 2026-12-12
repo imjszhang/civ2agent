@@ -7,7 +7,7 @@ import { useLive } from "./live";
 import { plannedSites, parseStrategy, strategyTurn } from "./strategy";
 import { demoBook, demoFrame, demoStrategy } from "./demo";
 
-export type Page = "map" | "games" | "rules" | "lab";
+export type Page = "map" | "games" | "assets" | "rules" | "lab";
 export type Panel = "journal" | "cities" | "tile" | "goals" | "checks" | "run" | "source" | "recap";
 export type Mode = "demo" | "live" | "record";
 export type Source = { mode: Mode; id: string };
@@ -197,7 +197,7 @@ export const useAtlas = defineStore("atlas", () => {
     if (!document.hidden) remember();
     page.value = next;
     controls.value = focus.value = film.value = comparing.value = false;
-    if (next === "games" || next === "lab") void live.refreshGames();
+    if (next === "assets" || next === "games" || next === "lab") void live.refreshGames();
   }
   function rules(s?: Source) {
     ruleSource.value =

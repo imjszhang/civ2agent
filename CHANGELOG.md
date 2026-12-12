@@ -14,10 +14,10 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 - Once a match has started, `respond` refuses the main menu and the start dialogs with `session_policy`. A run of `respond` no longer starts a new game over a lost one.
 - The dashboard refuses, with 403 `forbidden`, a write whose `Origin` is another page, and any request whose `Host` is not loopback when there is no token. `/play`, `/rule` and `/pack` POSTs need a JSON or zip `Content-Type` (415 otherwise).
 - An uploaded pack entry cannot inflate past its declared size. At most 32 MCP sessions stay open; one idle for 30 minutes is closed, and the least recently used goes when the limit is reached.
-- Automated play through the gateway now starts in the MCP client. The dashboard supports watching, reviewing and manual intervention. It no longer launches agents or batches. Removed `/play` operations `run` and `stop`, `GET /targets` and `GET /guides`. The standalone CLI runner remains available.
+- Automated play through the gateway now starts in the MCP client. The dashboard supports watching, reviewing and manual intervention. It no longer launches agents or batches. Removed `/play` operations `run` and `stop`, `GET /targets` and `GET /guides`. The bundled runner has been removed. Install the portable skill from `skills/civ2agent` in the client.
 - Browser and MCP leases are checked separately. A conflicting claim no longer reveals the lease or takes over when the game disconnects. A confirmed dashboard takeover uses the displayed lease revision and invalidates the previous lease between commands.
-- The CLI `guides` command and the runner fall back to `registry.example.json` when there is no local registry.
-- Tests use temporary guides instead of the local ones. GitHub Actions runs the Python, runner and dashboard tests and the Win32 MSVC build with `ctest`.
+- User data defaults to ~/.civ2agent. Use `python cli/civ2library.py migrate` before resuming old games. Added a versioned asset library, SAV transfer, review-only archives and MCP handoff records.
+- Tests use temporary guides instead of the local ones. GitHub Actions runs the Python and dashboard tests and the Win32 MSVC build with `ctest`.
 
 ## [0.3.1] - 2026-12-06
 

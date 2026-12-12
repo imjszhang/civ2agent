@@ -20,7 +20,7 @@ Every call prints one JSON object on one line, always with `"ok"`. The full comm
 - *Civilization II* MGE **5.4.0f**, the Chinese interface this tree was written against. Dialog and menu text the agent answers is Chinese (`确定`, `王国`, and so on). `civ2.exe` must be one of the builds the DLL allow-lists; any other hash returns `version_mismatch` and commands fail. The game itself still runs.
 - [Civ2UIA](https://github.com/FoxAhead/Civ2-UI-Additions) in the game directory: `Civ2UIALauncher.exe` and `Civ2UIA.dll`. In `Civ2UIALauncher.ini`, leave `bUnitsLimit` at 0. If it is on, commands return `unsupported_limits`.
 - Python 3 on `PATH` (or `CIV2AGENT_PYTHON`).
-- Node.js 20 or newer, only for the runner and the dashboard.
+- Node.js 20 or newer, only for the dashboard.
 - To compile: CMake 3.15 or newer and a 32-bit MSVC toolset. The game is 32-bit, so the DLL and the launcher must be built with `cmake -A Win32`.
 
 Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/Civ2-UI-Additions) (MIT). Those Pascal sources are not copied into this tree.
@@ -42,10 +42,10 @@ This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl
 | `launch/main.cpp` | `civ2agent-launch.exe`. Starts the game through Civ2UIA, or injects into a game that is already running. |
 | `protocol.md` | Command reference: arguments, the state object, dialogs, errors. |
 | `protocol/schema.json` | Op and field names of the protocol. Tests check the DLL, the CLI and the dashboard against it. |
-| `runner/` | Plays a stretch of turns by starting an agent CLI in the match folder. |
-| `runner/guides/` | Optional strategy texts and `registry.json`. |
+| `skills/civ2agent/` | Portable agent skill. |
+| `cli/civ2library.py` | User library and match memory. |
 | `dashboard/` | Local observation page and an MCP gateway on `/mcp`. |
-| `games/` | Match folders. Not in git. Override with `CIV2AGENT_GAMES_DIR`. |
+| `~/.civ2agent/games/` | Match folders. Not in git. Override with `CIV2AGENT_GAMES_DIR`. |
 | `game.example.json` | Template for the install path. Copy to `game.json` (not in git). |
 | `.env.example` | Template for local environment variables. Copy to `.env` (not in git). |
 
@@ -114,15 +114,15 @@ During a match owned by `civ2session.py`, `load-game` and `quit-game` return `se
 
 ## One match
 
-A match is a directory under `games/`. It holds the request, the start settings, notes, a log of every call, one line per turn, snapshots, and saves. Close it and resume it later from that directory.
+A match is a directory under `~/.civ2agent/games/`. It holds the request, the start settings, notes, a log of every call, one line per turn, snapshots, and saves. Close it and resume it later from that directory.
 
 ```text
 python cli\civ2session.py guides
-python cli\civ2session.py new --spec spec.json --title "Romans" --guide jin-yuan
+python cli\civ2session.py new --spec spec.json --title "Romans"
 python cli\civ2session.py new --request "罗马人，国王，大地图"
-python cli\civ2session.py setup games\<id>
+python cli\civ2session.py setup <match-directory>
 python cli\civ2session.py checkpoint
-python cli\civ2session.py resume games\<id> --guide jin-yuan
+python cli\civ2session.py resume <match-directory>
 python cli\civ2session.py close --status paused
 python cli\civ2session.py list
 ```
@@ -131,7 +131,7 @@ python cli\civ2session.py list
 
 `checkpoint` runs once at the start of a turn, with no dialog and no city window open. It saves `saves/T0042.SAV` through the game menu, appends `turns.jsonl`, and records the visible board in `snapshots/` each turn. The same turn saved again is a no-op. The first checkpoint also saves `saves/start.SAV` and reloads it, so later autosaves land in `saves/` instead of the install directory. On `close`, `CIV2.DAT` and `HALLFAME.DAT` are put back, so the agent's match does not change the user's preferences or hall of fame.
 
-Only one match is active (`games/.active`). `new`, `setup`, and `resume` refuse while another match holds the lock.
+Only one match is active (`~/.civ2agent/games/.active`). `new`, `setup`, and `resume` refuse while another match holds the lock.
 
 `spec.json` uses the game's defaults for any key you omit. When the user did not ask for a map size, write `"map_size": "large"` (75×120). Keys:
 
@@ -161,46 +161,13 @@ Inside a match folder:
 | `turns.jsonl`, `log.jsonl`, `runs.jsonl` | One turn, every command, every agent stretch. |
 | `backup/` | The user's files from before the match, with SHA-256 hashes. |
 
-## Standalone CLI runner
+## Portable skill and user data
 
-Start the runner in a terminal on the game host. The dashboard can show its recorded segments but cannot start or stop it. To automate a game through the gateway, [connect an MCP client](#dashboard-and-mcp). That path requires no runner setup.
+Copy the entire [skills/civ2agent](skills/civ2agent) directory into your agent's skill search path, for example `.agents/skills/civ2agent` in a Codex project. Configure Streamable HTTP at the host's `/mcp` endpoint with credentials in the client. The external agent manages the model. No checkout is needed on the client.
 
-`runner/civ2-play.mjs` starts an agent CLI in the match's `agent/` directory for a few turns at a time, then checkpoints and records the run. The agent uses the same two command lines a person uses. Harnesses: Codex, Claude Code, DeepSeek Harness, OpenCode, Cursor Agent, through [js-agent-runtime](https://github.com/imjszhang/js-agent-runtime).
+Data defaults to `%USERPROFILE%/.civ2agent`. Set an absolute `CIV2AGENT_HOME` to move it. Environment variables take priority, followed by the repository .env and the user data .env. To upgrade, close active games, stop the server and run `python cli/civ2library.py migrate` in the old checkout. This copies old games and user guides and rules without replacing existing destinations. The former runner and model configuration are no longer required.
 
-```text
-cd runner
-npm ci
-copy targets.example.json targets.json
-node civ2-play.mjs targets
-node civ2-play.mjs probe --target claude
-node civ2-play.mjs new --request "罗马人，国王，大地图" --guide jin-yuan --turns 20 --target claude
-node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
-```
-
-`targets.json` is not in git. `default` is the target used when `--target` is omitted. Each stretch can name a different one. `harness.executable` must be a real executable, not an npm `.cmd` shim. On Windows, Claude Code has no sandbox: set `permission` to `bypass`. For Cursor Agent, point `executable` at the `node.exe` in the version directory, not at `agent.cmd`, and set `useCurrentUserHomeForLogin` on the cursor-login backend.
-
-The runner validates the target and arguments before starting or resuming a game. Each stretch aims for `--segment-turns` turns (default 5) within `--segment-minutes` minutes (default 60). The overall goal stays fixed at the starting turn plus `--turns` (default 10). Starting at turn 10 with five turns requested means reaching turn 15 or a confirmed end of the match. Partial progress can continue in another stretch. A failed stretch, a stalled or decreasing turn, or an unknown turn after play stops the run with a reason.
-
-Press Ctrl+C in the runner's terminal to cancel the agent. The runner waits for the current session operation, then tries to save, quit and restore files. The CLI flag `--keep-open` leaves the game and lock in place. If saving or cleanup is uncertain, check the game window and `civ2session.py status` before taking over. Leave the lock file in place.
-
-With `--request` and no spec, the first stretch writes `spec.json` and runs `setup`, then plays. Each turn the agent rewrites `strategy.md` and checks it against this game's `rule.md` before giving orders. A new game starts from the selected rule, `basic` unless `--rule` names another. The person can edit that file from the dashboard; the previous text stays in the game's `agent/rules/`. The agent does not edit it. `--rule none` skips the file.
-
-`--python` or `CIV2AGENT_PYTHON` selects the Python that runs the command lines.
-
-Keep the game window on screen. Do not move the mouse while a `mouse` dialog is being answered.
-
-## Optional guides
-
-A guide is a Markdown file next to `runner/guides/registry.json`. Register it there; do not hard-code the name.
-
-```json
-{
-  "jin-yuan": { "title": "金元帝国", "file": "jin-yuan.md" },
-  "jin-yuan-rush": { "title": "金元帝国·神级快攻", "file": "jin-yuan-rush.md" }
-}
-```
-
-`runner/rules/basic.md` is the only rule text in git. Copy `registry.example.json` to `registry.json` and add other markdown files beside it; those stay on this machine. The same is true of guides: `runner/guides/*.md` and `registry.json` are local. The example registry shows the shape.
+Use 资料库 to edit, version, copy and exchange Markdown guides, rules and JSON presets. A match keeps the selected texts. Import a trusted SAV under a fresh ID and resume to establish identity. Full ZIPs include private logs and saves but omit backups. Share ZIPs contain only match summaries, turns and snapshots and cannot be resumed. See [acceptance criteria](docs/acceptance.md).
 
 ## Dashboard and MCP
 
@@ -254,7 +221,6 @@ Unit tests do not need the game:
 
 ```text
 python -m unittest discover -s tests -p "test_*.py"
-cd runner && npm test
 cd dashboard && npm run check && npm test
 ctest --test-dir build -C Release
 ```
@@ -270,8 +236,8 @@ From `dashboard/`, use `npx playwright install chromium` then `npm run test:ui` 
 | Variable | Meaning |
 | --- | --- |
 | `CIV2AGENT_GAME` | Directory that contains `civ2.exe`. The process value wins, then `.env`, then `game.json`. |
-| `CIV2AGENT_GAMES_DIR` | Where match folders live. Default `games/`. |
-| `CIV2AGENT_PYTHON` | Python used by the runner and the dashboard. |
+| `CIV2AGENT_GAMES_DIR` | Where match folders live. Default `~/.civ2agent/games/`. |
+| `CIV2AGENT_PYTHON` | Python used by the dashboard. |
 | `CIV2AGENT_LEASE` | Set by the gateway on its own commands. The command line sends it on each pipe request, and the DLL allows writes that carry it. |
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |

@@ -67,6 +67,7 @@ export function unitText(u: UnitBrief & ForeignUnitBrief, move?: number | null) 
 }
 
 export type Game = {
+  review_only?: boolean;
   id: string;
   title: string;
   status: string;

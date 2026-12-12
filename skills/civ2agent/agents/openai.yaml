@@ -1,0 +1,3 @@
+interface:
+  display_name: "Civ2agent"
+  short_description: "通过 MCP 观战、操作和接续文明 II 对局"

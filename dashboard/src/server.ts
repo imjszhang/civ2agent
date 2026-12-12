@@ -1,5 +1,6 @@
 import { createServer, type ServerResponse } from "node:http";
 import { rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDotenv } from "../../dotenv.mjs";
@@ -172,7 +173,7 @@ function optionsFromEnv(): DashboardOptions {
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
     ctl: path.join(AGENT, "cli", "civ2ctl.py"),
     session: path.join(AGENT, "cli", "civ2session.py"),
-    gamesDir: process.env.CIV2AGENT_GAMES_DIR || path.join(AGENT, "games"),
+    gamesDir: process.env.CIV2AGENT_GAMES_DIR || path.join(dataHome(), "games"),
     webDir: path.join(DASHBOARD, "dist"),
     idleMs: Number(process.env.GATE_LEASE_IDLE_MS || 600_000),
   };
@@ -186,8 +187,13 @@ function invokedDirectly(): boolean {
   return process.platform === "win32" ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
 }
 
+function dataHome() {
+  return path.resolve(process.env.CIV2AGENT_HOME || path.join(homedir(), ".civ2agent"));
+}
+
 if (invokedDirectly()) {
   loadDotenv(path.join(AGENT, ".env"));
+  loadDotenv(path.join(dataHome(), ".env"));
   const options = optionsFromEnv();
   startDashboard(options).then(running => {
     for (const line of listenLines(options.host, running.port)) console.log(line);

@@ -25,6 +25,12 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
   await writeFile(path.join(source, "saves", "T0001.SAV"), Buffer.from("save"));
   await writeFile(path.join(source, "backup", "secret.txt"), "用户的");
   try {
+    const review = unzipFiles((await packGame(source, true)).zip);
+    assert.deepEqual(review.map(f => f.name), ["session.json"]);
+    assert.equal(JSON.parse(review[0].data.toString()).review_only, true);
+    await mkdir(path.join(games, "exists"));
+    const clash = zipFiles([{name:"session.json",data:Buffer.from('{"id":"exists"}')}]);
+    assert.equal((await unpackGame(games, clash, null)).ok, false);
     const packed = await packGame(source);
     assert.equal(packed.files, 3);
     const imported = await unpackGame(games, packed.zip, null);

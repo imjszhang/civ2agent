@@ -37,7 +37,7 @@ from civ2lib.config import active_session, games_dir
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
 from civ2lib.pipe import exit_code, fail, transact
 from civ2lib.registry import (
-    GUIDE_REGISTRY, PLAYBOOK, chosen_guide, chosen_rule, identity, load_guides, load_rules,
+    GUIDE_REGISTRY, PLAYBOOK, chosen_guide, chosen_rule, identity, identity_of, guide_record, load_guides, load_rules,
     place_guide, place_rules, read_spec, rule_record, rule_state, same_identity, use_rule, write_brief,
     write_rule_text,
 )
@@ -66,7 +66,8 @@ def cmd_new(args):
     title = args.title or (spec or {}).get("title") or (args.request or "")[:30] or "文明 II"
     sid = new_id(args.id or (spec or {}).get("id"))
     path = games_dir() / sid
-    (path / "saves").mkdir(parents=True)
+    path.mkdir(parents=True, exist_ok=False)
+    (path / "saves").mkdir()
     (path / "agent").mkdir()
     (path / "agent" / "notes.md").write_text(NOTES_SEED, encoding="utf-8")
     session = {"id": sid, "title": title, "created": now(), "updated": now(), "status": "setup",
@@ -75,6 +76,7 @@ def cmd_new(args):
                "segments": 0, "exe_hash": None, "guide": guide, "rule": rule}
     save(path, session)
     write_brief(path, session)
+    place_guide(path / "agent", session)
     if rule:
         shutil.copy2(rule_record(rule)["path"], path / "agent" / "rule.md")
     if spec is None:
@@ -86,7 +88,7 @@ def cmd_new(args):
 
 @contextmanager
 def report_active_on_error(path):
-    """Only failures after taking this match's lock can ask the runner to close it."""
+    """Only failures after taking this match's lock can ask the caller to close it."""
     try:
         yield
     except Exception as exc:
@@ -173,6 +175,9 @@ def load_latest(path):
     """The newest save of this game that the game reads back."""
     saves = sorted((p for p in (path / "saves").glob("*.SAV") if not p.name.startswith("root-")),
                    key=lambda p: p.stat().st_mtime, reverse=True)
+    # Archive extraction times do not represent game progress.
+    latest = load(path).get("latest_save")
+    saves.sort(key=lambda candidate: candidate.name != latest)
     last = None
     for candidate in saves[:3]:
         last = load_game(candidate)
@@ -188,6 +193,8 @@ def cmd_resume(args):
         chosen_rule(args.rule)
     path = session_dir(args.dir)
     session = load(path)
+    if session.get("review_only"):
+        raise SessionError("illegal", "复盘包无法续玩")
     if session["status"] in ("setup", "starting", "failed"):
         raise SessionError("illegal", "这局还没开局成功；用 setup")
     if session["status"] == "ended":
@@ -197,6 +204,7 @@ def cmd_resume(args):
     if active and Path(active["dir"]).resolve() != path:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
     if args.guide:
+        shutil.copy2(guide_record(args.guide)["path"], path / "agent" / "guide.md")
         session.update(guide=args.guide, updated=now())
         save(path, session)
         write_brief(path, session)
@@ -205,7 +213,7 @@ def cmd_resume(args):
         session = load(path)
     status = transact({"op": "hello"}, connect_s=2)
     attached = bool(status.get("ok") and status.get("in_game"))
-    if attached and not same_game(session):
+    if attached and (not session.get("identity") or not same_game(session)):
         raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
     files = None if active else backup(path)  # still locked: the files were never put back
     take_lock(path, session)
@@ -226,6 +234,9 @@ def cmd_resume(args):
         turn = state.get("turn")
         if type(turn) is not int or turn < 0:
             raise SessionError("game_fault", "续玩时无法确认当前回合")
+        if not session.get("identity") and not attached:
+            session["identity"] = identity_of(state)
+            session["prefix"] = autosave_prefix(session["identity"].get("leader"))
         check_same_game(session, state)
         session.update(turn=turn, year=state.get("year"), game_pid=game_pid() or session.get("game_pid"),
                        updated=now())
@@ -331,14 +342,14 @@ def cmd_list(args):
             s = load(folder)
         except (OSError, ValueError):
             continue
-        games.append({"id": s.get("id"), "title": s.get("title"), "status": s.get("status"), "turn": s.get("turn"),
+        games.append({"review_only": bool(s.get("review_only")), "id": s.get("id"), "title": s.get("title"), "status": s.get("status"), "turn": s.get("turn"),
                       "year": s.get("year"), "civ": (s.get("identity") or {}).get("civ"), "dir": str(folder),
                       "active": bool(active and Path(active["dir"]).resolve() == folder.resolve())})
     return {"ok": True, "games": games}
 
 
 def cmd_context(args):
-    """The agent's folder for one stretch of play (runner): the playbook, the
+    """The agent's folder for one stretch of play: the playbook, the
     brief, and context.md with where the game stands and this stretch's goal."""
     path = session_dir(args.dir)
     session = load(path)
@@ -501,11 +512,11 @@ def build_parser():
     p.set_defaults(run=cmd_status)
     p = sub.add_parser("list", help="所有游戏局")
     p.set_defaults(run=cmd_list)
-    p = sub.add_parser("context", help="（runner 用）准备 agent 目录和 context.md")
+    p = sub.add_parser("context", help="准备 agent 目录和 context.md")
     p.add_argument("dir")
     p.add_argument("--goal")
     p.set_defaults(run=cmd_context)
-    p = sub.add_parser("record-run", help="（runner 用）记一段 agent 运行的结果")
+    p = sub.add_parser("record-run", help="记一段 agent 运行的结果")
     p.add_argument("dir")
     p.add_argument("json")
     p.set_defaults(run=cmd_record_run)

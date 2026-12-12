@@ -102,6 +102,7 @@ test.beforeEach(async ({ page }, info) => {
   errors.length = 0;
   page.on("pageerror", (e) => errors.push(e.message));
   dir = await mkdtemp(path.join(tmpdir(), "atlas-ui-"));
+  process.env.CIV2AGENT_HOME = dir;
   gamesDir = path.join(dir, "games");
   await mkdir(gamesDir);
   const ctl = path.join(dir, "stub.py");
@@ -407,6 +408,8 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     await page.goto(dash.url);
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await fixture(true);
+    expect((await call("write_notes", { id: "test", text: "交接记录", lease: first.lease })).ok).toBe(true);
+    expect((await call("write_strategy", { id: "test", text: "# 第 48 回合 · 计划", lease: first.lease })).ok).toBe(true);
     await expect(page.locator(".watermark")).toContainText("现场");
     await nav(page, "操作台");
     await expect(btn(page, "贸易")).toBeDisabled();
@@ -436,6 +439,7 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     const next = await call("claim", { client: "观察页" });
     expect(next.ok).toBe(true);
     expect(next.lease).not.toEqual(second.lease);
+    expect(await call("get_context", {id:"test"})).toMatchObject({notes:"交接记录", strategy:"# 第 48 回合 · 计划"});
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await expect(btn(page, "贸易")).toBeDisabled();
     await expect(page.locator(".drawer")).toContainText("手动 · respond · 完成");
@@ -549,4 +553,29 @@ test.describe("touch screen", () => {
     await btn(page, "返回观战台").tap();
     await expect(page.locator(".pages h2")).toHaveText("奥斯蒂亚");
   });
+});
+
+test("library snapshots edits, copies and round-trips a native save", async ({ page }) => {
+  await page.goto(dash.url);
+  await nav(page, "资料库");
+  const name = page.getByPlaceholder("小写英文、数字、短横线或下划线");
+  const body = page.getByLabel("资料正文");
+  await name.fill("my-guide");
+  await body.fill("原攻略");
+  await nav(page, "保存到资料库");
+  await expect(page.getByRole("status")).toContainText("已保存");
+  await body.fill("新攻略");
+  await nav(page, "保存到资料库");
+  await nav(page, "载入版本 000001");
+  await expect(body).toHaveValue("原攻略");
+  await name.fill("guide-copy");
+  await nav(page, "保存到资料库");
+  await expect(btn(page,"guide-copy")).toBeVisible();
+  await nav(page, "原生存档");
+  await name.fill("imported");
+  await page.locator("input[type=file]").setInputFiles({name:"rome.SAV",mimeType:"application/octet-stream",buffer:Buffer.from("sav")});
+  await nav(page, "imported");
+  const file = page.waitForEvent("download");
+  await nav(page, "下载 import.SAV");
+  expect(await readFile(await (await file).path(), "utf8")).toBe("sav");
 });

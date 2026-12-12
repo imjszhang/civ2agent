@@ -152,6 +152,17 @@ class Files(unittest.TestCase):
             self.assertEqual(json.loads(raw), {"turn": turn, "tiles": tiles, "cities": [{"name": "罗马"}]})
         self.assertEqual(len(list((self.dir / "snapshots").iterdir())), 5)
 
+    def test_resume_prefers_recorded_save_over_extraction_time(self):
+        latest = self.dir / "saves" / "T0020.SAV"
+        latest.touch()
+        os.utime(latest, (1000000000, 1000000000))
+        (latest.parent / "T0001.SAV").touch()
+        (self.dir / "session.json").write_text(json.dumps({"latest_save": latest.name}))
+        with mock.patch.object(session, "load_game", return_value={"ok": True}) as loader:
+            session.load_latest(self.dir)
+        loader.assert_called_once_with(latest)
+
+    @unittest.skipUnless(os.name == "nt", "mbcs uses the Windows system code page")
     def test_autosave_prefix_is_two_bytes(self):
         self.assertEqual(session.autosave_prefix("Hegemon"), "He")
         self.assertEqual(session.autosave_prefix(None), "")

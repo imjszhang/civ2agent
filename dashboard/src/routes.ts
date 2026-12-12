@@ -1,3 +1,4 @@
+import { library, libraryOps } from "./library.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -266,6 +267,24 @@ export function createRouter(deps: RouteDeps) {
         req.on("close", () => { clearInterval(beat); deps.clients.delete(res); });
       },
     },
+    {
+      test: url => url.pathname === "/library",
+      run: async (req, res) => {
+        if (deny(req, res, false)) return;
+        if (req.method !== "POST" || !contentTypeIs(req, "application/json")) {
+          sendJson(res, 415, { ok: false, error: "usage" });
+          return;
+        }
+        try {
+          const { op, ...args } = JSON.parse((await readBytes(req, 24 * 1024 * 1024)).toString("utf8"));
+          if (!libraryOps.includes(op)) throw new Error("无效资料操作");
+          const result = await library(options, op, args);
+          sendJson(res, result.ok ? 200 : 400, result);
+        } catch (e) {
+          sendJson(res, 400, { ok: false, reason: String(e) });
+        }
+      },
+    },
     { test: url => url.pathname === "/play", run: async (req, res) => { if (!deny(req, res, false)) await handlePlay(req, res); } },
     {
       test: (url, req) => url.pathname === "/games" && req.method === "GET",
@@ -291,7 +310,7 @@ export function createRouter(deps: RouteDeps) {
         const found = openGame(options.gamesDir, decodeURIComponent(packed?.[1] ?? ""));
         if (found.ok !== true) { sendJson(res, 400, found); return; }
         try {
-          const archive = await packGame(found.dir);
+          const archive = await packGame(found.dir, url.searchParams.get("mode") === "review");
           const id = path.basename(found.dir);
           res.writeHead(200, {
             "content-type": "application/zip",

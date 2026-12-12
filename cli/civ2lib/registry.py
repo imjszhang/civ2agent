@@ -5,15 +5,15 @@ import shutil
 import sys
 from pathlib import Path
 
-from civ2lib.config import AGENT_ROOT
+from civ2lib.config import AGENT_ROOT, data_home
 from civ2lib.pipe import transact
 from civ2lib.store import SessionError, append_jsonl, load, now, read_jsonl, save, write_json
 
-PLAYBOOK = AGENT_ROOT / "runner" / "playbook.md"
-GUIDE_REGISTRY = AGENT_ROOT / "runner" / "guides" / "registry.json"
-GUIDE_EXAMPLE = AGENT_ROOT / "runner" / "guides" / "registry.example.json"
-RULE_REGISTRY = AGENT_ROOT / "runner" / "rules" / "registry.json"
-RULE_EXAMPLE = AGENT_ROOT / "runner" / "rules" / "registry.example.json"
+PLAYBOOK = AGENT_ROOT / "resources" / "playbook.md"
+GUIDE_REGISTRY = data_home() / "library" / "guides" / "registry.json"
+GUIDE_EXAMPLE = AGENT_ROOT / "resources" / "guides" / "registry.example.json"
+RULE_REGISTRY = data_home() / "library" / "rules" / "registry.json"
+RULE_EXAMPLE = AGENT_ROOT / "resources" / "rules" / "registry.example.json"
 DEFAULT_RULE = "basic"
 
 def load_named_markdown(primary, example, registry=None):
@@ -46,12 +46,24 @@ def load_named_markdown(primary, example, registry=None):
     return items
 
 
+def catalog(primary, example, registry):
+    if registry is not None:
+        return load_named_markdown(primary, example, registry)
+    result = load_named_markdown(primary, example)
+    if primary == RULE_REGISTRY:
+        result.setdefault(DEFAULT_RULE, load_named_markdown(example, example)[DEFAULT_RULE])
+    for file in primary.parent.glob("*.md"):
+        if file.is_file() and not file.is_symlink() and (file.stem not in result or not result[file.stem]["path"].is_file()):
+            result[file.stem] = {"file": file.name, "title": file.stem, "path": file}
+    return result
+
+
 def load_guides(registry=None):
-    return load_named_markdown(GUIDE_REGISTRY, GUIDE_EXAMPLE, registry)
+    return catalog(GUIDE_REGISTRY, GUIDE_EXAMPLE, registry)
 
 
 def load_rules(registry=None):
-    return load_named_markdown(RULE_REGISTRY, RULE_EXAMPLE, registry)
+    return catalog(RULE_REGISTRY, RULE_EXAMPLE, registry)
 
 
 def guide_record(name, registry=None):
@@ -82,7 +94,8 @@ def place_guide(agent, session):
         if target.exists():
             target.unlink()
         return
-    shutil.copy2(guide_record(name)["path"], target)
+    if not target.exists():
+        shutil.copy2(guide_record(name)["path"], target)
 
 
 def rule_record(name, registry=None):
@@ -124,7 +137,7 @@ def archive_rule(path):
     src = path / "agent" / "rule.md"
     if not src.is_file():
         return None
-    # Match the runner's hash even when the rule was written on another OS.
+    # Match the recorded hash even when the rule was written on another OS.
     raw = src.read_bytes()
     if not raw.decode("utf-8").strip():
         return None
@@ -209,9 +222,9 @@ def place_rules(agent, session):
 def write_brief(path, session):
     lines = [f"# {session['title']}", "", f"游戏局 {session['id']}，{session['created']} 建立。", ""]
     if session.get("guide"):
-        lines += [f"攻略：{guide_record(session['guide'])['title']}", ""]
+        lines += [f"攻略：{load_guides().get(session['guide'], {}).get('title', session['guide'])}", ""]
     if session.get("rule"):
-        lines += [f"法则：{rule_record(session['rule'])['title']}", ""]
+        lines += [f"法则：{load_rules().get(session['rule'], {}).get('title', session['rule'])}", ""]
     if session.get("request"):
         lines += ["## 用户的要求", "", session["request"], ""]
     if session.get("spec"):

@@ -14,9 +14,11 @@ export function lastJson(stdout: string): CliResult | null {
 }
 
 /** Run a civ2ctl / civ2session command. The last stdout line is its JSON result. */
-export function runCli(python: string, script: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<CliResult> {
+export function runCli(python: string, script: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv, input?: string): Promise<CliResult> {
   return new Promise(resolve => {
-    const child = spawn(python, [script, ...args], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env });
+    const child = spawn(python, [script, ...args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env });
+    child.stdin.on("error", () => {}); // Early CLI exit is reported below.
+    child.stdin.end(input);
     let out = "";
     let err = "";
     let settled = false;

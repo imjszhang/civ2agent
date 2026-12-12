@@ -6,6 +6,7 @@ import Icon from "./Icon.vue";
 import Watch from "./Watch.vue";
 import Library from "./Library.vue";
 import Rules from "./Rules.vue";
+import Assets from "./Assets.vue";
 import Lab from "./Lab.vue";
 import Controls from "./Controls.vue";
 
@@ -14,6 +15,7 @@ const a = useAtlas(),
 const nav = [
   { key: "map", text: "观战", icon: "map", click: a.watchLive },
   { key: "games", text: "复盘", icon: "history", click: () => a.navigate("games") },
+  { key: "assets", text: "资料库", icon: "scroll", click: () => a.navigate("assets") },
   { key: "rules", text: "法则", icon: "book", click: () => a.rules() },
   { key: "lab", text: "对局比较", icon: "trend", click: () => a.navigate("lab") },
 ] as const;
@@ -112,6 +114,7 @@ onBeforeUnmount(() => {
     <Watch v-if="a.page === 'map'" />
     <Library v-else-if="a.page === 'games'" />
     <Rules v-else-if="a.page === 'rules'" />
+    <Assets v-else-if="a.page === 'assets'" />
     <Lab v-else />
   </main>
   <Controls v-if="a.controls" />

@@ -127,14 +127,14 @@ export function unzipFiles(zip: Buffer): Entry[] {
   return files;
 }
 
-async function filesOf(dir: string): Promise<Entry[]> {
+async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
   const out: Entry[] = [];
   let total = 0;
   async function walk(rel: string): Promise<void> {
     const abs = path.join(dir, rel);
     const entries = await readdir(abs, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (rel === "" && entry.name === "backup") continue;
+      if (rel === "" && entry.name.toLowerCase() === "backup") continue;
       if (entry.isSymbolicLink()) continue;
       const name = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -142,7 +142,12 @@ async function filesOf(dir: string): Promise<Entry[]> {
         continue;
       }
       if (!entry.isFile()) continue;
-      const data = await readFile(path.join(dir, name));
+      if (review && !/^(session\.json|turns\.jsonl|snapshots\/T\d+\.json(\.gz)?)$/u.test(name)) continue;
+      let data = await readFile(path.join(dir, name));
+      if (review && name === "session.json") {
+        const { id, title, turn, year, identity, created } = JSON.parse(data.toString());
+        data = Buffer.from(JSON.stringify({ id, title, turn, year, identity, created, status: "paused", review_only: true }));
+      }
       total += data.length;
       if (total > PACK_LIMIT || out.length > 8000) throw new Error("这一局太大，打不成包");
       out.push({ name, data });
@@ -152,8 +157,8 @@ async function filesOf(dir: string): Promise<Entry[]> {
   return out;
 }
 
-export async function packGame(dir: string): Promise<{ zip: Buffer; files: number; bytes: number }> {
-  const files = await filesOf(dir);
+export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number }> {
+  const files = await filesOf(dir, review);
   const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
   return { zip: zipFiles(files), files: files.length, bytes };
 }
@@ -169,9 +174,10 @@ function rooted(files: Entry[]): Entry[] {
 }
 
 function safeName(name: string): boolean {
-  if (!name || name.startsWith("/") || /^[a-z]:/iu.test(name)) return false;
+  if (!name || name.includes(":") || /^backup(\/|$)/iu.test(name)) return false;
+  if (/^saves\//iu.test(name) && !/^saves\/[^/]+\.sav$/iu.test(name)) return false;
   const parts = name.split("/");
-  return parts.every(part => part && part !== "." && part !== "..");
+  return parts.every(part => part && !/[. ]$/u.test(part) && !/[<>|?*"\x00-\x1f]/u.test(part));
 }
 
 /** Put a pack into games/<id> from its session.json. An existing or active game is refused. */
@@ -197,18 +203,23 @@ export async function unpackGame(gamesDir: string, zip: Buffer, activeId: string
   if (placed.ok !== true) return placed;
   if (activeId && activeId === id) return usage("这一局正在进行，先收尾再上传");
   if (files.some(file => !safeName(file.name))) return usage("包里的路径不能跳出这一局");
-  try {
-    await readFile(path.join(placed.dir, "session.json"));
-    return usage("这一局已经在");
-  } catch { /* a new id */ }
+  if (!safeName(id) || id.startsWith(".")) return usage("非法对局编号");
+  if (files.some(file => /\.(exe|com|dll|cmd|bat|ps1|vbs|lnk|js|mjs|py|scr|msi)$/iu.test(file.name)))
+    return usage("不接受程序或脚本");
+  if (session.status === "active") session.status = "paused";
+  delete session.game_pid;
+  sessionFile.data = Buffer.from(JSON.stringify(session));
   const root = path.resolve(placed.dir);
-  await mkdir(root, { recursive: true });
+  await mkdir(gamesDir, { recursive: true });
+  try { await mkdir(root); }
+  catch { return usage("这一局已经在或无法创建"); }
+  files.sort((a, b) => Number(a.name === "session.json") - Number(b.name === "session.json"));
   try {
     for (const file of files) {
       const target = path.resolve(root, file.name);
       if (target !== root && !target.startsWith(root + path.sep)) throw new Error("包里的路径不能跳出这一局");
       await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, file.data);
+      await writeFile(target, file.data, { flag: "wx" });
     }
   } catch (cause) {
     await rm(root, { recursive: true, force: true });

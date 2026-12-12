@@ -104,6 +104,7 @@ def _load_project_dotenv():
 
 
 _load_project_dotenv()
+load_dotenv(Path(os.environ.get("CIV2AGENT_HOME") or Path.home() / ".civ2agent") / ".env")
 
 
 def game_root():
@@ -139,11 +140,15 @@ def game_root():
                         "或复制 game.example.json 为 game.json，或设置环境变量 CIV2AGENT_GAME")
 
 
+def data_home():
+    return Path(os.environ.get("CIV2AGENT_HOME") or Path.home() / ".civ2agent").resolve()
+
+
 def games_dir():
     """Where agent-owned games live (civ2session.py); CIV2AGENT_GAMES_DIR overrides it."""
     if _dotenv_error is not None:
         raise _dotenv_error
-    return Path(os.environ.get("CIV2AGENT_GAMES_DIR") or AGENT_ROOT / "games")
+    return Path(os.environ.get("CIV2AGENT_GAMES_DIR") or data_home() / "games")
 
 
 def active_session():

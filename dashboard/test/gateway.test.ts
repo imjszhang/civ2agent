@@ -219,7 +219,9 @@ test("play tools omit saves, loads, quits and launch commands", () => {
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
   const tools = mcpTools(fixture);
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names.slice(0, 11), [
+  assert.deepEqual(names.slice(0, 23), [
+    "server_info", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
+    "list_presets", "read_preset", "write_notes", "write_strategy", "list_saves", "import_save",
     "claim", "release", "list_games", "game_status", "read_game", "read_record",
     "pack_game", "start_game", "resume_game", "checkpoint", "close_game",
   ]);

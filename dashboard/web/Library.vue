@@ -86,7 +86,7 @@ async function importPack() {
         </button>
         <div>
           <b>{{ g.civ || "文明未定" }}</b
-          ><small>{{ g.active ? "现场" : formatStatus(g.status) }}</small>
+          ><small>{{ g.review_only ? "仅复盘" : g.active ? "现场" : formatStatus(g.status) }}</small>
         </div>
         <div>
           <b>T{{ g.turn ?? "—" }}</b
@@ -95,12 +95,14 @@ async function importPack() {
         <div class="buttons">
           <button class="link" @click="a.open('record', g.id)">复盘</button>
           <button class="link" @click="a.rules({ id: g.id, mode: g.active ? 'live' : 'record' })">法则</button>
+          <a class="link" :href="'/pack/' + encodeURIComponent(g.id) + '?mode=review'" download>分享包</a>
           <a
+            v-if="!g.review_only"
             class="link"
             :href="'/pack/' + encodeURIComponent(g.id)"
             download
             :aria-label="'下载 ' + g.id"
-            title="下载复盘包"
+            title="下载完整对局包"
             ><Icon name="download"
           /></a>
         </div>

@@ -20,7 +20,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 - 《文明 II》多人黄金版 **5.4.0f**，本仓库按中文界面编写。agent 要回答的对话框和菜单是中文（「确定」「王国」等）。`civ2.exe` 必须是 DLL 允许的那几份；其他哈希返回 `version_mismatch`，命令失败，游戏本身仍可玩。
 - 游戏目录里要有 [Civ2UIA](https://github.com/FoxAhead/Civ2-UI-Additions)：`Civ2UIALauncher.exe` 和 `Civ2UIA.dll`。`Civ2UIALauncher.ini` 里的 `bUnitsLimit` 保持 0。打开后命令返回 `unsupported_limits`。
 - `PATH` 上的 Python 3（或用 `CIV2AGENT_PYTHON` 指定）。
-- 只要跑 runner 或观察页，才需要 Node.js 20 或更新。
+- 只要跑 观察页，才需要 Node.js 20 或更新。
 - 编译需要 CMake 3.15 或更新，以及 32 位的 MSVC。游戏是 32 位的，DLL 和启动器必须用 `cmake -A Win32` 生成。
 
 内存布局依据 [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/Civ2-UI-Additions)（MIT）。那些 Pascal 源码没有抄进本仓库。
@@ -42,10 +42,10 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 | `launch/main.cpp` | `civ2agent-launch.exe`。经 Civ2UIA 启动游戏，或注入已经在跑的游戏。 |
 | `protocol.md` | 命令说明：参数、局面、对话框、错误码。 |
 | `protocol/schema.json` | 协议的 op 和字段名清单，测试拿它核对 DLL、命令行和观察页。 |
-| `runner/` | 在一局的目录里启动 agent 命令行，一段一段往后玩。 |
-| `runner/guides/` | 可选攻略和 `registry.json`。 |
+| `skills/civ2agent/` | 可独立安装的游戏技能。 |
+| `cli/civ2library.py` | 资料库与对局记忆。 |
 | `dashboard/` | 本机观察页，以及 `/mcp` 上的 MCP 网关。 |
-| `games/` | 各局的目录。不进 git。可用 `CIV2AGENT_GAMES_DIR` 换地方。 |
+| `~/.civ2agent/games/` | 各局的目录。不进 git。可用 `CIV2AGENT_GAMES_DIR` 换地方。 |
 | `game.example.json` | 安装路径的样例。复制成 `game.json`（不进 git）。 |
 | `.env.example` | 本地环境变量的样例。复制成 `.env`（不进 git）。 |
 
@@ -114,15 +114,15 @@ python cli\civ2ctl.py end-turn
 
 ## 一局
 
-一局是 `games/` 下的一个目录。里面有用户的要求、开局设置、笔记、每次调用的记录、每回合一行、快照和存档。收尾之后可以从这个目录接着玩。
+一局是 `~/.civ2agent/games/` 下的一个目录。里面有用户的要求、开局设置、笔记、每次调用的记录、每回合一行、快照和存档。收尾之后可以从这个目录接着玩。
 
 ```text
 python cli\civ2session.py guides
-python cli\civ2session.py new --spec spec.json --title "罗马" --guide jin-yuan
+python cli\civ2session.py new --spec spec.json --title "罗马"
 python cli\civ2session.py new --request "罗马人，国王，大地图"
-python cli\civ2session.py setup games\<id>
+python cli\civ2session.py setup <match-directory>
 python cli\civ2session.py checkpoint
-python cli\civ2session.py resume games\<id> --guide jin-yuan
+python cli\civ2session.py resume <match-directory>
 python cli\civ2session.py close --status paused
 python cli\civ2session.py list
 ```
@@ -131,7 +131,7 @@ python cli\civ2session.py list
 
 `checkpoint` 在回合开始、没有对话框、也没有城市窗口时运行一次。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每回合在 `snapshots/` 保存玩家可见的局面。同一回合再存一次什么也不做。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
 
-同时只有一局在进行（`games/.active`）。锁还在别的局上时，`new`、`setup`、`resume` 会拒绝。
+同时只有一局在进行（`~/.civ2agent/games/.active`）。锁还在别的局上时，`new`、`setup`、`resume` 会拒绝。
 
 `spec.json` 里没写的键用游戏的默认值。用户没指定世界大小时写 `"map_size": "large"`（75×120）。
 
@@ -161,46 +161,17 @@ python cli\civ2session.py list
 | `turns.jsonl`、`log.jsonl`、`runs.jsonl` | 每回合一行、每次命令、每一段 agent。 |
 | `backup/` | 开局前用户的文件，带 SHA-256。 |
 
-## 独立命令行 Runner
+## 数据与独立 Skill
 
-在游戏主机的终端里直接启动 Runner。观察页可以显示它写入的分段记录，无法启动或停止它。通过网关自动玩时，直接[连接 MCP 客户端](#观察页和-mcp)，无需配置 Runner。
+游戏主机提供 CLI、MCP 和观察页，外部 Agent 自行选择模型和执行环境。将 [skills/civ2agent](skills/civ2agent) 整个目录复制进目标项目的 Skill 搜索路径，例如 Codex 项目的 `.agents/skills/civ2agent`。在客户端单独配置 Streamable HTTP 的 `/mcp` 地址和访问令牌。无需把主机源码或游戏目录挂载给客户端。
 
-`runner/civ2-play.mjs` 在这一局的 `agent/` 里启动一个 agent 命令行，一次玩若干回合，然后存盘并记下这一段。agent 用的就是人用的那两个命令行。可选 Codex、Claude Code、DeepSeek Harness、OpenCode、Cursor Agent，经 [js-agent-runtime](https://github.com/imjszhang/js-agent-runtime) 启动。
+默认数据根目录是 `%USERPROFILE%/.civ2agent`。用绝对路径 `CIV2AGENT_HOME` 更换。进程环境、仓库 .env、数据根目录 .env 依次补充未设置的变量。建议将安装路径、端口、令牌放到用户 .env。单独指定 `CIV2AGENT_GAMES_DIR` 只改变对局目录。
 
-```text
-cd runner
-npm ci
-copy targets.example.json targets.json
-node civ2-play.mjs targets
-node civ2-play.mjs probe --target claude
-node civ2-play.mjs new --request "罗马人，国王，大地图" --guide jin-yuan --turns 20 --target claude
-node civ2-play.mjs resume ..\games\<id> --guide jin-yuan --turns 30
-```
+升级旧版时先收尾并停止服务。运行 `python cli/civ2library.py migrate` 从原仓库复制旧 games 和本地攻略与法则，遇到活动锁或同名目标即拒绝。原文件不删除。也可直接指向已有游戏目录。旧版 Runner 已移出，模型配置不迁移。
 
-`targets.json` 不进 git。不写 `--target` 时用里面的 `default`。每一段都可以换一个。`harness.executable` 必须是真正的可执行文件，不能是 npm 的 `.cmd`。Windows 上的 Claude Code 没有沙箱，`permission` 写 `bypass`。Cursor Agent 的 `executable` 填版本目录里的 `node.exe`，不要填 `agent.cmd`，并在 cursor-login 的 backend 上加 `useCurrentUserHomeForLogin`。
+观察页的「资料库」支持 Markdown 攻略、法则和 JSON 开局预设。修改名称即可另存，编辑保留历史版本。内置 basic 只能复制。开局时复制选中的攻略和法则，后续资料库编辑不改变本局。原生 SAV 导入为新编号，首次续玩由游戏确认身份。仅导入可信存档。
 
-Runner 先校验目标和参数，再开局或续玩。每段目标是推进 `--segment-turns` 个回合（默认 5），时限为 `--segment-minutes` 分钟（默认 60）。总目标从起始回合算起，默认推进 10 回合。比如从第 10 回合续玩 5 回合，到第 15 回合或游戏确认提前结束才算达标。某段只推进一部分会接着玩。没有推进、回合倒退、无法确认进度或运行失败时，Runner 会停下并报告原因。
-
-在启动 Runner 的终端按 Ctrl+C。Runner 会取消 Agent，等待当前操作结束，再尝试存盘、退出和恢复文件。用 `--keep-open` 可以保留游戏和锁。若提示未能存盘或无法确认收尾，先检查游戏窗口及 `civ2session.py status`，不要手动删锁。
-
-只有 `--request`、没有 spec 时，第一段先写 `spec.json` 并 `setup`，再接着玩。每一回合 agent 重写 `strategy.md`，再按这一局的 `rule.md` 核对后才下令。新局默认用法则 `basic`，`--rule` 可以换一套，`--rule none` 不用。人在观察页里改这一局的法则，上一份留在该局的 `agent/rules/`。agent 不改它。
-
-`--python` 或 `CIV2AGENT_PYTHON` 指定跑命令行的 Python。
-
-游戏窗口留在屏幕上。回答 `mouse` 对话框时不要动鼠标。
-
-## 可选攻略
-
-一份攻略是 `runner/guides/registry.json` 旁边的一个 Markdown 文件。在注册表里登记名字，不要写死在代码里。
-
-```json
-{
-  "jin-yuan": { "title": "金元帝国", "file": "jin-yuan.md" },
-  "jin-yuan-rush": { "title": "金元帝国·神级快攻", "file": "jin-yuan-rush.md" }
-}
-```
-
-仓库里只提交 `runner/rules/basic.md` 这一份最基本的法则。把 `registry.example.json` 复制成 `registry.json`，再把别的 md 放在旁边，这些都留在本机，不进 git。攻略也一样：`runner/guides/*.md` 和 `registry.json` 只在本机。示例注册表只说明格式。
+对局档案中的完整包用于个人迁移，含存档、日志、笔记等私有信息，不含 backup。分享包仅含对局摘要、回合与地图快照，无法续玩。见[资料与交接协议](protocol.md#资料与交接)及[验收标准](docs/acceptance.md)。
 
 ## 观察页和 MCP
 
@@ -254,7 +225,6 @@ npm start
 
 ```text
 python -m unittest discover -s tests -p "test_*.py"
-cd runner && npm test
 cd dashboard && npm run check && npm test
 ctest --test-dir build -C Release
 ```
@@ -270,8 +240,8 @@ ctest --test-dir build -C Release
 | 变量 | 含义 |
 | --- | --- |
 | `CIV2AGENT_GAME` | 含有 `civ2.exe` 的目录。进程里的值优先，然后是 `.env`，然后是 `game.json`。 |
-| `CIV2AGENT_GAMES_DIR` | 各局目录放在哪里。默认 `games/`。 |
-| `CIV2AGENT_PYTHON` | runner 和观察页用来跑命令行的 Python。 |
+| `CIV2AGENT_GAMES_DIR` | 各局目录放在哪里。默认 `~/.civ2agent/games/`。 |
+| `CIV2AGENT_PYTHON` | 观察页用来跑命令行的 Python。 |
 | `CIV2AGENT_LEASE` | 网关给自己拉起的命令带上。命令行把它放进每次管道请求，DLL 据此放行写操作。 |
 | `DASHBOARD_HOST` | 监听地址。默认 `127.0.0.1`。 |
 | `DASHBOARD_PORT` | 默认 `4732`。 |

@@ -1,3 +1,4 @@
+import { library } from "./library.js";
 import { timingSafeEqual, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -150,6 +151,18 @@ function toolDoc(name: string, description: string, lease: boolean, properties: 
 /** Session tools. Play tools are appended from civ2ctl at startup. */
 export function sessionTools(): McpToolDoc[] {
   return [
+    toolDoc("server_info", "发现网关能力和版本。", false, {}, []),
+    toolDoc("get_context", "读取对局目标、最近存盘状态、攻略、法则、策略与笔记。实时局面另读 state。", false,
+      { id: { type: "string" } }, ["id"]),
+    ...["guides", "rules", "presets"].flatMap(kind => [
+      toolDoc("list_" + kind, "列出资料库 " + kind, false, {}, []),
+      toolDoc("read_" + kind.slice(0, -1), "按名称读取 " + kind, false, { name: { type: "string" } }, ["name"]),
+    ]),
+    ...["write_notes", "write_strategy"].map(name => toolDoc(name, "全文替换当前局的笔记或策略。先核对 id。", true,
+      { id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP }, ["id", "text", "lease"])),
+    toolDoc("list_saves", "列出原生存档。", false, { id: { type: "string" } }, ["id"]),
+    toolDoc("import_save", "导入用户提供的 base64 SAV 为独立新局，不启动游戏。", true,
+      { id: { type: "string" }, data: { type: "string" }, lease: LEASE_PROP }, ["id", "data", "lease"]),
     toolDoc("claim", "领取这台机器上的游戏租约。变更工具都要带返回的 lease。请使用唯一的 client 名字。同名 MCP 客户端可续领。别人持有时返回 busy。观察页手动接管后，请暂停操作，等对方交回后重新 claim 并核对局面。", false, {
       client: { type: "string", description: "调用方的唯一名称，最多 80 个字符，显示在观察页上" },
     }, ["client"]),
@@ -174,11 +187,14 @@ export function sessionTools(): McpToolDoc[] {
       offset: { type: "integer", description: "turns 或 log 从第几行开始，从 0 计。不给则取末尾" },
       limit: { type: "integer", description: "turns 最多 200 行，log 最多 100 行" },
     }, ["id"]),
-    toolDoc("pack_game", "把一局打成复盘包。返回下载路径，用同一令牌 GET。不含开局前备份的用户文件。不需要租约。", false, {
+    toolDoc("pack_game", "默认完整包含私人记录和存档。分享请用 review=true。返回下载路径，用同一令牌 GET。不含开局前备份的用户文件。不需要租约。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
+      review: { type: "boolean", description: "只导出对局摘要、回合和快照" },
     }, ["id"]),
     toolDoc("start_game", "按 spec 建一局并启动游戏、走完开局对话框。spec 的键与 civ2session 的 spec.json 相同。可能要数分钟。", true, {
       lease: LEASE_PROP,
+      guide: { type: "string", description: "攻略名" },
+      rule: { type: "string", description: "法则名或 none" },
       spec: { type: "object", description: "开局设置" },
       title: { type: "string", description: "这局的名字" },
       request: { type: "string", description: "用户的原话，记进 brief.md" },
@@ -253,6 +269,19 @@ export function createMcpServer(deps: McpDeps): McpServer {
     }, handler);
   };
 
+  on("server_info", async () => asTool({ ok: true, protocol: 4, tools: mcpTools(deps.playTools).map(t => t.name) }));
+  on("get_context", async args => asTool(await library(deps, "get_context", { id: args.id })));
+  for (const kind of ["guides", "rules", "presets"]) {
+    on("list_" + kind, async () => asTool(await library(deps, "list", { kind })));
+    on("read_" + kind.slice(0, -1), async args => asTool(await library(deps, "read", { kind, name: args.name })));
+  }
+  for (const op of ["write_notes", "write_strategy"]) {
+    on(op, async ({ lease, ...args }) => asTool(await mutate(op, text(lease), () => library(deps, op, args))));
+  }
+  on("list_saves", async args => asTool(await library(deps, "saves", { id: args.id })));
+  on("import_save", async ({ lease, ...args }) =>
+    asTool(await mutate("import_save", text(lease), () => library(deps, "import_save", args))));
+
   on("claim", async args => {
     const client = text(args.client);
     const result = deps.gate.claim(client, "mcp");
@@ -303,10 +332,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
     const found = openGame(deps.gamesDir, id);
     if (found.ok !== true) return asTool(found);
     try {
-      const archive = await packGame(found.dir);
+      const archive = await packGame(found.dir, args.review === true);
       return asTool({
         ok: true, id, files: archive.files, bytes: archive.bytes,
-        path: `/pack/${encodeURIComponent(id)}`,
+        path: `/pack/${encodeURIComponent(id)}${args.review === true ? "?mode=review" : ""}`,
       });
     } catch (cause) {
       return asTool({ ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "打不成包" });
@@ -321,7 +350,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
     }
     const result = await mutate("start_game", text(args.lease), async lease => {
       await notify(extra, "正在开局");
-      return session(startArgs(recordValue(args.spec), optText(args.title), optText(args.request), id), SESSION_MS, lease);
+      const argv = startArgs(recordValue(args.spec), optText(args.title), optText(args.request), id);
+      if (args.guide) argv.push("--guide", text(args.guide));
+      if (args.rule) argv.push("--rule", text(args.rule));
+      return session(argv, SESSION_MS, lease);
     });
     return asTool(result);
   });
@@ -382,7 +414,7 @@ function readBody(req: IncomingMessage): Promise<unknown> {
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > 1_000_000) {
+      if (size > 24 * 1024 * 1024) {
         reject(new Error("请求太大"));
         req.destroy();
         return;

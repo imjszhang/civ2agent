@@ -1,14 +1,17 @@
 import { randomInt, randomUUID } from "node:crypto";
+import { corroborate } from "./proof.js";
+import { fingerprint, Journal } from "./journal.js";
 import type { CliResult } from "./cli.js";
 
 export type GateSource = "mcp" | "page";
-export type GateLast = { command: string; source: GateSource; client: string; ok: boolean; reason: string };
+export type GateLast = { command: string; source: GateSource; client: string; ok: boolean; reason: string; effect: string | null; acknowledgement: boolean | null; requires_response: boolean | null };
 
 export type GateView = {
   holder: string | null;
   source: GateSource | null;
   revision: number;
   recovery_required: boolean;
+  pending_dialog: boolean;
   command: string | null;
   since: string | null;
   last: GateLast | null;
@@ -27,15 +30,30 @@ export function validRequestId(value: unknown): value is string {
 }
 
 const HISTORY_SIZE = 512;
+const ACTIONS = new Set(["move", "goto", "order", "produce", "respond", "activate", "close-city",
+  "found-city", "rates", "revolt", "end-turn"]);
 const UNCERTAIN = new Set(["timeout", "not_connected", "cli_fault", "game_fault"]);
 
 /** Only protocol fields, never the command body, holder, lease, or free-form CLI output. */
-function receipt(requestId: string | undefined, command: string, source: GateSource, result?: CliResult) {
+function receipt(requestId: string | undefined, command: string, source: GateSource, result?: CliResult, args: CliResult = {}) {
   const error = typeof result?.error === "string" && /^[a-z_]{1,48}$/.test(result.error) ? result.error : null;
-  const unknown = result && result.ok !== true && (!error || UNCERTAIN.has(error));
+  const unknown = result && result.dispatched !== false &&
+    (result.effect === "unknown" || (result.ok !== true && (!error || UNCERTAIN.has(error))));
+  const id = result?.id ?? args.id;
+  const instance = result?.instance_id ?? args.instance_id;
   const flag = (value: unknown) => typeof value === "boolean" ? value : null;
   return {
     request_id: requestId ?? null, command, source,
+    id: typeof id === "string" ? id : null,
+    instance_id: typeof instance === "string" ? instance : null,
+    turn: Number.isSafeInteger(args.turn) ? Number(args.turn) : null,
+    digest: fingerprint(source, command, args),
+    effect: typeof result?.effect === "string" && ["unknown","applied","partial","blocked","unchanged"].includes(result.effect) ? result.effect : null,
+    dispatched: flag(result?.dispatched), acknowledgement: flag(result?.acknowledgement),
+    raw_ok: flag(result?.raw_ok),
+    raw_error: typeof result?.raw_error === "string" && /^[a-z_]{1,48}$/.test(result.raw_error) ? result.raw_error : null,
+    dialog_id: typeof result?.dialog_id === "string" && /^[a-zA-Z0-9._:-]{1,96}$/.test(result.dialog_id) ? result.dialog_id : null,
+    resolved: false, phase: result ? "returned" : "reserved",
     status: !result ? "running" : unknown ? "unknown" : "completed",
     ok: unknown ? null : flag(result?.ok), error,
     turn_before: Number.isSafeInteger(result?.turn_before) ? result?.turn_before : null,
@@ -61,9 +79,15 @@ export class Gate {
   private last: GateLast | null = null;
   private currentWrite: Receipt | null = null;
   private lastWrite: Receipt | null = null;
-  private recoveryRequired = false;
+  private readonly journal?: Journal<Receipt>;
+  private broken = false;
+  private readonly pending = new Set<Receipt>();
+  private get recoveryRequired() { return this.broken || this.pending.size > 0; }
+  private get pendingDialog() { return [...this.pending].some(w => w.requires_response === true); }
   private readonly history = new Map<string, Receipt>();
   // A confirmation left open across a server restart must not match a new first holder.
+  private writes = 0;
+  epoch(): string { this.expire(); return this.revision + "/" + this.writes; }
   private revision = randomInt(1, 2 ** 48);
 
   constructor(
@@ -73,7 +97,40 @@ export class Gate {
       holder: { lease: string; client: string } | null,
       released: string | null,
     ) => void = () => {},
-  ) {}
+    private readonly confirmLease?: (lease: string) => Promise<boolean>,
+    private readonly journalDir?: string,
+  ) {
+    if (journalDir) {
+      this.journal = new Journal(journalDir);
+      try {
+        for (const item of this.journal.load()) {
+          if (item.status === "running" && item.phase === "reserved") {
+            // No worker can start before the second durable marker.
+            Object.assign(item, { status: "completed", ok: false, error: "interrupted", dispatched: false, effect: "blocked" });
+          } else if (item.status === "running") item.status = "unknown";
+          if (item.status === "unknown" && !item.resolved) this.pending.add(item);
+          this.history.set(item.request_id!, item);
+          this.lastWrite = item;
+        }
+      } catch { this.broken = true; }
+    }
+  }
+
+  async ready(command: string, lease: string): Promise<boolean> {
+    if (this.confirmLease && !["recover_game", "recover_exited", "start_game", "resume_game", "import_save",
+        "write_notes", "write_strategy"].includes(command) && !await this.confirmLease(lease)) return false;
+    return true;
+  }
+
+  /** Synchronous with launching the child. Never run the worker if we cannot log this transition. */
+  dispatch(): boolean {
+    if (!this.currentWrite) return true;
+    const item = { ...this.currentWrite, phase: "dispatching" };
+    try { this.journal?.save(item); }
+    catch { this.broken = true; return false; }
+    this.currentWrite = item;
+    return true;
+  }
 
   private stamp(): string {
     return new Date(this.now()).toISOString();
@@ -116,7 +173,7 @@ export class Gate {
       holder: this.holder?.client ?? null,
       source: this.holder?.source ?? null,
       revision: this.revision,
-      recovery_required: this.recoveryRequired,
+      recovery_required: this.recoveryRequired, pending_dialog: this.pendingDialog,
       command: this.current?.command ?? null,
       since: this.current?.since ?? null,
       last: this.last,
@@ -140,12 +197,12 @@ export class Gate {
     this.expire();
     const name = client.trim();
     if (!name) return { ok: false, error: "usage", reason: "claim 需要调用方的名字" };
-    // A truncated MCP name might accidentally recover another client's lease.
     if (name.length > 80) return { ok: false, error: "usage", reason: "调用方的名字不能超过 80 个字符" };
-    if (!this.holder) return this.grant(name, source);
+    if (!this.holder) return lease && source === "mcp"
+      ? { ok: false, error: "illegal", reason: "原租约失效，请重新领取" } : this.grant(name, source);
     const held = this.holder;
-    // MCP clients can recover by name. Browsers must present their original lease.
-    if (held.source === source && (source === "mcp" ? held.client === name : held.lease === lease)) {
+    // Names are display labels only.
+    if (held.source === source && held.lease === lease && (source === "page" || held.client === name)) {
       held.touched = this.now();
       return { ok: true, lease: held.lease, client: held.client, since: held.since };
     }
@@ -168,16 +225,10 @@ export class Gate {
     return { ok: true };
   }
 
-  /** Only MCP supports recovering a lease by the holder's name. */
-  releaseNamed(client: string): CliResult {
-    this.expire();
-    if (!this.holder || this.holder.client !== client.trim()) return { ok: false, error: "illegal", reason: "没有这张租约" };
-    return this.release(this.holder.lease, "mcp");
-  }
-
   writeStatus(requestId?: string) {
     return {
-      recovery_required: this.recoveryRequired,
+      recovery_required: this.recoveryRequired, pending_dialog: this.pendingDialog,
+      unresolved: [...this.pending], journal_error: this.broken,
       current_write: this.currentWrite,
       last_write: this.lastWrite,
       ...(requestId === undefined ? {} : {
@@ -187,45 +238,112 @@ export class Gate {
   }
 
   /** Reserve a request before yielding, including across different MCP transports. */
-  begin(command: string, lease: string, source: GateSource, requestId?: string): CliResult {
+  begin(command: string, lease: string, source: GateSource, requestId?: string, args: CliResult = {}): CliResult {
     if (!this.owns(lease, source) || !this.holder) return { ok: false, error: "illegal", reason: "没有这张租约，先 claim" };
-    if (requestId !== undefined) {
-      if (!validRequestId(requestId)) return { ok: false, error: "usage", reason: "request_id 格式错误" };
-      if (this.currentWrite?.request_id === requestId || this.history.has(requestId))
-        return { ok: false, error: "duplicate_request", reason: "请求已受理，请用 read_game 核对结果，勿重发" };
+    if (command !== "recover_game") {
+      if ((this.journal || requestId !== undefined) && !validRequestId(requestId))
+        return { ok: false, error: "usage", reason: "需要有效的 request_id" };
+      const prior = requestId && (this.currentWrite?.request_id === requestId ? this.currentWrite : this.history.get(requestId));
+      if (prior) return prior.digest === fingerprint(source, command, args)
+        ? { ok: false, error: "duplicate_request", reason: "请求已受理，请查询原编号，勿重发" }
+        : { ok: false, error: "request_conflict", reason: "此编号已用于其他操作、参数或对局" };
     }
     if (this.current) return { ok: false, error: "busy", reason: busyReason(this.current) };
     if (command !== "recover_game") {
-      if (this.recoveryRequired)
-        return { ok: false, error: "recovery_required", reason: "上次操作结果不确定，先用 recover_game 核对现场" };
-      this.currentWrite = receipt(requestId, command, source);
+      if (this.broken) return journalError;
+      if (this.journal && !["start_game","resume_game","import_save"].includes(command)) {
+        if (typeof args.id !== "string" || !args.id || typeof args.instance_id !== "string" ||
+            !/^[a-f0-9]{32}$/.test(args.instance_id) ||
+            (!["recover_exited","write_notes","write_strategy"].includes(command) && !Number.isSafeInteger(args.turn)) ||
+            (command === "respond" && !args.dialog_id))
+          return { ok: false, error: "usage", reason: "需要预期对局、实例和适用的回合及窗口编号" };
+      }
+      if (this.recoveryRequired && ![...this.pending].every(w => w.id === args.id && w.instance_id === args.instance_id &&
+          (command === "recover_exited" || (["respond", "close-city", "rates"].includes(command) &&
+           args.dialog_id && w.requires_response === true && (!w.dialog_id || w.dialog_id === args.dialog_id)))))
+        return { ok: false, error: "recovery_required", reason: "上次操作结果不确定，请核对现场及未决编号" };
+      const item = receipt(requestId, command, source, undefined, args);
+      try { this.journal?.save(item, true); }
+      catch { this.broken = true; return journalError; }
+      this.currentWrite = item;
     }
     this.holder.touched = this.now();
+    this.writes++;
     this.current = { command, client: this.holder.client, since: this.stamp() };
     return { ok: true };
   }
 
-  end(command: string, result: CliResult): void {
+  private resolvePending(command: string, result: CliResult, args: CliResult) {
+    for (const item of this.pending) {
+      const corroborated = this.journalDir && command === "recover_game" && args.resolve_request_id === item.request_id
+        ? corroborate(this.journalDir, item, result) : undefined;
+      const sameGame = item.id === result.id && item.instance_id === result.instance_id;
+      const advanced = item.turn !== null && Number(result.turn_after ?? result.turn) > item.turn;
+      const interaction = ["respond", "close-city", "rates"].includes(command)
+        && item.id === args.id && item.instance_id === args.instance_id;
+      const state = result.state as CliResult | undefined;
+      const city = state?.city_window as CliResult | undefined;
+      // A fresh inspection can identify the only safe follow-up to a lost modal response.
+      // Never infer that the original command succeeded from an unchanged turn.
+      const observed = ACTIONS.has(item.command) && command === "recover_game" && sameGame && result.in_game === true &&
+        result.turn === item.turn && (result.dialog || city?.modal || state?.tax_window);
+      if ((observed || (interaction && result.requires_response === true)) &&
+          typeof result.dialog_id === "string" && result.dialog_id) {
+        const updated = { ...item, requires_response: true, dialog_id: result.dialog_id };
+        this.journal?.save(updated);
+        Object.assign(item, updated);
+      }
+      const answered = ACTIONS.has(item.command) && interaction &&
+        item.requires_response === true && (result.action_applied === true || result.window_resolved === true) &&
+        result.requires_response === false;
+      const exited = command === "recover_exited" && sameGame && result.unlocked === true;
+      const verified = ACTIONS.has(item.command) && command === "recover_game" && sameGame && result.in_game === true &&
+        advanced && args.turn === result.turn;
+      if (!answered && !exited && !verified && !corroborated) continue;
+      const resolution = { ...item, ...corroborated, resolved: true };
+      this.journal?.save(resolution);
+      Object.assign(item, resolution);
+      this.pending.delete(item);
+    }
+  }
+
+  end(command: string, result: CliResult, args: CliResult = {}): void {
     this.current = null;
     if (!this.holder) return;
     this.holder.touched = this.now();
+    const prior = this.currentWrite;
+    this.currentWrite = null;
+    try {
+      if (prior) {
+        const item = receipt(prior.request_id ?? undefined, command, this.holder.source, result, args);
+        item.digest = prior.digest;
+        this.journal?.save(item);
+        this.lastWrite = item;
+        if (item.status === "unknown") this.pending.add(item);
+        if (item.request_id) {
+          this.history.set(item.request_id, item);
+          if (!this.journal && this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value!);
+        }
+      }
+      if (result.ok === true || result.window_resolved === true) this.resolvePending(command, result, args);
+    } catch {
+      this.broken = true;
+      Object.assign(result, journalError);
+    }
     if (command === "recover_game") {
-      if (result.ok === true) this.recoveryRequired = false;
+      result.recovery_required = this.recoveryRequired;
+      result.pending_dialog = this.pendingDialog;
       return;
     }
-    const requestId = this.currentWrite?.request_id ?? undefined;
-    this.currentWrite = null;
-    this.lastWrite = receipt(requestId, command, this.holder.source, result);
-    if (this.lastWrite.status === "unknown") this.recoveryRequired = true;
-    if (requestId) {
-      this.history.set(requestId, this.lastWrite);
-      if (this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value!);
-    }
     const reason = String(result.reason ?? (result.ok === true ? "完成" : result.error ?? ""));
-    this.last = { command, source: this.holder.source, client: this.holder.client, ok: result.ok === true, reason };
+    this.last = { command, source: this.holder.source, client: this.holder.client, ok: result.ok === true, reason,
+      effect: this.lastWrite?.effect ?? null, acknowledgement: this.lastWrite?.acknowledgement ?? null,
+      requires_response: this.lastWrite?.requires_response ?? null };
   }
 
 }
+
+const journalError = { ok: false, error: "journal_error", reason: "写入记录不可用，已暂停操作，请核对现场和日志" };
 
 export async function runMutation(
   gate: Gate,
@@ -233,20 +351,39 @@ export async function runMutation(
   lease: string,
   source: GateSource,
   run: () => Promise<CliResult>,
-  onActivity?: () => void,
+  onActivity?: (command?: string, result?: CliResult) => void,
   requestId?: string,
+  args: CliResult = {},
 ): Promise<CliResult> {
-  const begun = gate.begin(command, lease, source, requestId);
-  if (begun.ok !== true) return begun;
-  onActivity?.();
+  const begun = gate.begin(command, lease, source, requestId, args);
+  if (begun.ok !== true) {
+    if (begun.error === "recovery_required" && validRequestId(requestId)) {
+      // Rejection precedes reservation. Preserve the caller's correlation fields
+      // without turning this attempt into a second operation or exposing the body.
+      return { ...begun, admitted:false, dispatched:false, request_id:requestId,
+        session_id:args.id, instance_id:args.instance_id, turn:args.turn, recovery_required:true };
+    }
+    return begun;
+  }
+  onActivity?.(command);
   let result: CliResult;
   try {
-    result = await run();
+    if (!await gate.ready(command, lease)) {
+      result = { ok: false, error: "lease_unsynced", reason: "未确认游戏端操作权，未派发", dispatched: false, effect: "blocked" };
+    } else if (!gate.dispatch()) {
+      result = { ...journalError, dispatched: false, effect: "blocked" };
+    } else result = await run();
   } catch (cause) {
     result = { ok: false, error: "cli_fault", reason: cause instanceof Error ? cause.message : "命令失败" };
   }
-  gate.end(command, result);
-  onActivity?.();
+  result = { ...result, ...(requestId ? { request_id: requestId } : {}) };
+  if (requestId && typeof args.instance_id === "string") {
+    result.session_id = args.id;
+    result.instance_id ??= args.instance_id;
+  }
+  gate.end(command, result, args);
+  if (requestId) result.recovery_required = gate.writeStatus().recovery_required;
+  onActivity?.(command, result);
   return result;
 }
 
@@ -254,5 +391,7 @@ export async function runMutation(
 export async function whenIdle<T>(gate: Gate, read: () => Promise<T>, skipped: (reason: string) => T): Promise<T> {
   const reason = gate.activity();
   if (reason) return skipped(reason);
-  return read();
+  const epoch = gate.epoch();
+  const value = await read();
+  return gate.epoch() === epoch ? value : skipped("局面或操作权已变化，请重新读取");
 }

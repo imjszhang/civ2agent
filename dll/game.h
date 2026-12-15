@@ -67,6 +67,11 @@ bool GameUnregisteredLock();
 
 std::string GameHelloJson();
 std::string GameMenuJson();
+// Tokens identify an observed window generation, including its visible controls.
+std::string GameWindowId(const std::string& dialog, const std::string& city, const std::string& tax);
+std::string GameWindowFields(const std::string& dialog, const std::string& city, const std::string& tax);
+std::string CheckGameTarget(int turn, const std::string& dialog_id);
+void InvalidateWindowId();
 // tiles false skips the map. The tiles array is then empty; a caller that
 // asked for false keeps the map it already has.
 std::string GameSnapshotJson(bool tiles = true);

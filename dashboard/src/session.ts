@@ -35,17 +35,36 @@ export function openGame(gamesDir: string, id: string): GameDir {
   return found;
 }
 
-export function sessionEnv(gamesDir: string, lease?: string | null): NodeJS.ProcessEnv {
+export function expectedArgs(args: Record<string, unknown>): string[] {
+  const ids = ["--expected-id", String(args.id), "--expected-instance", String(args.instance_id)];
+  if (args.turn !== undefined) ids.push("--expected-turn", String(args.turn));
+  return ids;
+}
+
+export function sessionEnv(gamesDir: string, lease?: string | null, expected?: Record<string, unknown>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CIV2AGENT_GAMES_DIR: gamesDir };
   if (lease) env.CIV2AGENT_LEASE = lease;
   else delete env.CIV2AGENT_LEASE;
+  // Only the CLI may bind a process ID from the validated active session.
+  delete env.CIV2_EXPECTED_PID;
+  // No expected context may leak into the next read or a different game.
+  for (const [key, value] of Object.entries({
+    CIV2_REQUEST_ID: expected?.request_id,
+    CIV2_EXPECTED_ID: expected?.id,
+    CIV2_EXPECTED_INSTANCE: expected?.instance_id,
+    CIV2_EXPECTED_TURN: expected?.turn,
+  })) {
+    if (value == null) delete env[key];
+    else env[key] = String(value);
+  }
   return env;
 }
 
 export function runSession(
   python: string, script: string, gamesDir: string, args: string[], timeoutMs: number, lease?: string | null,
+  expected?: Record<string, unknown>,
 ): Promise<CliResult> {
-  return runCli(python, script, args, timeoutMs, sessionEnv(gamesDir, lease));
+  return runCli(python, script, args, timeoutMs, sessionEnv(gamesDir, lease, expected));
 }
 
 export function startArgs(spec: unknown, title?: string, request?: string, id?: string): string[] {

@@ -64,7 +64,11 @@ std::string DialogHeadJson(void* dlg) {
 
 std::string DialogJson() {
   void* dlg = DialogPtr();
-  if (dlg) return "{" + DialogHeadJson(dlg) + "," + DialogOptionsJson(dlg) + DialogEditsJson(dlg) + "}";
+  if (dlg) {
+    auto hwnd = reinterpret_cast<UINT_PTR>(DialogWindow(dlg));
+    return "{" + DialogHeadJson(dlg) + ",\"window\":" + std::to_string(hwnd) +
+           "," + DialogOptionsJson(dlg) + DialogEditsJson(dlg) + "}";
+  }
   std::string screen = ModalScreenJson();
   if (!screen.empty()) return screen;
   std::string film = MovieJson();
@@ -589,10 +593,12 @@ std::string LeaseJson() {
 // city and tax windows and advice when shown.
 std::string DialogStateJson() {
   bool live = MatchLive();
+  const auto city = live ? CityWindowJson() : "null", tax = live ? TaxWindowJson() : "null";
+  const auto dialog = DialogJson();
   return OkJson(std::string("\"in_game\":") + (live ? "true" : "false") +
-                ",\"city_window\":" + (live ? CityWindowJson() : std::string("null")) +
-                ",\"tax_window\":" + (live ? TaxWindowJson() : std::string("null")) + ",\"notice\":" + NoticeJson() +
-                ",\"dialog\":" + DialogJson() + ",\"lease\":" + LeaseJson());
+                (live ? ",\"turn\":" + std::to_string(G()->turn) : "") +
+                ",\"city_window\":" + city + ",\"tax_window\":" + tax + ",\"notice\":" + NoticeJson() +
+                ",\"dialog\":" + dialog + ",\"lease\":" + LeaseJson() + GameWindowFields(dialog, city, tax));
 }
 
 // Types into the dialog's edit boxes, in order, as a player would before

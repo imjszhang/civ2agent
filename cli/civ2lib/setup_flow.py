@@ -205,7 +205,7 @@ def pick(dialog, spec):
 def drive_setup(spec, steps, deadline_s=420):
     """Answer the start dialogs until the match is on; each answer goes to steps."""
     deadline = time.time() + deadline_s
-    last, repeats = None, 0
+    last = None
     while time.time() < deadline:
         status = transact({"op": "hello"}, connect_s=5)
         if status.get("error") in ("not_connected", "timeout"):
@@ -218,15 +218,16 @@ def drive_setup(spec, steps, deadline_s=420):
             time.sleep(0.5)
             continue
         key = dialog_key(dialog)
-        repeats = repeats + 1 if key == last else 0
+        if last == key:
+            raise SessionError("unconfirmed", "开局窗口应答后未变化，已停止重复操作", dialog=dialog)
         last = key
-        if repeats >= 3:
-            raise SessionError("game_fault", f"开局对话框「{dialog.get('title')}」答了没有反应", dialog=dialog)
         req, chosen = pick(dialog, spec)
         if req is None:
             raise SessionError("modal_open", chosen, dialog=dialog)
+        if dialog.get("dialog_id"):
+            req["dialog_id"] = dialog["dialog_id"]
         response = choose(req)
-        if not response.get("ok") and response.get("error") not in ("timeout", "not_connected"):
+        if not response.get("ok") and response.get("error") not in ("timeout", "not_connected", "unconfirmed"):
             raise SessionError(response.get("error", "game_fault"), response.get("reason", "回答开局对话框失败"),
                                dialog=dialog, response=response)
         steps.append({"title": dialog.get("title"), "chosen": chosen})
@@ -250,7 +251,11 @@ def after_start(steps, settle_s=30):
         if rows(dialog) or not ok or dialog.get("edits") or dialog.get("via") != "game":
             return dialog
         steps.append({"title": dialog.get("title"), "text": dialog.get("text"), "chosen": "确定"})
-        if not choose(answer(ok)[0]).get("ok"):
+        req = answer(ok)[0]
+        if dialog.get("dialog_id"):
+            req["dialog_id"] = dialog["dialog_id"]
+        result = choose(req)
+        if not result.get("ok") or result.get("changed") is False:
             return current_dialog()
     return current_dialog()
 

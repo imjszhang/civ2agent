@@ -12,6 +12,7 @@ resumed from its folder.
     civ2session.py checkpoint                  # once a turn, by the agent
     civ2session.py resume DIR [--guide jin-yuan]
     civ2session.py close [--expected-dir DIR] [--status paused|ended] [--keep-running]
+    civ2session.py recover-exited --expected-id ID --expected-instance INSTANCE
     civ2session.py status [DIR | --recovery]
     civ2session.py list
 
@@ -23,6 +24,7 @@ are backed up before a game starts and put back when it closes.
 """
 import argparse
 import json
+import os
 import shutil
 import sys
 from contextlib import contextmanager
@@ -41,7 +43,8 @@ from civ2lib.registry import (
     place_guide, place_rules, read_spec, rule_record, rule_state, same_identity, use_rule, write_brief,
     write_rule_text,
 )
-from civ2lib.saves import archive_strategy, backup, check_same_game, checkpoint, note_game_over, prune, reconcile
+from civ2lib.saves import archive_strategy, check_same_game, checkpoint, latest_file, note_game_over, prune
+from civ2lib.preservation import backup, reconcile, verify_backup
 from civ2lib.screen import (
     NOTES_SEED, city_names, diplomacy_text, government_text, live_screen, rate_text,
     saved_screen_lines, screen_lines, year_text,
@@ -49,7 +52,7 @@ from civ2lib.screen import (
 from civ2lib.setup_flow import after_start, autosave_prefix, check_spec, drive_setup, ensure_menu, pick
 from civ2lib.store import (
     SessionError, append_jsonl, live_lock, load, lock_path, new_id, now, read_jsonl,
-    require_active, save, session_dir, started, take_lock, write_json,
+    locked_session, require_active, save, session_dir, started, take_lock, write_json,
 )
 
 def cmd_new(args):
@@ -87,18 +90,48 @@ def cmd_new(args):
 
 
 @contextmanager
-def report_active_on_error(path):
+def report_active_on_error(path, session):
     """Only failures after taking this match's lock can ask the caller to close it."""
     try:
         yield
     except Exception as exc:
         active = active_session()
-        if not active or Path(active["dir"]).resolve() != path.resolve():
+        if not active or Path(active["dir"]).resolve() != path.resolve() or \
+                active.get("instance_id") != session.get("instance_id"):
             raise
+        owner = dict(dir=str(path), active=True, id=session["id"], instance_id=session["instance_id"],
+                     game_pid=session.get("game_pid"))
         if isinstance(exc, SessionError):
-            exc.response.update(dir=str(path), active=True)
+            exc.response.update(owner)
             raise
-        raise SessionError("cli_fault", f"{type(exc).__name__}: {exc}", dir=str(path), active=True) from exc
+        raise SessionError("cli_fault", f"{type(exc).__name__}: {exc}", **owner) from exc
+
+
+def begin_instance(path, session):
+    """Reserve the game before copying anything. No game command until backup is verified."""
+    run = take_lock(path, session)
+    session.pop("game_pid", None)
+    session.pop("backup_sha256", None)
+    try:
+        files = backup(path, session)
+        save(path, session)
+        return files
+    except Exception:
+        # No game action has been issued. Only release our own still-unchanged reservation.
+        if live_lock() == run:
+            lock_path().unlink()
+        raise
+
+
+def bind_process(session, status, *, starting=False):
+    """Use the PID reported by the live pipe, not a cached process from an earlier run."""
+    pid = status.get("game_pid")
+    if not status.get("ok") or type(pid) is not int or pid <= 0:
+        raise SessionError("game_fault", "无法核实游戏进程")
+    if not starting and pid != session.get("game_pid"):
+        raise SessionError("wrong_game", "游戏进程已改变，停止操作")
+    session["game_pid"] = pid
+    os.environ["CIV2_EXPECTED_PID"] = str(pid)
 
 
 def setup(path):
@@ -120,29 +153,39 @@ def setup(path):
     if status.get("error") == "timeout":
         status = transact({"op": "hello"}, connect_s=10)
         if status.get("error") == "timeout":
-            raise SessionError("timeout", status.get("reason", "游戏在运行，但一直没有回答"), status=status)
+            raise SessionError("timeout", status.get("reason", "游戏在运行，但一直没有回答"), status=status, dispatched=False)
     if not own and status.get("ok") and status.get("in_game"):
         raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
     if status.get("error") in ("version_mismatch", "unsupported_limits", "protocol_mismatch"):
         raise SessionError(status["error"], status.get("reason", "游戏和 civ2agent 不匹配"), status=status)
     steps = list(session.get("setup") or []) if own else []
-    if not own:
-        take_lock(path, session)
-    with report_active_on_error(path):
+    if own:
+        locked_session(active, path)
+        verify_backup(path, session)
+        bind_process(session, status)
+        files = None
+    else:
+        if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
+            raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
+        files = begin_instance(path, session)
+    with report_active_on_error(path, session):
         session.update(spec=spec, status="starting", updated=now())
         save(path, session)
         write_brief(path, session)
         try:
-            files = None if own else backup(path)
-            if not own or status.get("error") == "not_connected":
+            if not own:
                 ensure_menu()
                 status = transact({"op": "hello"}, connect_s=10)
+                bind_process(session, status, starting=True)
+                save(path, session)
             if not status.get("in_game"):
                 drive_setup(spec, steps)
             waiting = after_start(steps)
             who = identity()
+            status = transact({"op": "hello"})
+            bind_process(session, status)
             session.update(setup=steps, identity=who, prefix=autosave_prefix(who.get("leader")), status="active",
-                           exe_hash=transact({"op": "hello"}).get("exe_hash"), game_pid=game_pid(), updated=now())
+                           exe_hash=status.get("exe_hash"), updated=now())
             save(path, session)
         except Exception as exc:
             reason = exc.response.get("reason") if isinstance(exc, SessionError) else f"{type(exc).__name__}: {exc}"
@@ -154,12 +197,13 @@ def setup(path):
                                          "放弃这局用 civ2session.py close")
             raise
         result = {"ok": True, "dir": str(path), "id": session["id"], "status": "active", "identity": who,
-                  "setup": steps, "backup": files}
+                  "setup": steps, "backup": files, "instance_id": session["instance_id"], "game_pid": session["game_pid"]}
         if waiting:
             result["dialog"] = waiting
             result["next"] = "回答这个对话框，再运行 civ2session.py checkpoint"
         else:
             result["checkpoint"] = checkpoint(path, session)
+        result.update(turn=session.get("turn"), year=session.get("year"))
         return result
 
 
@@ -172,19 +216,12 @@ def same_game(session):
 
 
 def load_latest(path):
-    """The newest save of this game that the game reads back."""
-    saves = sorted((p for p in (path / "saves").glob("*.SAV") if not p.name.startswith("root-")),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
-    # Archive extraction times do not represent game progress.
-    latest = load(path).get("latest_save")
-    saves.sort(key=lambda candidate: candidate.name != latest)
-    last = None
-    for candidate in saves[:3]:
-        last = load_game(candidate)
-        if last.get("ok"):
-            return last
-        to_main_menu(20)
-    raise SessionError("game_fault", "这局没有读得进来的存档", last=last)
+    target = latest_file(path, load(path))
+    result = load_game(target)
+    if not result.get("ok") or result.get("file") != str(target):
+        raise SessionError("game_fault", "最新存档读取失败，保留现场，未尝试其他文件", last=result)
+    return result
+
 
 def cmd_resume(args):
     if args.guide:
@@ -203,6 +240,19 @@ def cmd_resume(args):
     active = live_lock()
     if active and Path(active["dir"]).resolve() != path:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
+    status = transact({"op": "hello"}, connect_s=2)
+    attached = bool(status.get("ok") and status.get("in_game"))
+    if attached and (not active or not session.get("identity") or not same_game(session)):
+        raise SessionError("illegal", "无法确认当前游戏归属，先保存并离开那一局")
+    if active:
+        locked_session(active, path)
+        if not attached:
+            raise SessionError("illegal", "仍有活动锁，先核实并收尾，不能直接重载")
+        bind_process(session, status)
+    else:
+        latest_file(path, session)
+        if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
+            raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
     if args.guide:
         shutil.copy2(guide_record(args.guide)["path"], path / "agent" / "guide.md")
         session.update(guide=args.guide, updated=now())
@@ -211,18 +261,15 @@ def cmd_resume(args):
     if args.rule:
         use_rule(path, session, args.rule)
         session = load(path)
-    status = transact({"op": "hello"}, connect_s=2)
-    attached = bool(status.get("ok") and status.get("in_game"))
-    if attached and (not session.get("identity") or not same_game(session)):
-        raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
-    files = None if active else backup(path)  # still locked: the files were never put back
-    take_lock(path, session)
-    with report_active_on_error(path):
+    files = None if active else begin_instance(path, session)
+    with report_active_on_error(path, session):
         session.update(status="active", updated=now())
         save(path, session)
         loaded = None
         if not attached:
             ensure_menu()
+            bind_process(session, transact({"op": "hello"}), starting=True)
+            save(path, session)
             loaded = load_latest(path)
             if not same_game(session):
                 raise SessionError("game_fault", "读进来的不是这一局", identity=identity())
@@ -237,126 +284,171 @@ def cmd_resume(args):
         if not session.get("identity") and not attached:
             session["identity"] = identity_of(state)
             session["prefix"] = autosave_prefix(session["identity"].get("leader"))
+        bind_process(session, state)
         check_same_game(session, state)
-        session.update(turn=turn, year=state.get("year"), game_pid=game_pid() or session.get("game_pid"),
-                       updated=now())
+        if loaded and session.get("turn") is not None and session["turn"] != turn:
+            raise SessionError("wrong_game", "重载回合与存档不符")
+        if attached and session.get("latest_save"):
+            session.setdefault("saved_turn", session.get("turn"))
+            session.setdefault("saved_year", session.get("year"))
+        session.update(turn=turn, year=state.get("year"), updated=now())
         save(path, session)
         return {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
+                "game_pid": session["game_pid"], "instance_id": session["instance_id"],
                 "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
 
 
 def cmd_checkpoint(args):
-    path, session = require_active()
-    return dict(checkpoint(path, session), dir=str(path))
-
-
-def locked_session(active, path):
-    """Do not use a misplaced or mismatched lock to authorize a file restore."""
-    if path.parent != games_dir().resolve() or path.name != active.get("id"):
-        raise SessionError("wrong_game", "进行中的游戏局与锁定目录不符")
-    session = load(path)
-    if session.get("id") != active["id"]:
-        raise SessionError("wrong_game", "游戏局记录与锁不符")
-    return session
-
-
-def cmd_close(args):
-    active = active_session()
-    if not active:
-        raise SessionError("illegal", "没有进行中的游戏局")
-    path = Path(active["dir"]).resolve()
-    if args.expected_dir is not None and path != Path(args.expected_dir).resolve():
-        raise SessionError("illegal", "进行中的游戏局不是指定的这一局，拒绝收尾")
-
-    def check_lock():
-        if active_session() != active:
-            raise SessionError("illegal", "收尾时游戏局的锁已变更，停止收尾")
-
-    def running():
-        state = game_running()
-        if state is None:
-            raise SessionError("game_fault", "无法确认游戏进程，停止收尾")
-        return state
-
-    session = locked_session(active, path)
-    result = {"ok": True, "id": session["id"], "dir": str(path)}
-    if running():
-        status = transact({"op": "hello"}, connect_s=3)
-        if not status.get("ok") or not isinstance(status.get("in_game"), bool):
-            raise SessionError("game_fault", "无法确认游戏里的对局，停止收尾")
-        if args.expected_dir is not None and status["in_game"] and not session.get("identity"):
-            raise SessionError("illegal", "这局尚未记录文明和领袖，无法确认游戏中的对局，停止收尾")
-        if status.get("ok") and status.get("in_game") and session.get("identity") and not same_game(session):
-            raise SessionError("illegal", "游戏里正在进行的不是这一局，不会存它也不会退出它；先离开那一局再 close")
-        if status.get("ok") and status.get("in_game"):
-            # Messages with only OK (a beginner's tip after loading) are read
-            # and closed, as a player leaving would; a choice stops close.
-            check_lock()
-            dismissed = []
-            after_start(dismissed, settle_s=10)
-            if dismissed:
-                result["dismissed"] = dismissed
-            check_lock()
-            try:
-                result["checkpoint"] = checkpoint(path, session)
-                session = load(path)
-            except SessionError as exc:
-                if exc.response["error"] == "wrong_game":
-                    raise
-                result["warning"] = "这回合没有存上：" + exc.response.get("reason", "")
-        if not args.keep_running:
-            check_lock()
-            result["quit"] = quit_game(exit_program=True)
-    if not args.keep_running and running():
-        raise SessionError("illegal", "游戏没有退出，用户的文件没有恢复，锁也还在；回答游戏里的对话框后再 close",
-                           result=result)
-    check_lock()
-    locked_session(active, path)
-    result["files"] = reconcile(path, session, restore_dat=not args.keep_running)
-    check_lock()
-    # A game that never got going stays as it was, so setup can start it later.
-    # One that is over stays ended.
-    got_going = session["status"] not in ("setup", "starting", "failed")
-    final = "ended" if session["status"] == "ended" else args.status if got_going else "failed"
-    session.update(status=final, closed=now(), updated=now())
-    save(path, session)
-    check_lock()
-    lock_path().unlink()
-    return result
+    path, session = require_active(args.expected_id, args.expected_instance)
+    if session.get("game_pid"):
+        os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
+    return dict(checkpoint(path, session, expected_turn=args.expected_turn), dir=str(path))
 
 
 def recovery_status():
-    """Read the active match without dropping stale locks or assuming a broken pipe means exit."""
-    def read_lock():
-        try:
-            lock = json.loads(lock_path().read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError) as exc:
-            raise SessionError("game_fault", "无法读取游戏局的锁") from exc
-        if not isinstance(lock, dict) or not isinstance(lock.get("dir"), str) or not lock["dir"]:
-            raise SessionError("game_fault", "游戏局的锁格式错误")
-        return lock
-
-    active = read_lock()
+    """Never infer process exit from a missing game pipe."""
+    active = live_lock()
     session = locked_session(active, Path(active["dir"]).resolve()) if active else {}
     hello = transact({"op": "hello"}, connect_s=2)
     if active and hello.get("ok") and isinstance(hello.get("in_game"), bool):
-        game = {"running": True, "in_game": hello["in_game"]}
+        bind_process(session, hello)
+        game = {"running": True, "in_game": hello["in_game"], "dialog_open": hello.get("dialog_open")}
     elif hello.get("error") == "not_connected" and game_running() is False:
         game = {"running": False, "in_game": False, "process_exited": True}
     else:
         raise SessionError("not_connected", "游戏仍在运行或无法确认现场，保持暂停")
-    if read_lock() != active:
+    if live_lock() != active:
         raise SessionError("wrong_game", "核对时游戏局的锁已变更")
+    keys = ("id", "instance_id", "game_pid", "turn", "identity", "status")
     return {"ok": True, "active": bool(active), "game": game,
-            "session": {key: session.get(key) for key in ("id", "turn", "identity")} if active else None}
+            "session": {key: session.get(key) for key in keys} if active else None}
+
+
+def close_locked(args, path, active, session, result):
+    recover = args.cmd == "recover-exited"
+
+    def guard():
+        if live_lock() != active:
+            raise SessionError("wrong_game", "收尾时活动锁已更换，停止收尾")
+        locked_session(active, path)
+
+    def exited_guard():
+        guard()
+        if game_running() is not False:
+            raise SessionError("game_fault", "无法确认进程已退出，保留备份和锁")
+
+    # Check identity, lock and backup *before* any operation that could discard progress.
+    guard()
+    running = game_running()
+    if running is None:
+        raise SessionError("game_fault", "无法确认游戏进程，停止收尾")
+    if args.keep_running and not running:
+        raise SessionError("illegal", "进程已退出，无法保留运行，请单独核对并恢复文件")
+    if recover and running:
+        raise SessionError("illegal", "游戏仍在运行，不恢复文件")
+    if running:
+        status = transact({"op": "hello"}, connect_s=3)
+        if not status.get("ok") or not isinstance(status.get("in_game"), bool):
+            raise SessionError("game_fault", "无法确认游戏里的对局，停止收尾")
+        bind_process(session, status)
+        if status["in_game"]:
+            if not session.get("identity"):
+                raise SessionError("illegal", "这局尚未记录文明和领袖，不退出未知对局")
+            state = transact({"op": "snapshot"}, connect_s=3)
+            if not state.get("ok") or not state.get("in_game"):
+                raise SessionError("game_fault", "无法核实收尾前的游戏现场")
+            bind_process(session, state)
+            check_same_game(session, state)
+            if args.expected_turn is not None and state.get("turn") != args.expected_turn:
+                raise SessionError("wrong_game", "现场回合与预期不符，停止收尾")
+        elif args.expected_turn is not None:
+            raise SessionError("wrong_game", "未在预期回合中，停止收尾")
+        verify_backup(path, session)
+        if status["in_game"]:
+            guard()
+            dismissed = []
+            after_start(dismissed, settle_s=10)
+            if dismissed:
+                result["dismissed"] = dismissed
+            guard()
+            receipt = checkpoint(path, session, pause=True, expected_turn=state["turn"])
+            if not receipt.get("verified"):
+                raise SessionError("game_fault", "尚未确认暂停存盘")
+            result.update(checkpoint=receipt, saved=True, latest_save=receipt["latest_save"], turn=receipt["turn"])
+        if args.keep_running:
+            # The installation still belongs to this live game, including its DAT backups.
+            guard()
+            result.update(ok=True, active=True)
+            return result
+        guard()
+        result["quit"] = quit_game(exit_program=True)
+        if not result["quit"].get("ok") and game_running() is not False:
+            raise SessionError("illegal", "游戏没有退出，保留备份和锁")
+    else:
+        if args.expected_turn is not None and session.get("turn") != args.expected_turn:
+            raise SessionError("wrong_game", "最后记录的回合与预期不符")
+        status = transact({"op": "hello"}, connect_s=2)
+        if status.get("error") != "not_connected":
+            raise SessionError("game_fault", "进程与管道状态不一致，停止恢复")
+
+    exited_guard()
+    result["exited"] = True
+    if session.get("latest_save"):
+        latest_file(path, session)
+        result["latest_save"] = session["latest_save"]
+        # Attaching can observe a turn past the last completed save. A crashed game
+        # may only promise that verified file, never the last in-memory observation.
+        if session.get("saved_turn") is not None:
+            session.update(turn=session["saved_turn"], year=session.get("saved_year"))
+            result["turn"] = session["turn"]
+    result["files"] = reconcile(path, session, restore_dat=True, guard=exited_guard)
+    if not result["files"].get("verified"):
+        raise SessionError("game_fault", "未确认文件恢复完成")
+    result["restored"] = True
+    exited_guard()
+    got_going = session["status"] not in ("setup", "starting", "failed")
+    final = "ended" if session["status"] == "ended" else args.status if got_going else "failed"
+    session.update(status=final, closed=now(), updated=now(), restored_instance=active["instance_id"])
+    save(path, session)
+    exited_guard()
+    lock_path().unlink()
+    result.update(ok=True, active=False, unlocked=True, status=final)
+    return result
+
+
+def cmd_close(args):
+    active = live_lock()
+    if not active:
+        if args.cmd == "recover-exited":
+            path = (games_dir() / args.expected_id).resolve()
+            if path.parent == games_dir().resolve() and path.name == args.expected_id and (path / "session.json").is_file():
+                session = load(path)
+                if args.expected_instance and session.get("restored_instance") == session.get("instance_id") == args.expected_instance:
+                    return dict(ok=True, id=args.expected_id, instance_id=args.expected_instance, already_recovered=True,
+                                saved=False, exited=True, restored=True, unlocked=True, latest_save=session.get("latest_save"))
+        raise SessionError("illegal", "没有进行中的游戏局")
+    path = Path(active["dir"]).resolve()
+    if args.expected_dir is not None and path != Path(args.expected_dir).resolve():
+        raise SessionError("illegal", "进行中的游戏局不是指定的这一局，拒绝收尾")
+    _, session = require_active(args.expected_id, args.expected_instance)
+    if active != live_lock():
+        raise SessionError("wrong_game", "核实时活动锁已更换")
+    result = dict(id=session["id"], instance_id=session["instance_id"], game_pid=session.get("game_pid"),
+                  turn=session.get("turn"), dir=str(path), saved=False, exited=False, restored=False,
+                  unlocked=False, latest_save=None)
+    try:
+        return close_locked(args, path, active, session, result)
+    except SessionError as exc:
+        exc.response.update(result)
+        raise
+    except (OSError, ValueError) as exc:
+        raise SessionError("game_fault", "文件操作失败，保留锁和恢复依据", **result) from exc
 
 
 def cmd_status(args):
     if args.recovery:
         return recovery_status()
-    active = active_session()
+    active = live_lock()
     if args.dir:
         path = session_dir(args.dir)
     elif active:
@@ -367,9 +459,10 @@ def cmd_status(args):
     result = {"ok": True, "dir": str(path), "active": is_active, "session": load(path),
               "recent_turns": read_jsonl(path / "turns.jsonl")[-5:]}
     if is_active:
-        hello = transact({"op": "hello"}, connect_s=2)
-        result["game"] = {"running": hello.get("error") != "not_connected", "in_game": hello.get("in_game"),
-                          "dialog_open": hello.get("dialog_open")}
+        live = recovery_status()
+        if live["session"] is None or live["session"]["instance_id"] != result["session"].get("instance_id"):
+            raise SessionError("wrong_game", "核对时活动局已变更")
+        result["game"] = live["game"]
     return result
 
 
@@ -509,6 +602,12 @@ def cmd_guides(_args):
     ]}
 
 
+def expect(parser, required=False):
+    parser.add_argument("--expected-id", required=required)
+    parser.add_argument("--expected-instance", required=required)
+    parser.add_argument("--expected-turn", type=int)
+
+
 def build_parser():
     parser = Parser(prog="civ2session.py", description="agent 自己的文明 II 游戏局：每局一个目录，可以接着玩。")
     sub = parser.add_subparsers(dest="cmd", metavar="命令", parser_class=Parser)
@@ -525,6 +624,7 @@ def build_parser():
     p.add_argument("dir")
     p.set_defaults(run=cmd_setup)
     p = sub.add_parser("checkpoint", help="存盘点：存这一回合、记一行、保存可见局面；每回合一次")
+    expect(p)
     p.set_defaults(run=cmd_checkpoint)
     p = sub.add_parser("resume", help="从目录接着玩：启动游戏，读最新的存档，核对是这一局")
     p.add_argument("dir")
@@ -546,7 +646,11 @@ def build_parser():
     p.add_argument("--expected-dir", metavar="DIR", help="仅当进行中的游戏局是此目录时才收尾")
     p.add_argument("--status", choices=("paused", "ended"), default="paused")
     p.add_argument("--keep-running", action="store_true", help="不退出游戏（用户的 CIV2.DAT、HALLFAME.DAT 不恢复）")
+    expect(p)
     p.set_defaults(run=cmd_close)
+    p = sub.add_parser("recover-exited", help="进程异常退出后仅恢复指定实例的文件并解锁")
+    expect(p, required=True)
+    p.set_defaults(run=cmd_close, expected_dir=None, keep_running=False, status="paused")
     p = sub.add_parser("status", help="一局的状态；不给目录时是进行中的那局")
     target = p.add_mutually_exclusive_group()
     target.add_argument("dir", nargs="?")
@@ -567,8 +671,21 @@ def build_parser():
 
 def log_folder(args):
     """The game a session command acts on, found before it runs (close drops the lock)."""
+    if args.cmd == "new":
+        return None
     active = active_session()
     if active:
+        if args.cmd in ("checkpoint", "recover-exited", "close", "setup", "resume"):
+            try:
+                path, _ = require_active(active.get("id"), active.get("instance_id"))
+            except SessionError:
+                return None
+            if path != Path(active["dir"]).resolve() or (getattr(args, "dir", None) and
+                                                       path != Path(args.dir).resolve()):
+                return None
+        if any(getattr(args, arg, None) not in (None, active.get(key))
+               for arg, key in (("expected_id", "id"), ("expected_instance", "instance_id"))):
+            return None
         if (args.cmd == "close" and args.expected_dir is not None and
                 Path(args.expected_dir).resolve() != Path(active["dir"]).resolve()):
             return None
@@ -577,6 +694,16 @@ def log_folder(args):
 
 
 def main(argv):
+    previous = os.environ.pop("CIV2_EXPECTED_PID", None)
+    try:
+        return execute(argv)
+    finally:
+        os.environ.pop("CIV2_EXPECTED_PID", None)
+        if previous is not None:
+            os.environ["CIV2_EXPECTED_PID"] = previous
+
+
+def execute(argv):
     args = folder = None
     try:
         args = build_parser().parse_args(argv)
@@ -591,7 +718,11 @@ def main(argv):
     if args is not None and args.cmd not in ("list", "status", "context", "guides", "rules", "rule") and folder and \
             (folder / "session.json").is_file():
         try:
-            append_jsonl(folder / "log.jsonl", {"time": now(), "command": f"session {args.cmd}", "response": response})
+            row = {"time": now(), "command": f"session {args.cmd}", "response": response}
+            if os.environ.get("CIV2_REQUEST_ID"):
+                row.update(request_id=os.environ["CIV2_REQUEST_ID"], session_id=folder.name,
+                           instance_id=response.get("instance_id") or getattr(args, "expected_instance", None))
+            append_jsonl(folder / "log.jsonl", row)
         except OSError:
             pass  # the log must not change the command's outcome
     return exit_code(response)

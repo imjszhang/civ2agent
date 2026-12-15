@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import stat
@@ -52,6 +53,20 @@ class ArchiveTests(unittest.TestCase):
             meta, files = archive.read_version(self.root, "example")
             self.assertEqual(archive.inspect(files, "example", "test")["turn"], 1)
             self.assertEqual(meta["files"], archive.manifest(fixture()))
+
+    def test_pause_save_is_verified_separately_from_turn_start(self):
+        files = fixture()
+        data = files["saves/P0001.SAV"] = b"latest progress"
+        session = json.loads(files["session.json"])
+        session["latest_save"] = "P0001.SAV"
+        session["save_receipts"] = {"P0001.SAV": {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}}
+        files["session.json"] = json.dumps(session).encode()
+        self.sync(files)
+        self.assertEqual(archive.review(self.root, "example")["latest_save"], "saves/P0001.SAV")
+        self.assertEqual((self.path / "saves/T0001.SAV").read_bytes(), b"SAV")
+        files["saves/P0001.SAV"] = b"partial"
+        with self.assertRaisesRegex(ValueError, "unverified latest save"):
+            archive.inspect(files, "example", "test")
 
     def test_remote_pruning(self):
         files = fixture(2)

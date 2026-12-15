@@ -8,7 +8,7 @@ export type PipeFailure = {
   ok: false;
   error: "not_connected" | "busy" | "timeout" | "cli_fault";
   reason: string;
-  /** The pipe name did not exist for the whole connect window: the game is not running. */
+  /** The pipe name did not exist for the whole connect window. Process state remains unknown. */
   absent?: true;
 };
 export type PipeResult = PipeResponse | PipeFailure;
@@ -42,7 +42,7 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
     let socket = new net.Socket();
     let retryTimer: NodeJS.Timeout | undefined;
     let missing = false;
-    const absent: PipeFailure = { ok: false, error: "not_connected", reason: "游戏没有开", absent: true };
+    const absent: PipeFailure = { ok: false, error: "not_connected", reason: "未检测到游戏管道", absent: true };
     const finish = (result: PipeResult) => {
       if (settled) return;
       settled = true;

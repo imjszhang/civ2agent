@@ -17,7 +17,8 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
   async function syncOnce() {
     for (const lease of [...unreleased]) {
       const result = await leaseRequest({ op: "lease", action: "release", lease });
-      if (!result.ok) return;
+      if (!result.ok || (result.response.ok !== true && result.response.error !== "illegal")) return;
+      // "illegal" on release means this lease has already gone. Hold must still succeed.
       unreleased.delete(lease);
     }
     const lease = gate().leaseId();
@@ -50,6 +51,14 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
       void syncLease();
     },
     syncLease,
+    // A previous acknowledgment does not prove a restarted DLL still has our lease.
+    // Renew under the gate's write lock, waiting for any older release first.
+    async confirm(expected: string): Promise<boolean> {
+      if (stopped() || gate().leaseId() !== expected) return false;
+      syncedLease = null;
+      await syncLease();
+      return !stopped() && !unreleased.size && syncedLease === expected && gate().leaseId() === expected;
+    },
     clearSynced() { syncedLease = null; },
     /** Drop the lease this page still holds, then let the next sync release it. */
     queueRelease(lease: string) {

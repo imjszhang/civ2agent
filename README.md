@@ -198,10 +198,10 @@ The page lists past games under 复盘. `GET /pack/<id>` downloads that game's z
 
 ### Automate a game with an MCP client
 
-1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` in every call that changes the game.
+1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` and a globally unique `request_id` in each game or record mutation.
 2. Call `start_game` with a `spec` using the `spec.json` fields above. To resume, find the match in `list_games` and pass its `id` to `resume_game`. This attaches to the same live match or loads the latest save. The client manages the agent’s conversation history.
-3. Read `state` and `dialog`, decide what to do and call tools such as `respond`, `move` and `end-turn`. Repeat each turn. Call `checkpoint` once at the start of each turn with dialogs and city windows closed.
-4. To pause or finish, call `close_game` and then `release`. To hand off a live match, just call `release`.
+3. Keep the `id` and `instance_id` from the start or resume result. Supply both with the current `turn` on each action, checkpoint and close. Read `state` and `dialog` before acting. Include the latest `dialog_id` when calling `respond`. Call `checkpoint` once at the start of each turn with dialogs and city windows closed.
+4. To pause or finish, call `close_game`, check `saved`, `exited`, `restored` and `unlocked`, then call `release`. To hand off a live match, just call `release`.
 
 `list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either. While a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway. Use `checkpoint`, `resume_game`, and `close_game`.
 
@@ -209,9 +209,11 @@ The page lists past games under 复盘. `GET /pack/<id>` downloads that game's z
 
 The controls at top right show who holds the lease and whether it came from the dashboard or MCP. Claim control when the lease is free. If an MCP client or another browser has it, wait for any command to finish and confirm the takeover. This invalidates the old lease without stopping the MCP client process. After you release control, the client must call `claim` again and read the latest state before continuing.
 
-You can answer a dialog, end a turn, checkpoint, move a unit, change production or set taxes. A dialog whose `via` is `mouse` moves the game host's mouse. Keep the game window visible there.
+After a lost reply the dashboard queries the receipt by its original request ID. You can look it up again after a page refresh. MCP clients can call `read_game(request_id)`. If the result is uncertain, pause and check `recovery_required` in the `recover_game` response. Never replay a command to check its effect.
 
-The gateway accepts one change at a time. A conflicting call returns `busy` immediately without disclosing the lease. The gateway checks the source of every lease. An MCP client can renew or release its lease by name. The browser needs its original lease even if the names match. Disconnecting does not transfer control. An idle lease expires after 10 minutes by default (`GATE_LEASE_IDLE_MS`).
+You can answer a dialog, close a city window, end a turn, checkpoint, move a unit, change production or set taxes. A dialog whose `via` is `mouse` moves the game host's mouse. Keep the game window visible there.
+
+The gateway accepts one change at a time. A conflicting call returns `busy` immediately without disclosing the lease. The gateway checks the source of every lease. Both MCP clients and browsers need their original lease to renew or release it, even if the names match. Disconnecting does not transfer control. An idle lease expires after 10 minutes by default (`GATE_LEASE_IDLE_MS`).
 
 The gateway syncs the lease to the game's DLL, which checks writes and allows reads. Before the game starts, the DLL cannot prevent a separate process from launching a match. See the [gateway protocol](protocol.md#局域网网关) for details.
 

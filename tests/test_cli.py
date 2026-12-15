@@ -95,6 +95,9 @@ class RequestMapping(unittest.TestCase):
         full = {"ok": True, "in_game": True, "turn": 3, "year": -3900, "civ": {"gold": 5}, "units": [1], "tiles": [2]}
         self.assertEqual(civ2ctl.keep_fields(args, full),
                          {"ok": True, "in_game": True, "turn": 3, "year": -3900, "civ": {"gold": 5}})
+        full.update(game_pid=105, dialog_id="105-4")
+        kept = civ2ctl.keep_fields(args, full)
+        self.assertEqual((kept["game_pid"], kept["dialog_id"]), (105, "105-4"))
         menu = {"ok": True, "in_game": False, "dialog": {"title": "x"}}
         self.assertEqual(civ2ctl.keep_fields(args, menu), menu)
         with self.assertRaises(civ2ctl.UsageError):
@@ -287,6 +290,43 @@ class Sessions(unittest.TestCase):
             code, out = run_cli(["respond", "--option", "0"])
         self.assertEqual((code, len(answered)), (0, 2))
 
+    def test_expected_game_flags_and_log_correlation(self):
+        instance = "f" * 32
+        lock = {"id": self.session.name, "dir": str(self.session), "instance_id": instance}
+        (self.session.parent / ".active").write_text(json.dumps(lock), encoding="utf-8")
+        (self.session / "session.json").write_text(json.dumps(dict(lock, game_pid=125)), encoding="utf-8")
+        args = ["end-turn", "--expected-id", self.session.name, "--expected-instance", instance, "--expected-turn", "4"]
+        state = {"ok": True, "in_game": True, "game_pid": 125, "turn": 4}
+        with mock.patch.dict(os.environ, {"CIV2_REQUEST_ID": "test:4.1", "CIV2AGENT_LEASE": "keep-secret"}), \
+                mock.patch.object(ctlcommands, "transact", side_effect=[state, {"ok": True}, dict(state, turn=5)]) as pipe:
+            code, rows = run_cli(args)
+        self.assertEqual(code, 0, rows)
+        self.assertEqual([call.args[0]["op"] for call in pipe.call_args_list], ["snapshot", "end_turn", "snapshot"])
+        self.assertTrue(rows[0]["action_applied"])
+        entry = self.log()[-1]
+        self.assertEqual(entry["request_id"], "test:4.1")
+        self.assertEqual((entry["session_id"], entry["instance_id"]), (self.session.name, instance))
+        self.assertEqual((entry["request"]["expected_pid"], entry["request"]["expected_turn"]), (125, 4))
+        self.assertNotIn("keep-secret", json.dumps(entry))
+        with mock.patch.dict(os.environ, {"CIV2_REQUEST_ID": "invalid to log"}), \
+                mock.patch.object(ctlcommands, "transact") as pipe:
+            code, rows = run_cli(args[:4] + ["previous"] + args[5:])
+            self.assertEqual((code, rows[0]["error"], rows[0]["dispatched"]), (1, "wrong_game", False))
+            pipe.assert_not_called()
+        self.assertNotIn("request_id", self.log()[-1])
+
+    def test_stale_dialog_fails_before_dispatch(self):
+        lock = {"id": self.session.name, "status": "active", "identity": {"human": 1}}
+        (self.session / "session.json").write_text(json.dumps(lock), encoding="utf-8")
+        current = {"ok": True, "in_game": True, "dialog": {"title": "确认"}, "dialog_id": "101-2"}
+        with mock.patch.object(ctlcommands, "choose") as choose, \
+                mock.patch.object(ctlcommands, "transact", side_effect=[current, {"ok": False, "error": "timeout"}]):
+            for error in ("stale_dialog", "timeout"):
+                code, rows = run_cli(["respond", "--option", "0", "--dialog-id", "101-1"])
+                self.assertNotEqual(code, 0)
+                self.assertEqual((rows[0]["error"], rows[0]["effect"]), (error, "blocked"))
+            choose.assert_not_called()
+
     def test_calls_are_logged_with_state_in_outline(self):
         run_cli(["--timeout", "0.2", "state"])
         entry = self.log()[-1]
@@ -382,6 +422,16 @@ class Lease(unittest.TestCase):
         else:
             os.environ["CIV2AGENT_LEASE"] = self.old_lease
         self.tmp.cleanup()
+
+    def test_setup_cannot_write_before_the_new_dll_confirms_the_lease(self):
+        with mock.patch.dict(os.environ, CIV2_REQUEST_ID="session-1", CIV2AGENT_LEASE="held"):
+            for op in ("skip_intro", "act", "end_turn"):
+                with mock.patch.object(ctlpipe, "exchange", return_value={"ok": False}) as pipe:
+                    self.assertFalse(ctlpipe.transact({"op": op})["dispatched"])
+                    pipe.assert_called_once_with({"op": "lease", "action": "hold", "lease": "held"}, 10.0)
+                with mock.patch.object(ctlpipe, "exchange", return_value={"ok": True}) as pipe:
+                    self.assertTrue(ctlpipe.transact({"op": op})["ok"])
+                    self.assertEqual([c.args[0]["op"] for c in pipe.call_args_list], ["lease", op])
 
     def test_the_lease_is_sent_on_the_pipe_and_a_lease_file_does_not_block(self):
         self.assertEqual(civ2ctl.with_lease({"op": "hello"}), {"op": "hello"})

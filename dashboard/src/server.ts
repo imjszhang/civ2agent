@@ -4,6 +4,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDotenv } from "../../dotenv.mjs";
+import type { CliResult } from "./cli.js";
+import { readActive } from "./follow.js";
+import { EMPTY } from "./game.js";
 import { createGameFollower } from "./follow-game.js";
 import { createSessionFollower } from "./follow-session.js";
 import { Gate } from "./gate.js";
@@ -31,6 +34,8 @@ export type DashboardOptions = {
   idleMs: number;
   /** Named pipe of the injected DLL. Tests pass a pipe that is not the game. */
   pipe?: string;
+  /** For isolated fixtures with no injected DLL. Never set by optionsFromEnv. */
+  skipLeaseSync?: boolean;
 };
 
 export type RunningDashboard = {
@@ -38,13 +43,6 @@ export type RunningDashboard = {
   url: string;
   close: () => Promise<void>;
 };
-
-const emptyGame = (): GameView => ({
-  connected: false, busy: false, reason: "还没有读到游戏", inGame: false, turn: null, year: null,
-  civ: null, cities: [], units: [], foreignUnits: [], foreignCities: [], tiles: [],
-  diplomacy: [], dialog: null, cityWindow: null, taxWindow: null,
-  activeUnit: null, moveUnit: null, notice: null,
-});
 
 function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -63,9 +61,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   let stopped = false;
   let gate!: Gate;
   const lease = createLeaseSync(pipePath, options.idleMs, () => gate, () => stopped);
-  gate = new Gate(options.idleMs, Date.now, lease.pushLease);
+  gate = new Gate(options.idleMs, Date.now, lease.pushLease,
+    options.skipLeaseSync ? async () => true : lease.confirm, options.gamesDir);
   const snapshot: Snapshot = {
-    game: emptyGame(), session: null, gateway: { lan, ...gate.view() },
+    game: { ...EMPTY, state_version: 0 }, session: null, gateway: { lan, ...gate.view() },
     run: null, earlier: null, prompt: "", thoughts: [], actions: [], commands: [],
   };
   const clients = new Set<ServerResponse>();
@@ -85,21 +84,32 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     broadcast("gateway", next);
   }
 
+  let stateVersion = 0;
   function showGame(next: GameView) {
-    if (JSON.stringify(next) === JSON.stringify(snapshot.game)) return;
-    snapshot.game = next;
-    broadcast("game", next);
+    const view = { ...next, state_version: stateVersion };
+    if (JSON.stringify(view) === JSON.stringify(snapshot.game)) return;
+    view.state_version = ++stateVersion;
+    snapshot.game = view;
+    broadcast("game", view);
   }
 
-  const game = createGameFollower(pipePath, snapshot, gate, showGame, lease);
-  const followSession = createSessionFollower(options.gamesDir, snapshot, broadcast, () => {
-    // Different games can report the same turn. Never reuse another game's tiles.
-    game.markWrite();
-    showGame(emptyGame());
+  const game = createGameFollower(pipePath, snapshot, gate, showGame, lease, async () => {
+    const lock = await readActive(options.gamesDir);
+    const session = snapshot.session;
+    return !stopped && lock?.id === session?.id && lock?.instance_id === session?.instance_id
+      && lock?.dir === session?.dir;
   });
+  const followSession = createSessionFollower(options.gamesDir, snapshot, broadcast, game.reset);
 
-  function markWrite() {
-    game.markWrite();
+  function markWrite(command?: string, result?: CliResult) {
+    if (command && result?.ok === true && result.unlocked === true &&
+        (command === "close_game" || command === "recover_exited")) {
+      // Publish the confirmed exit as the first new board, before the session reset.
+      followSession.reset(() => game.markWrite(command, result));
+    } else if (command) {
+      if (result?.ok === true && (command === "start_game" || command === "resume_game")) followSession.reset();
+      game.markWrite(command, result);
+    }
     publish();
   }
 
@@ -137,9 +147,9 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
       try {
         publish();
         await followSession();
-        if (now - lastGame >= 1000) { lastGame = now; await game.followGame(); }
+        if (!stopped && (game.refreshDue() || now - lastGame >= 1000)) { lastGame = now; await game.followGame(); }
       } catch (cause) {
-        showGame({ ...snapshot.game, busy: true, reason: cause instanceof Error ? cause.message : "观察中断" });
+        showGame({ ...snapshot.game, fresh: false, running: null, busy: true, reason: cause instanceof Error ? cause.message : "观察中断" });
       }
       await sleep(400);
     }

@@ -1,70 +1,264 @@
+"""Offline action receipts. Each example allows one write at most, never events."""
+import json
+import os
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
-from civ2lib import commands
+from civ2lib import commands, dialogs, receipts, setup_flow
+from civ2lib.store import SessionError
 
 
 def board(turn=4, **fields):
-    return dict(ok=True, in_game=True, turn=turn, **fields)
+    state = dict(ok=True, in_game=True, game_pid=101, turn=turn, dialog=None, dialog_id=None,
+                 city_window=None, tax_window=None)
+    state.update(fields)
+    return state
 
 
-MODAL = dict(ok=False, error="modal_open", turn_ended=False, turn=4)
+UNIT = dict(index=0, id=3, x=1, y=5, moves_left=3, orders=0)
+CITY = dict(index=2, id=10, x=1, y=5, building=1, building_name="战士")
+CIV = dict(tax_rate=4, science_rate=6, government=1)
+WINDOW = dict(city=2, modal=True)
+DIALOG = dict(title="确认", options=[dict(index=0, text="确定")])
+PROMPT = board(dialog=DIALOG, dialog_id="101-2")
+MODAL = dict(ok=False, error="modal_open", reason="等待回答", turn=4, turn_ended=False)
+BUSY = dict(ok=False, error="busy", reason="拒绝")
+TIMEOUT = dict(ok=False, error="timeout")
+OK = dict(ok=True)
+
+# action, request fields, before, after
+CASES = (
+    ("close-city", {}, board(city_window=WINDOW, dialog_id="101-1"), board()),
+    ("found-city", dict(unit=0), board(units=[UNIT], cities=[]), board(cities=[CITY])),
+    ("move", dict(unit=0, x=2, y=4), board(units=[UNIT]), board(units=[dict(UNIT, x=2, y=4)])),
+    ("goto", dict(unit=0, x=3, y=3), board(units=[UNIT]), board(units=[dict(UNIT, x=3, y=3)])),
+    ("end-turn", {}, board(), board(5)),
+    ("respond", dict(option=0, dialog_id="101-2"), PROMPT, board()),
+    ("activate", dict(unit=0), board(units=[UNIT], active_unit=1, move_unit=3),
+     board(units=[UNIT], active_unit=0, move_unit=3)),
+    ("order", dict(unit=0, order="fortify"), board(units=[UNIT]), board(units=[dict(UNIT, orders=2)])),
+    ("produce", dict(city=2, item_id=64), board(cities=[CITY]), board(cities=[dict(CITY, building=-2)])),
+    ("rates", dict(tax=5, science=5), board(civ=CIV), board(civ=dict(CIV, tax_rate=5, science_rate=5))),
+    ("revolt", {}, board(civ=CIV), board(civ=dict(CIV, government=0))),
+)
 
 
 class Receipts(unittest.TestCase):
-    def action(self, name, reply, before=None, after=None):
-        args = {"unit": 0} if name in ("move", "found-city", "goto") else {}
-        if name in ("move", "goto"):
-            args.update(x=2, y=4)
-        import json
+    def run_action(self, name, args, replies, writes=1):
         command, params = commands.call_args(name, json.dumps(args))
-        pipe = Mock(side_effect=[before or board(), reply, after or board()])
-        with patch.object(commands, "transact", pipe):
+        pipe = Mock(side_effect=replies)
+        with patch.object(commands, "transact", pipe), patch.object(dialogs, "transact", pipe), \
+                patch.object(commands, "active_session", return_value=None), patch.object(dialogs.time, "sleep"):
             req, result = commands.run(command, params, 2)
-        self.assertEqual([c.args[0] for c in pipe.call_args_list if c.args[0]["op"] != "snapshot"], [req])
-        for key in reply:
-            self.assertEqual(result[key], reply[key])
+        sent = [c.args[0] for c in pipe.call_args_list if c.args[0]["op"] not in ("snapshot", "menu")]
+        self.assertEqual(sent, [req] * writes)
+        if sent:
+            self.assertEqual(req["expected_pid"], 101)
+            self.assertEqual(req["expected_turn"], 4)
         return result
 
-    def test_ack_not_another_turn(self):
-        r = self.action("end-turn", dict(ok=True, turn=4))
-        self.assertIs(r["turn_advanced"], False)
-        self.assertIs(r["action_applied"], False)
-        self.assertIsNone(r["pending_action"])
+    def test_all_actions_applied_refused_unknown(self):
+        self.assertEqual({case[0] for case in CASES}, receipts.TRACKED)
+        for name, args, before, after in CASES:
+            with self.subTest(action=name, case="applied"):
+                result = self.run_action(name, args, [before, OK, after, after])
+                self.assertTrue(result["ok"] and result["action_applied"] and result["dispatched"])
+                self.assertEqual(result["effect"], "applied")
+                self.assertIs(result["requires_response"], False)
+            with self.subTest(action=name, case="refused"):
+                result = self.run_action(name, args, [before, BUSY])
+                self.assertFalse(result["ok"] or result["action_applied"] or result["dispatched"])
+                self.assertEqual((result["effect"], result["raw_error"]), ("blocked", "busy"))
+            with self.subTest(action=name, case="post-read-failed"):
+                result = self.run_action(name, args, [before, OK, TIMEOUT])
+                self.assertFalse(result["ok"])
+                self.assertEqual((result["effect"], result["error"]), ("unknown", "unconfirmed"))
+                self.assertIs(result["raw_ok"], True)
+                self.assertIsNone(result["action_applied"])
+                self.assertIsNone(result["requires_response"])
+                self.assertIsNone(result.get("changed"))
+            with self.subTest(action=name, case="pre-read-failed"):
+                result = self.run_action(name, args, [OSError()], writes=0)
+                self.assertEqual((result["effect"], result["dispatched"]), ("blocked", False))
 
-    def test_modal_then_advanced(self):
-        r = self.action("end-turn", MODAL, after=board(5))
-        self.assertEqual((r["turn_before"], r["turn_after"]), (4, 5))
-        self.assertTrue(r["turn_advanced"] and r["requires_response"] and r["action_applied"])
-        self.assertIsNone(r["pending_action"])
+    def test_ack_and_modal(self):
+        result = self.run_action("end-turn", {}, [board(), dict(OK, turn=4, acknowledgement=True,
+                                                               dispatched=False), board()])
+        self.assertIs(result["turn_advanced"], False)
+        self.assertFalse(result["action_applied"] or result["dispatched"])
+        self.assertTrue(result["acknowledgement"])
+        self.assertIsNone(result["pending_action"])
+        # Compatibility with DLLs returning the previous turn without a marker.
+        result = self.run_action("end-turn", {}, [board(), dict(OK, turn=4), board()])
+        self.assertTrue(result["acknowledgement"])
+        result = self.run_action("end-turn", {}, [board(), MODAL, dict(PROMPT, turn=5)])
+        self.assertEqual((result["turn_before"], result["turn_after"]), (4, 5))
+        self.assertTrue(result["turn_advanced"] and result["requires_response"] and result["action_applied"])
+        self.assertIsNone(result["pending_action"])
+        result = self.run_action("end-turn", {}, [board(), MODAL, PROMPT])
+        self.assertIsNone(result["action_applied"])
+        self.assertEqual(result["pending_action"], "end-turn")
 
-    def test_unresolved(self):
-        r = self.action("end-turn", MODAL)
-        self.assertIsNone(r["action_applied"])
-        self.assertEqual(r["pending_action"], "end-turn")
+    def test_modal_before_and_after_dispatch(self):
+        pre = board(city_window=WINDOW, dialog_id="101-1")
+        result = self.run_action("close-city", {"dialog_id": "101-1"}, [pre, MODAL, PROMPT])
+        self.assertTrue(result["ok"] and result["action_applied"] and result["requires_response"])
+        self.assertNotIn("error", result)
+        self.assertNotIn("reason", result)
+        self.assertEqual((result["raw_ok"], result["raw_error"], result["dialog_id"]),
+                         (False, "modal_open", "101-2"))
+        self.assertIsNone(result["pending_action"])
+        result = self.run_action("close-city", {}, [pre, dict(MODAL, dispatched=False)])
+        self.assertEqual((result["effect"], result["action_applied"]), ("blocked", False))
+        result = self.run_action("move", dict(unit=0, x=2, y=4), [PROMPT], writes=0)
+        self.assertEqual((result["effect"], result["error"], result["requires_response"]),
+                         ("blocked", "modal_open", True))
+        result = self.run_action("close-city", {"dialog_id": "101-0"}, [pre], writes=0)
+        self.assertEqual(result["error"], "stale_dialog")
 
-    def test_city_and_close(self):
-        u = dict(index=0, id=3, x=1, y=5)
-        pre = board(units=[u], cities=[])
-        post = board(cities=[dict(x=1,y=5)])
-        self.assertTrue(self.action("found-city", MODAL, pre, post)["action_applied"])
-        self.assertIsNone(self.action("found-city", MODAL, pre, pre)["action_applied"])
-        self.assertTrue(self.action("close-city", MODAL, board(city_window={"city":0}), board(city_window=None))["action_applied"])
+    def test_city_naming(self):
+        pre = board(units=[UNIT], cities=[])
+        naming = dict(PROMPT, cities=[], dialog={"title": "城市名", "edits": [{"text": "罗马"}]})
+        result = self.run_action("found-city", {"unit": 0}, [pre, MODAL, naming])
+        self.assertEqual((result["pending_action"], result["effect"]), ("found-city", "unknown"))
+        self.assertTrue(result["requires_response"])
+        result = self.run_action("found-city", {"unit": 0}, [pre, MODAL, dict(PROMPT, cities=[CITY])])
+        self.assertTrue(result["action_applied"])
 
-    def test_unit_slot_reuse(self):
-        u = dict(index=0, id=1, x=1, y=5)
-        for name in ("move","goto"):
-            for uid, expected in [(1,True),(2,None)]:
-                r = self.action(name, MODAL, board(units=[u]), board(units=[dict(u,id=uid,x=2)]))
-                self.assertIs(r["action_applied"], expected)
+    def test_partial_movement_and_slot_reuse(self):
+        pre = board(units=[UNIT], active_unit=1)
+        args = dict(unit=0, x=3, y=3)
+        partial = board(units=[dict(UNIT, x=2, y=4)], active_unit=0)
+        result = self.run_action("goto", args, [pre, dict(OK, changed=False), partial])
+        self.assertEqual((result["effect"], result["raw_changed"], result["changed"]), ("partial", False, True))
+        self.assertTrue(result["action_applied"])
+        self.assertFalse(result["arrived"])
+        for name in ("move", "goto"):
+            result = self.run_action(name, args, [pre, dict(OK, changed=True), dict(pre, active_unit=0)])
+            self.assertEqual((result["effect"], result["changed"]), ("unchanged", False))
+            result = self.run_action(name, args, [pre, MODAL, board(units=[dict(UNIT, id=7, x=2, y=4)])])
+            self.assertIsNone(result["action_applied"])
 
-    def test_timeout_and_sampling_failure(self):
-        r = self.action("end-turn", dict(ok=False,error="timeout"))
-        self.assertIsNone(r["turn_after"])
-        self.assertIsNone(r["action_applied"])
-        r = self.action("end-turn", dict(ok=True,turn=5), OSError(), OSError())
-        self.assertIsNone(r["turn_advanced"])
-        self.assertIsNone(r["action_applied"])
+    def test_timeout_and_process_change(self):
+        for reply, after in ((TIMEOUT, board()), (OK, board(5, game_pid=202))):
+            result = self.run_action("end-turn", {}, [board(), reply, after])
+            self.assertEqual(result["effect"], "unknown")
+            self.assertIsNone(result["action_applied"])
+
+    def test_late_refusals(self):
+        result = self.run_action("rates", dict(tax=5, science=5),
+                                 [board(civ=CIV), dict(ok=False, error="illegal", tax_rate=4), board(civ=CIV)])
+        self.assertTrue(result["dispatched"])
+        self.assertEqual(result["effect"], "unchanged")
+        result = self.run_action("produce", dict(city=2),
+                                 [board(cities=[CITY]), dict(OK, options=[]), board(cities=[CITY])])
+        self.assertEqual(result["effect"], "unchanged")
+
+    def test_unregistered_window_is_never_a_click_target(self):
+        held = dict(MODAL, dispatched=False, dialog=None, city_window=None, tax_window=None)
+        result = self.run_action("end-turn", {}, [board(), held])
+        self.assertTrue(result["unidentified_modal"] and result["requires_response"])
+        self.assertIsNone(result.get("dialog_id"))
+        self.assertEqual(result["effect"], "blocked")
+        result = self.run_action("respond", {"option": 0}, [board()], writes=0)
+        self.assertEqual(result["error"], "no_dialog")
+
+    def test_rates_refused_cannot_be_mistaken_for_an_unknown_write(self):
+        pre = board(civ=CIV, tax_window={"max_rate": 6}, dialog_id="101-8")
+        args = dict(tax=7, science=3, dialog_id="101-8")
+        refused = dict(ok=False, error="illegal", tax_rate=4, science_rate=6, max_rate=6)
+        result = self.run_action("rates", args, [pre, refused, board(civ=CIV)])
+        self.assertTrue(result["window_resolved"] and result["dispatched"])
+        self.assertEqual((result["effect"], result["requires_response"]), ("unchanged", False))
+        # PollRates reads the actual rates after closing. These are still
+        # evidence of the outcome if the additional snapshot times out.
+        result = self.run_action("rates", args, [pre, refused, TIMEOUT])
+        self.assertEqual(result["effect"], "unchanged")
+        self.assertFalse(result["window_resolved"])
+        result = self.run_action("rates", args, [pre, dict(refused, tax_rate=5, science_rate=5), TIMEOUT])
+        self.assertEqual(result["effect"], "partial")
+        result = self.run_action("rates", args, [pre, dict(ok=False, error="illegal")])
+        self.assertEqual(result["effect"], "blocked")
+        result = self.run_action("rates", args, [pre, TIMEOUT, board(civ=CIV)])
+        self.assertEqual(result["effect"], "unknown")
+
+    def test_binding(self):
+        env = dict(CIV2_EXPECTED_ID="game", CIV2_EXPECTED_INSTANCE="run", CIV2_EXPECTED_TURN="4")
+        with patch.dict(os.environ, env), patch.object(commands, "require_active") as active:
+            active.side_effect = SessionError("wrong_game", "实例变化")
+            result = self.run_action("end-turn", {}, [], writes=0)
+            self.assertEqual(result["error"], "wrong_game")
+            active.assert_called_once_with("game", "run")
+            active.side_effect = None
+            active.return_value = (None, {"game_pid": 101})
+            for sample in (board(turn=5), board(game_pid=222), board(game_pid=None)):
+                result = self.run_action("end-turn", {}, [sample], writes=0)
+                self.assertEqual(result["error"], "wrong_game")
+            result = self.run_action("end-turn", {}, [board(), OK, board(5)])
+            self.assertTrue(result["turn_advanced"])
+
+
+class Responses(unittest.TestCase):
+    def choose(self, replies, writes=1):
+        pipe = Mock(side_effect=replies)
+        request = dict(op="act", name="respond", option=0, dialog_id="101-2")
+        with patch.object(dialogs, "transact", pipe), patch.object(dialogs.time, "sleep"):
+            result = dialogs.choose(request, settle_s=0.01)
+        sent = [c.args[0] for c in pipe.call_args_list if c.args[0]["op"] != "menu"]
+        self.assertEqual(sent, [request] * writes)
+        return result
+
+    def test_before_and_after_read_failures(self):
+        for failed in (TIMEOUT, OK, None, OSError(), dict(PROMPT, dialog_id="101-3")):
+            result = self.choose([failed], writes=0)
+            self.assertEqual(result["effect"], "blocked")
+            self.assertIs(result["dispatched"], False)
+        for post in ([TIMEOUT], [board(), TIMEOUT], [dict(PROMPT, game_pid=202)]):
+            result = self.choose([PROMPT, dict(OK, dialog=None, changed=True), *post])
+            self.assertIsNone(result["changed"])
+            self.assertIsNone(result["action_applied"])
+            self.assertNotIn("dialog", result)
+
+    def test_file_dialog_while_windows_creates_controls(self):
+        opening = dict(MODAL, dispatched=False, dialog=None)
+        ready = dict(PROMPT, dialog_id="101-3", dialog=dict(title="打开", via="windows", kind="file"))
+        result = self.choose([PROMPT, OK, opening, ready])
+        self.assertTrue(result["ok"] and result["requires_response"])
+        self.assertEqual(result["dialog_id"], "101-3")
+        with patch.object(dialogs.time, "monotonic", side_effect=[0, 10]):
+            result = self.choose([PROMPT, OK, opening])
+        self.assertIsNone(result["changed"])
+        self.assertTrue(result["requires_response"])
+        self.assertEqual(result["effect"], "unknown")
+        result = self.choose([opening], writes=0)
+        self.assertEqual(result["effect"], "blocked")
+
+    def test_incomplete_target_and_delayed_turn(self):
+        result = self.choose([dict(PROMPT, dialog_id=None)], writes=0)
+        self.assertEqual(result["effect"], "blocked")
+        result = self.choose([PROMPT, OK, board(), board(5)])
+        self.assertEqual((result["turn_before"], result["turn_after"], result["turn_advanced"]), (4, 5, True))
+
+    def test_same_title_and_selection(self):
+        result = self.choose([PROMPT, OK, dict(PROMPT, dialog_id="101-3")])
+        self.assertTrue(result["requires_response"] and result["changed"] and result["action_applied"])
+        self.assertEqual(result["dialog_id"], "101-3")
+        chosen = dict(PROMPT, dialog_id="101-4", dialog=dict(DIALOG, selected=0))
+        result = self.choose([PROMPT, dict(OK, selected=True, index=0), chosen])
+        self.assertEqual(result["effect"], "partial")
+        self.assertTrue(result["requires_response"])
+        result = self.choose([PROMPT, dict(OK, selected=True, index=1), chosen])
+        self.assertEqual(result["effect"], "unknown")
+
+    def test_setup_does_not_repeat_a_lost_response(self):
+        dialog = dict(DIALOG, dialog_id="101-2")
+        with patch.object(setup_flow, "transact", return_value=OK), \
+                patch.object(setup_flow, "current_dialog", return_value=dialog), \
+                patch.object(setup_flow, "choose", return_value=TIMEOUT) as choose:
+            with self.assertRaises(SessionError):
+                setup_flow.drive_setup({}, [])
+            self.assertEqual(choose.call_count, 1)
+            self.assertEqual(choose.call_args.args[0]["dialog_id"], "101-2")

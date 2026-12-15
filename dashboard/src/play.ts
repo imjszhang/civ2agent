@@ -42,6 +42,9 @@ export function callArgs(name: string, args: Record<string, unknown>, connectSec
   const rest = { ...args };
   delete rest.lease;
   delete rest.request_id;
+  delete rest.id;
+  delete rest.instance_id;
+  delete rest.turn;
   return ["--timeout", String(connectSeconds), "call", name, JSON.stringify(rest)];
 }
 

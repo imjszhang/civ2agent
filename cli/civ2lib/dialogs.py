@@ -6,6 +6,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from civ2lib import receipts
 from civ2lib.pipe import fail, transact
 
 try:
@@ -23,7 +24,7 @@ def root_window_at(x, y):
     return (user32.GetAncestor(hit, 2) or 0) if hit else 0  # GA_ROOT
 
 
-def click_screen(x, y, hwnd, repeats=2):
+def click_screen(x, y, hwnd, repeats=2, valid=None):
     """Click with the real cursor, only while the point is on the dialog.
     Returns False without clicking when another window covers it."""
     user32 = ctypes.windll.user32
@@ -35,6 +36,8 @@ def click_screen(x, y, hwnd, repeats=2):
     for _ in range(max(1, repeats)):
         # A row can close the dialog on the first click; the second must not
         # land on whatever is underneath. Only the low 32 bits of a handle count.
+        if valid is not None and not valid():
+            break
         if not hwnd or (root_window_at(x, y) & 0xFFFFFFFF) != (hwnd & 0xFFFFFFFF):
             break
         user32.SetCursorPos(int(x), int(y))
@@ -47,51 +50,105 @@ def click_screen(x, y, hwnd, repeats=2):
     return clicked
 
 
+def read_menu(connect_s=5):
+    screen = receipts.send(transact, {"op": "menu"}, connect_s)
+    if screen["ok"] and ("dialog" not in screen or not isinstance(screen["dialog"], (dict, type(None)))
+                         or (screen.get("game_pid") and screen.get("dialog") and not screen.get("dialog_id"))):
+        return fail("cli_fault", "当前窗口信息不完整")
+    return screen
+
+
+def displayed(screen):
+    dialog = screen.get("dialog")
+    if dialog and screen.get("dialog_id"):
+        return dict(dialog, dialog_id=screen["dialog_id"])
+    return dialog
+
+
 def current_dialog():
-    """The dialog on screen, or None. A failed query reads as no dialog."""
-    response = transact({"op": "menu"}, connect_s=5)
-    return response.get("dialog") if response.get("ok") else None
+    """For read-only wait loops. None means no confirmed dialog to answer."""
+    screen = read_menu()
+    return displayed(screen) if screen["ok"] else None
 
 
 def dialog_key(dialog):
     if not dialog:
         return None
-    return (dialog.get("title"), dialog.get("text"), tuple(o.get("text") for o in dialog.get("options") or []),
+    return (dialog.get("dialog_id"), dialog.get("window"), dialog.get("title"), dialog.get("text"),
+            tuple((o.get("text"), o.get("disabled")) for o in dialog.get("options") or []),
             dialog.get("selected"))
 
 
+def target(dialog, **fields):
+    request = {"op": "act", "name": "respond", **fields}
+    if dialog and dialog.get("dialog_id"):
+        request["dialog_id"] = dialog["dialog_id"]
+    return request
+
+
 def choose(request, connect_s=10.0, settle_s=2.0):
-    """Answer the dialog on screen and report what replaced it. The DLL answers
-    most dialogs through the game's own handlers; for the rest it returns
-    screen coordinates, because those controls ignore posted mouse input.
-    Windows' own dialogs (file name, replace?) are answered with window
-    messages; the request says which kind the caller saw, so an answer meant
-    for one never presses a button in the other."""
-    shown = current_dialog()
-    before = dialog_key(shown)
-    if shown and shown.get("via") == "windows":
-        request = dict(request, windows=True)
-    response = transact(request, connect_s=connect_s)
+    """Answer one observed dialog. Only a successful re-read proves a change."""
+    before = read_menu(connect_s)
+    if not before["ok"]:
+        return receipts.blocked("respond", before)
+    refused = receipts.guard(request, before)
+    if refused:
+        return receipts.blocked("respond", refused, before)
+    shown = displayed(before)
+    if not shown:
+        return receipts.blocked("respond", fail("no_dialog", "没有可回答的对话框"), before)
+    if shown.get("via") == "windows":
+        request["windows"] = True
+    response = receipts.send(transact, request, connect_s)
     click = response.pop("click", None)
-    if not response.get("ok"):
-        return response
+    if receipts.refused(response):
+        stale = response.get("error") in ("stale_dialog", "wrong_game", "no_dialog")
+        return receipts.blocked("respond", response, None if stale else before)
+    if not response["ok"]:
+        return receipts.receipt("respond", response, before, {}, "unknown", response.get("dispatched"),
+                                changed=None)
+
+    key = dialog_key(shown)
     if click:
-        if not click_screen(click["x"], click["y"], click.get("hwnd"), repeats=click.get("repeats", 1)):
-            response.update(ok=False, error="window_covered", reason="游戏对话框被其他窗口挡住，没有点击")
-            return response
+        def valid():
+            screen = read_menu()
+            return screen["ok"] and receipts.same_process(before, screen) and dialog_key(displayed(screen)) == key
+        if not click_screen(click["x"], click["y"], click.get("hwnd"), repeats=click.get("repeats", 1), valid=valid):
+            return receipts.receipt("respond", response, before, {}, "blocked", False, changed=False,
+                                    **fail("window_covered", "窗口已变化、被遮挡或无法核实，没有点击"))
         response["via"] = "mouse"
-    deadline = time.time() + settle_s
-    after = current_dialog()
-    while dialog_key(after) == before and time.time() < deadline:
+    deadline = time.monotonic() + settle_s
+    closing = False
+    while True:
+        after = read_menu()
+        # During creation of a Windows file dialog the DLL knows a window
+        # is present, but cannot list its buttons yet. Only poll this read.
+        opening = after.get("error") == "modal_open" and after.get("dialog") is None
+        if opening and time.monotonic() < deadline:
+            time.sleep(0.2)
+            continue
+        if not after["ok"] or not receipts.same_process(before, after):
+            return receipts.receipt("respond", response, before, {}, "unknown", True, changed=None,
+                                    requires_response=True if opening else None,
+                                    observation_error=after.get("error", "wrong_game"))
+        dialog = displayed(after)
+        changed = dialog_key(dialog) != key
+        if not dialog and not closing and settle_s > 0:
+            # A new prompt may open just after the previous one disappears.
+            closing = True
+            time.sleep(0.4)
+            continue
+        if changed or response.get("selected") or time.monotonic() >= deadline:
+            break
         time.sleep(0.2)
-        after = current_dialog()
-    if after is None:
-        # The next dialog in a chain can open a moment after this one closes.
-        time.sleep(0.4)
-        after = current_dialog()
-    response["changed"] = dialog_key(after) != before
-    response["dialog"] = after
-    return response
+    outcome = "applied" if changed else "unchanged"
+    if response.get("selected"):
+        # Selecting a research row is not the confirmation. Require evidence
+        # of the chosen row, even when it was the default.
+        outcome = ("partial" if dialog and dialog.get("selected") == response.get("index")
+                   and type(response.get("index")) is int else "unknown")
+    return receipts.receipt("respond", response, before, after, outcome, True, changed=changed, dialog=dialog)
+
 
 def wait_dialog(test, timeout_s):
     """The first dialog on screen that test accepts, or None at the deadline."""
@@ -114,20 +171,14 @@ def option_with(dialog, *texts):
 
 
 def wait_dialog_gone(title_part, timeout_s):
-    """Press 确定 while a message with this title is still up, then wait until it is gone."""
-    pressed = 0
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        dialog = current_dialog()
-        title = (dialog or {}).get("title") or ""
-        if title_part not in title:
+    """The caller already clicked once. Only observe while the message closes."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        screen = read_menu()
+        if screen["ok"] and title_part not in ((screen["dialog"] or {}).get("title") or ""):
             return True
-        if pressed >= 2:
-            return False
-        press_ok(dialog)
-        pressed += 1
         time.sleep(0.2)
-    return title_part not in ((current_dialog() or {}).get("title") or "")
+    return False
 
 
 def press_ok(dialog):
@@ -135,7 +186,7 @@ def press_ok(dialog):
     choice = option_with(dialog, "确定") or next(iter(dialog.get("options") or []), None)
     if not choice:
         return fail("no_dialog", "消息框上没有按钮")
-    return choose({"op": "act", "name": "respond", "option": choice["index"]})
+    return choose(target(dialog, option=choice["index"]))
 
 
 def _button_caption(option):
@@ -154,10 +205,10 @@ def overwrite_choice(dialog, overwrite):
     return yes if overwrite else no
 
 
-def answer_file_dialog(path, overwrite):
+def answer_file_dialog(path, overwrite, dialog=None):
     """Type the name into Windows' file dialog and press its button; answer
     the replace question it can ask. Returns None when the dialog is gone."""
-    response = choose({"op": "act", "name": "respond", "file": str(path)})
+    response = choose(target(dialog, file=str(path)))
     if not response.get("ok"):
         return response
     after = response.get("dialog")
@@ -165,7 +216,9 @@ def answer_file_dialog(path, overwrite):
         pick = overwrite_choice(after, overwrite)
         if not pick:
             return fail("illegal", "Windows 对话框问了一个不认识的问题", dialog=after)
-        choose({"op": "act", "name": "respond", "option": pick["index"]})
+        answered = choose(target(after, option=pick["index"]))
+        if not answered.get("ok"):
+            return answered
         if not overwrite:
             return fail("illegal", "文件已经存在；要覆盖就加 --overwrite", dialog=current_dialog())
     return None
@@ -187,14 +240,16 @@ def save_game(path, overwrite=False, connect_s=10.0):
     dialog = wait_dialog(lambda d: is_file_dialog(d) or d.get("via") != "windows", 15)
     if not dialog or not is_file_dialog(dialog):
         return fail("game_fault", "游戏没有打开保存文件的对话框", dialog=dialog)
-    refused = answer_file_dialog(path, overwrite)
+    refused = answer_file_dialog(path, overwrite, dialog)
     if refused:
         return refused
     message = wait_dialog(lambda d: d.get("via") != "windows", 30)
     if not message:
         return fail("timeout", "保存后游戏没有显示消息")
     title = message.get("title") or ""
-    press_ok(message)
+    answered = press_ok(message)
+    if not answered.get("ok"):
+        return answered
     if not wait_dialog_gone("存档完毕", 5):
         return fail("game_fault", "「存档完毕!」还在", dialog=current_dialog())
     if "存档完毕" not in title:
@@ -222,20 +277,22 @@ def load_game(path, connect_s=10.0):
         row = next((o for o in menu.get("options") or [] if (o.get("text") or "").strip() == "读取进度"), None)
         if not row or not option_with(menu, "开始新游戏"):
             return fail("illegal", "不在主菜单，也不在对局中", dialog=menu or None)
-        picked = choose({"op": "act", "name": "respond", "option": row["index"]})
+        picked = choose(target(menu, option=row["index"]))
         if not picked.get("ok"):
             return picked
     dialog = wait_dialog(lambda d: is_file_dialog(d) or d.get("via") != "windows", 15)
     if not dialog or not is_file_dialog(dialog):
         return fail("game_fault", "游戏没有打开读取文件的对话框", dialog=dialog)
-    refused = answer_file_dialog(path, False)
+    refused = answer_file_dialog(path, False, dialog)
     if refused:
         return refused
     message = wait_dialog(lambda d: d.get("via") != "windows", 60)
     if not message:
         return fail("timeout", "读取后游戏没有显示消息")
     title = message.get("title") or ""
-    press_ok(message)
+    answered = press_ok(message)
+    if not answered.get("ok"):
+        return answered
     if not title.startswith("困难程度"):
         return fail("game_fault", "游戏没有读进来：" + (message.get("text") or title).strip(), dialog=message)
     state = transact({"op": "snapshot"}, connect_s=connect_s)
@@ -258,7 +315,7 @@ def to_main_menu(timeout_s=60):
             choice = (option_with(dialog, "取消") or option_with(dialog, "确定")
                       or next(iter(dialog.get("options") or []), None))
             if choice:
-                result = choose({"op": "act", "name": "respond", "option": choice["index"]})
+                result = choose(target(dialog, option=choice["index"]))
                 if not result.get("ok") or result.get("changed") is False:
                     return None
                 continue
@@ -318,7 +375,7 @@ def quit_game(exit_program=False, connect_s=10.0):
         confirm = wait_dialog(lambda d: option_with(d, "是") is not None, 15)
         if not confirm:
             return fail("game_fault", "游戏没有问是否离开")
-        answered = choose({"op": "act", "name": "respond", "text": "是"})
+        answered = choose(target(confirm, text="是"))
         if not answered.get("ok"):
             return answered
     menu = to_main_menu()
@@ -326,7 +383,11 @@ def quit_game(exit_program=False, connect_s=10.0):
         return fail("timeout", "没有回到主菜单", dialog=current_dialog())
     if not exit_program:
         return {"ok": True, "at_menu": True, "exited": False}
-    transact({"op": "act", "name": "respond", "text": "取消"}, connect_s=connect_s)
+    # The pipe may close before this final response. The process probe below
+    # is the evidence of exit. The DLL still checks the exact main menu.
+    result = transact(target(menu, text="取消"), connect_s=connect_s)
+    if receipts.refused(result):
+        return result
     deadline = time.time() + 30
     while game_running() and time.time() < deadline:
         time.sleep(0.5)

@@ -28,14 +28,19 @@ export function runCli(python: string, script: string, args: string[], timeoutMs
       clearTimeout(timer);
       resolve(value);
     };
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill();
-      finish({ ok: false, error: "timeout", reason: "网关等待超时" });
     }, timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
     child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString("utf8"); });
-    child.on("error", () => finish({ ok: false, error: "not_connected", reason: "没有找到 Python" }));
+    child.on("error", () => {
+      // A failed kill does not prove that the child has stopped.
+      if (!timedOut) finish({ ok: false, error: "not_connected", reason: "没有找到 Python" });
+    });
     child.on("close", () => {
+      if (timedOut) return finish({ ok: false, error: "timeout", reason: "网关等待超时，需核对现场" });
       const parsed = lastJson(out);
       if (parsed) finish(parsed);
       else finish({ ok: false, error: "cli_fault", reason: err.trim().slice(0, 200) || "命令没有输出" });

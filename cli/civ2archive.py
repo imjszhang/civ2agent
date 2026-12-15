@@ -144,7 +144,14 @@ def inspect(files, gid, title):
     )
     turn = session["turn"]
     require(type(turn) is int and 1 <= turn <= 9999, "invalid turn")
-    require(session["latest_save"] == f"T{turn:04}.SAV", "inconsistent save")
+    latest = session["latest_save"]
+    require(latest == f"T{turn:04}.SAV" or re.fullmatch(rf"P{turn:04}(?:-[0-9a-f]{{8}})?\.SAV", latest),
+            "inconsistent save")
+    if latest.startswith("P") or "save_receipts" in session:
+        data = files.get("saves/" + latest)
+        receipt = session.get("save_receipts", {}).get(latest)
+        require(data and receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+                "unverified latest save")
     turns = [json.loads(line)["turn"] for line in files["turns.jsonl"].splitlines()]
     require(
         turns
@@ -155,7 +162,12 @@ def inspect(files, gid, title):
     )
     for t in turns:
         tag = f"T{t:04}"
-        require(files.get(f"saves/{tag}.SAV"), "missing save")
+        data = files.get(f"saves/{tag}.SAV")
+        require(data, "missing save")
+        receipt = session.get("save_receipts", {}).get(tag + ".SAV")
+        if receipt is not None:
+            require(receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+                    "turn save changed")
         name = f"snapshots/{tag}.json"
         if name in files:
             data = files[name]
@@ -194,7 +206,7 @@ def sync(
             )
             require(prev["host"] == (host or url.rstrip("/")), "identity conflict")
         for n, b in old.items():
-            if re.fullmatch(r"saves/T[0-9]+\.SAV", n):
+            if re.fullmatch(r"saves/[TP][0-9]+(?:-[0-9a-f]{8})?\.SAV", n):
                 require(files.setdefault(n, b) == b, "historical save conflict")
             elif n.startswith("snapshots/"):
                 require(files.setdefault(n, b) == b, "historical snapshot conflict")

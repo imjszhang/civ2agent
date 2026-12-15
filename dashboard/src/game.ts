@@ -6,8 +6,9 @@ export const GAME_PROTOCOL = 4;
 
 const TILES_MS = 5000;
 
-const EMPTY: GameView = {
-  connected: false, busy: false, reason: "游戏没有开", inGame: false, turn: null, year: null,
+export const EMPTY: GameView = {
+  fresh: false, running: null, process_id: null, dialog_id: null, id: null, instance_id: null,
+  connected: false, busy: false, reason: "管道未连接，进程状态待确认", inGame: false, turn: null, year: null,
   civ: null, cities: [], units: [], foreignUnits: [], foreignCities: [], tiles: [],
   diplomacy: [], dialog: null, cityWindow: null, taxWindow: null,
   activeUnit: null, moveUnit: null, notice: null,
@@ -33,12 +34,14 @@ function leaseHeld(body: Record<string, unknown> | null): boolean | null {
 }
 
 function held(previous: GameView | null, reason: string, cursor: ReadCursor): ReadResult {
-  if (previous?.connected) return { view: { ...previous, busy: true, reason }, cursor, settled: false, dllLease: null };
-  return { view: { ...EMPTY, reason }, cursor, settled: true, dllLease: null };
+  if (previous?.connected) return { view: { ...previous, connected: false, busy: true, fresh: false, running: null, reason }, cursor, settled: false, dllLease: null };
+  return { view: { ...EMPTY, busy: true, reason }, cursor, settled: true, dllLease: null };
 }
 
 function fromBody(body: Record<string, unknown>, tiles: TileBrief[], busy: boolean, reason: string): GameView {
   return {
+    fresh: !busy, running: true, process_id: typeof body.game_pid === "number" ? body.game_pid : null,
+    dialog_id: typeof body.dialog_id === "string" ? body.dialog_id : null,
     connected: true, busy, reason, inGame: body.in_game === true,
     turn: typeof body.turn === "number" ? body.turn : null,
     year: typeof body.year === "number" ? body.year : null,
@@ -79,13 +82,15 @@ export async function readGame(
   if (!snap.ok && snap.absent) return { view: { ...EMPTY }, cursor, settled: true, dllLease: null };
   if (!snap.ok) return held(previous, snap.reason, cursor);
 
-  let next = cursor;
-  let protocolReason = "";
+  const processChanged = previous && (snap.response.game_pid ?? null) !== (previous.process_id ?? null);
+  let next = processChanged ? { protocol: null, tilesAt: 0 } : cursor;
+  let protocolReason = next.protocol !== null && next.protocol !== GAME_PROTOCOL
+    ? `协议是 ${next.protocol}，观察页要的是 ${GAME_PROTOCOL}` : "";
   let helloBody: Record<string, unknown> | null = null;
   const hello = async (): Promise<Record<string, unknown> | null> => {
     if (helloBody) return helloBody;
     const reply = await ask({ op: "hello" }, 4000);
-    if (!reply.ok) return null;
+    if (!reply.ok || reply.response.ok !== true || typeof reply.response.protocol !== "number") return null;
     helloBody = reply.response;
     if (next.protocol === null && typeof helloBody.protocol === "number") {
       next = { ...next, protocol: helloBody.protocol };
@@ -95,7 +100,7 @@ export async function readGame(
     }
     return helloBody;
   };
-  if (next.protocol === null) await hello();
+  if (next.protocol === null && !(await hello())) protocolReason = "游戏协议待确认";
 
   const body = snap.response;
   if (body.ok !== true) {
@@ -103,7 +108,8 @@ export async function readGame(
     if (!status) return held(previous, protocolReason || String(body.reason ?? "局面暂时读不到"), next);
     return {
       view: {
-        ...EMPTY, connected: true, busy: true, inGame: status.in_game === true,
+        ...EMPTY, connected: true, busy: true, running: true,
+        process_id: typeof status.game_pid === "number" ? status.game_pid : null, inGame: status.in_game === true,
         reason: protocolReason || String(body.reason ?? status.reason ?? "局面暂时读不到"),
         cityWindow: asObject<GameView["cityWindow"]>(status.city_window),
         taxWindow: asObject<GameView["taxWindow"]>(status.tax_window),
@@ -116,19 +122,27 @@ export async function readGame(
 
   const inGame = body.in_game === true;
   const turn = typeof body.turn === "number" ? body.turn : null;
-  const changed = !previous || previous.turn !== turn || previous.inGame !== inGame;
+  const changed = processChanged || !previous || previous.turn !== turn || previous.inGame !== inGame;
   const stale = now - next.tilesAt >= TILES_MS;
-  let tiles: TileBrief[] = inGame ? (previous?.tiles ?? []) : [];
+  let tiles: TileBrief[] = inGame && !changed ? (previous?.tiles ?? []) : [];
   let settled = !inGame;
   if (inGame && (changed || stale || afterWrite || next.tilesAt === 0)) {
     const full = await ask({ op: "snapshot", tiles: true }, 12000);
-    if (!full.ok || full.response.ok !== true) {
+    if (!full.ok || full.response.ok !== true || (full.response.in_game === true && !Array.isArray(full.response.tiles))) {
       const reason = protocolReason || (full.ok ? String(full.response.reason ?? "地图暂时读不到") : full.reason);
       return { view: fromBody(body, tiles, true, reason), cursor: next, settled: false, dllLease: leaseHeld(body) };
     }
-    tiles = asList<TileBrief>(full.response.tiles);
+    // The turn may have advanced between the two snapshots. Use the whole
+    // response from a single instant, never the first body with the second map.
+    if ((body.game_pid ?? null) !== (full.response.game_pid ?? null)) {
+      return { view: { ...EMPTY, busy: true, reason: "游戏进程已切换，正在重新核对" },
+        cursor: { tilesAt: 0, protocol: null }, settled: false, dllLease: null };
+    }
+    const complete = full.response;
+    tiles = complete.in_game === true ? asList<TileBrief>(complete.tiles) : [];
     next = { ...next, tilesAt: now };
-    settled = true;
+    return { view: fromBody(complete, tiles, protocolReason !== "", protocolReason),
+      cursor: next, settled: true, dllLease: leaseHeld(complete) };
   } else if (inGame) {
     settled = true;
   }

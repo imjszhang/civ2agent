@@ -202,10 +202,10 @@ npm start
 
 ### 在 MCP 客户端自动玩
 
-1. 连接游戏主机的 `/mcp`，用唯一的 `client` 名称调用 `claim`，保存返回的 `lease`。后续改变局面的调用都要带上它。
+1. 连接游戏主机的 `/mcp`，用唯一的 `client` 名称调用 `claim`，保存返回的 `lease`。业务写入都要带上它和全局唯一的 `request_id`。
 2. 新局调用 `start_game` 并传入 `spec`，参数见上面的 `spec.json`。续玩时用 `list_games` 找到对局编号，传给 `resume_game` 的 `id`。续玩会接入同局现场或读取最近的存档，客户端自行管理 Agent 的会话上下文。
-3. 客户端反复读取 `state`、`dialog`，决定并调用 `respond`、`move`、`end-turn` 等工具。每回合开始时，等对话框和城市窗口关闭后调用一次 `checkpoint`。
-4. 暂停或结束时调用 `close_game`，再用 `release` 交回操作权。若只想让人接手当前现场，直接 `release` 即可。
+3. 记录开局或续玩回执的 `id`、`instance_id`。局内操作、存盘和关局都传入这两个字段和当前 `turn`。每步先读 `state`、`dialog`，回答窗口时还需传最新 `dialog_id`。每回合开始时，等对话框和城市窗口关闭后调用一次 `checkpoint`。
+4. 暂停或结束时调用 `close_game`，分别核对 `saved`、`exited`、`restored` 和 `unlocked`，再用 `release` 交回操作权。若只想让人接手当前现场，直接 `release` 即可。
 
 `list_games`、`game_status`、`read_game` 不需要租约。`status`、`state`、`dialog` 也不需要。有命令正在改局面时它们返回 `busy` 和上一份快照，不再发命令。`respond`、`move` 这类代打需要租约。网关上没有 `save-game`、`load-game`、`quit-game`，用 `checkpoint`、`resume_game`、`close_game`。
 
@@ -213,9 +213,11 @@ npm start
 
 右上角操作台显示操作权来源和持有者。无人持有时可领取操作权。若 MCP 客户端或其他浏览器持有，等当前命令完成后再确认接管。接管使原租约失效，不会停止 MCP 客户端进程。手动操作后交回操作权，客户端须重新 `claim` 并读取最新局面再继续。
 
-可以手动回答对话框、结束回合、存盘、移动、改产和设定税率。`via` 为 `mouse` 的对话框会移动游戏主机的鼠标，请让游戏窗口保持可见。
+回包丢失时，观察页会用原操作编号查询回执。刷新后也可以在操作台查询。MCP 客户端用 `read_game(request_id)` 查询原操作。结果未明时停止推进，核对 `recover_game` 的 `recovery_required`，不要重发。
 
-网关一次只执行一条变更。冲突时立即返回 `busy`，不排队，也不返回别人的租约。页面和 MCP 的租约分开校验，即使同名也不能互用。MCP 以同一 `client` 名称可续领或交回自己的租约，页面续领和交回需带原租约。断线不会自动转交操作权。默认空闲满 10 分钟后租约自动失效，可通过 `GATE_LEASE_IDLE_MS` 调整。
+可以手动回答对话框、关闭城市窗口、结束回合、存盘、移动、改产和设定税率。`via` 为 `mouse` 的对话框会移动游戏主机的鼠标，请让游戏窗口保持可见。
+
+网关一次只执行一条变更。冲突时立即返回 `busy`，不排队，也不返回别人的租约。页面和 MCP 的租约分开校验，即使同名也不能互用。MCP 和页面续领、交回都需带原租约。断线不会自动转交操作权。默认空闲满 10 分钟后租约自动失效，可通过 `GATE_LEASE_IDLE_MS` 调整。
 
 网关把租约同步到游戏主机的 DLL。DLL 按租约校验写操作，读取局面不受租约限制。游戏启动前 DLL 尚未加载，无法阻止独立进程同时开局。详见[网关协议](protocol.md#局域网网关)。
 

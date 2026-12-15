@@ -30,6 +30,9 @@ struct Job {
   int id = 0;
   std::string op;
   ActArgs act;
+  int expected_pid = -1;
+  int expected_turn = -1;
+  std::string dialog_id;
   bool tiles = true;
   std::string lease;
   std::string client;
@@ -117,6 +120,11 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     return;
   }
   if (job->op == "act" || job->op == "end_turn") {
+    const auto guard = CheckGameTarget(job->expected_turn, job->dialog_id);
+    if (!guard.empty()) {
+      FinishJob(job, WithId(job->id, guard));
+      return;
+    }
     g_abort_on_dialog = job->op == "end_turn" || !HandlesDialogs(job->act.name);
     std::string resp = job->op == "end_turn" ? GameBeginEndTurnJson() : GameActJson(job->act);
     if (civ2::detail::g_flow)
@@ -144,7 +152,7 @@ void Pump() {
     if (GameTakeModalAbort(resp)) {
       GameCancelPending();
       g_abort_on_dialog = false;
-      FinishJob(g_running, WithId(g_running->id, resp));
+      FinishJob(g_running, WithId(g_running->id, resp.insert(1, "\"dispatched\":true,")));
     }
   }
   if (g_running && !IsDone(g_running) && GamePendingActive()) {
@@ -180,7 +188,7 @@ void Pump() {
   if (blocked_by_dialog) {
     std::string resp;
     if (!GameTakeModalAbort(resp)) resp = ErrJson("modal_open", "出现对话框");
-    FinishJob(job, WithId(job->id, resp));
+    FinishJob(job, WithId(job->id, resp.insert(1, "\"dispatched\":false,")));
     return;
   }
   g_running = job;
@@ -208,13 +216,15 @@ std::string SystemDialogReply(const Job& job, const std::string& dialog) {
   if (GameBlockedCached(err)) return err;
   if (job.op == "menu") return GameDialogDuringSysDialog(dialog);
   if (job.op == "act" && job.act.name == "respond") {
+    if (job.expected_turn >= 0)
+      return ErrJson("wrong_game", "Windows 对话框阻塞游戏线程，无法核对回合");
     if (!job.act.windows)
-      return "{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"打开的是 Windows 对话框，不是刚才那个，先用 dialog "
+      return "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"打开的是 Windows 对话框，不是刚才那个，先用 dialog "
              "看一下\",\"dialog\":" + dialog + "}";
     if (job.act.has_edit) return ErrJson("illegal", "Windows 对话框没有游戏的输入框，文件名用 file");
-    return SysDialogRespond(job.act.option, job.act.text, job.act.has_file ? &job.act.file : nullptr);
+    return SysDialogRespond(job.act.option, job.act.text, job.act.has_file ? &job.act.file : nullptr, job.dialog_id);
   }
-  return "{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框（保存或打开文件）在等回答，先 respond\","
+  return "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框（保存或打开文件）在等回答，先 respond\","
          "\"dialog\":" + dialog + "}";
 }
 
@@ -227,6 +237,8 @@ std::string FilmReply(const Job& job) {
   if (job.op == "snapshot") return GameSnapshotJson();
   if (job.op == "events") return GameEventsJson();
   if (job.op == "act" && job.act.name == "respond") {
+    const auto guard = CheckGameTarget(job.expected_turn, job.dialog_id);
+    if (!guard.empty()) return guard;
     if (job.act.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
     bool next = job.act.text.empty() ? job.act.option == 0 : job.act.text == "继续";
     if (!next) return ErrJson("illegal", "这个窗口只有「继续」");
@@ -234,7 +246,7 @@ std::string FilmReply(const Job& job) {
   }
   std::string resp;
   if (!GameTakeModalAbort(resp)) resp = ErrJson("modal_open", "奇观动画在等鼠标，用 respond 继续");
-  return resp;
+  return resp.insert(1, "\"dispatched\":false,");
 }
 
 // The advisors page holds the game thread the same way a still does.
@@ -244,12 +256,14 @@ std::string CouncilReply(const Job& job) {
   if (job.op == "snapshot") return GameSnapshotJson();
   if (job.op == "events") return GameEventsJson();
   if (job.op == "act" && job.act.name == "respond") {
+    const auto guard = CheckGameTarget(job.expected_turn, job.dialog_id);
+    if (!guard.empty()) return guard;
     if (job.act.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
     return GameClickCouncil(job.act.option, job.act.text);
   }
   std::string resp;
   if (!GameTakeModalAbort(resp)) resp = ErrJson("modal_open", "最高议会开着，用 respond 点一个按钮或取消");
-  return resp;
+  return resp.insert(1, "\"dispatched\":false,");
 }
 
 LRESULT WINAPI DispatchHook(const MSG* msg) {
@@ -453,6 +467,7 @@ class Parser {
         return false;
       }
       if (key == "op") job.op = v;
+      else if (key == "dialog_id") job.dialog_id = v;
       else if (key == "lease") job.lease = v;
       else if (key == "client") job.client = v;
       else if (key == "action") job.action = v;
@@ -509,6 +524,8 @@ class Parser {
     }
     i_ = static_cast<size_t>(end - s_.c_str());
     if (key == "id") job.id = static_cast<int>(v);
+    else if (key == "expected_pid") job.expected_pid = static_cast<int>(v);
+    else if (key == "expected_turn") job.expected_turn = static_cast<int>(v);
     else if (key == "unit") job.act.unit = static_cast<int>(v);
     else if (key == "city") job.act.city = static_cast<int>(v);
     else if (key == "x") job.act.x = static_cast<int>(v);
@@ -588,6 +605,10 @@ void ServeLoop() {
         }
         const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro";
         if (write) {
+          if (job->expected_pid != -1 && static_cast<DWORD>(job->expected_pid) != GetCurrentProcessId()) {
+            reply_now(ErrJson("wrong_game", "游戏进程已变化，请重新核对"));
+            continue;
+          }
           LeaseDecision decision = TheLease().Check(job->lease, true, tick);
           if (!decision.ok) {
             std::string body = std::string("{\"ok\":false,\"error\":\"busy\",\"reason\":") + JsonString(decision.reason) +
@@ -605,7 +626,7 @@ void ServeLoop() {
         std::string sys = SysDialogJson();
         std::string now_resp;
         if (SysDialogUnready())
-          now_resp = "{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\",\"dialog\":null}";
+          now_resp = "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\",\"dialog\":null}";
         else if (!sys.empty()) now_resp = SystemDialogReply(*job, sys);
         else if (job->act.windows) now_resp = ErrJson("no_dialog", "Windows 对话框已经关了，先用 dialog 看一下");
         else if (GameMovieOpen()) now_resp = FilmReply(*job);
@@ -675,7 +696,7 @@ void ServeLoop() {
                 if (GameTakeModalAbort(body)) {
                   GameCancelPending();
                   g_abort_on_dialog = false;
-                  FinishJob(job, WithId(job->id, body));
+                  FinishJob(job, WithId(job->id, body.insert(1, "\"dispatched\":true,")));
                   film_finished = true;
                 }
               }
@@ -695,7 +716,7 @@ void ServeLoop() {
             job->abandoned = true;
             job->done = true;
             resp = unready_hold ? WithId(job->id,
-                                        "{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\","
+                                        "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\","
                                         "\"dialog\":null}")
                  : council_hold ? WithId(job->id, CouncilReply(*job))
                  : film_hold ? WithId(job->id, FilmReply(*job))

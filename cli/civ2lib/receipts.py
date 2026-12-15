@@ -1,70 +1,249 @@
-"""Observable effects for agent actions. Never retry a game command here."""
+"""Describe what a single command actually did. Never resend a write to collect evidence."""
 
-TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city"))
+from civ2lib.pipe import fail
+
+TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
+                     "activate", "order", "produce", "rates", "revolt"))
+REFUSALS = frozenset(("illegal", "not_your_turn", "usage", "busy", "wrong_game", "stale_dialog",
+                      "no_dialog", "session_policy", "unsupported", "version_mismatch",
+                      "unsupported_limits", "not_in_game", "window_covered"))
 
 
-def observe(transact):
-    # Bound extra pipe work. An unavailable sample must not replace the
-    # original action result or make a caller believe it is safe to retry.
+def send(transact, request, connect_s):
     try:
-        state = transact({"op": "snapshot", "tiles": False, "timeout_ms": 1200}, connect_s=0.3)
-        if state.get("ok") and state.get("in_game") and type(state.get("turn")) is int:
-            return state
-    except (OSError, ValueError, AttributeError, TypeError):
+        value = transact(request, connect_s=connect_s)
+        if isinstance(value, dict) and type(value.get("ok")) is bool:
+            return value
+    except OSError:
+        return fail("not_connected", "与游戏的连接中断")
+    except (ValueError, TypeError, AttributeError):
         pass
-    return {}
+    return fail("cli_fault", "没有读到有效的游戏回执")
 
 
-def unit_at(state, index):
-    return next((u for u in state.get("units", []) if u.get("index") == index), None)
+def observe(transact, connect_s):
+    state = send(transact, {"op": "snapshot", "tiles": False, "timeout_ms": 1200}, connect_s)
+    if not state["ok"]:
+        return state
+    if not state.get("in_game") or type(state.get("turn")) is not int:
+        return fail("wrong_game", "无法核实当前对局和回合")
+    return state
 
 
-def effect(name, request, reply, before, after, advanced):
-    if reply.get("error") in ("illegal", "not_your_turn", "usage", "busy", "wrong_game"):
-        return False
-    if not reply.get("ok") and reply.get("error") != "modal_open":
-        return None
-    if name == "end-turn":
-        if advanced or reply.get("ok"):
-            return advanced
-        return None
-    if name == "close-city":
-        if before.get("city_window") and "city_window" in after and after["city_window"] is None:
-            return True
-        return None
-    if name in ("move", "goto") and type(reply.get("changed")) is bool:
-        return reply["changed"]
-    unit = unit_at(before, request.get("unit"))
-    if not unit or not after:
-        return None
-    if name == "found-city":
-        def occupied(state):
-            return any(c["x"] == unit["x"] and c["y"] == unit["y"] for c in state["cities"])
-        if "cities" in before and "cities" in after and not occupied(before) and occupied(after):
-            return True
-    else:
-        current = unit_at(after, request.get("unit"))
-        if current and current.get("id") == unit.get("id") and any(
-                current.get(k) != unit.get(k) for k in ("x", "y", "moves_left", "hp_lost")):
-            return True
+def guard(request, screen):
+    """Bind a command to the inspected process, turn and (where applicable) window."""
+    for field, actual in (("expected_pid", "game_pid"), ("expected_turn", "turn")):
+        if field in request and (type(screen.get(actual)) is not int or screen[actual] != request[field]):
+            return fail("wrong_game", "游戏进程或回合已变化，未执行操作")
+    if "dialog_id" in request and (not request["dialog_id"] or request["dialog_id"] != screen.get("dialog_id")):
+        return fail("stale_dialog", "待回答窗口已变化，未执行操作")
+    if screen.get("game_pid"):
+        request["expected_pid"] = screen["game_pid"]
+        if type(screen.get("turn")) is int:
+            request["expected_turn"] = screen["turn"]
+    if request.get("name") in ("respond", "rates", "close_city", "produce") and screen.get("dialog_id"):
+        request["dialog_id"] = screen["dialog_id"]
     return None
 
 
-def execute(name, request, connect_s, transact):
-    before = observe(transact)
-    reply = transact(request, connect_s=connect_s)
+def same_process(before, after):
+    return not before.get("game_pid") or before["game_pid"] == after.get("game_pid")
+
+
+def interaction(screen):
+    return bool(screen.get("dialog") or screen.get("tax_window") or (screen.get("city_window") or {}).get("modal"))
+
+
+def receipt(name, raw, before, after, effect, dispatched, *, acknowledgement=False, **fields):
+    """Separate the raw outcome, business effect and current interaction."""
+    start, end = before.get("turn"), after.get("turn")
+    if end is None and not after and type(raw.get("turn")) is int:
+        end = raw["turn"]
+    advanced = end > start if type(start) is int and type(end) is int else None
+    modal = raw.get("error") == "modal_open"
+    needs = interaction(after) if after else None
+    # An unregistered game lock has no safe dialog target. Do not suggest
+    # continuing just because the snapshot has three null window fields.
+    unidentified = modal and all(key in raw and raw[key] is None
+                                 for key in ("dialog", "city_window", "tax_window"))
+    if modal and (not after or "dialog" not in after or unidentified):
+        needs = True
+    applied = None if effect == "unknown" else effect in ("applied", "partial")
+    result = dict(raw, raw_ok=raw.get("ok"), raw_error=raw.get("error"),
+                  effect=effect, dispatched=dispatched, acknowledgement=acknowledgement,
+                  turn_before=start, turn_after=end, turn_advanced=advanced, action_applied=applied,
+                  requires_response=needs, pending_action=name if needs and applied is None else None)
+    for key in ("game_pid", "dialog_id", "dialog", "city_window", "tax_window"):
+        if key in after:
+            result[key] = after[key]
+    if unidentified and not result.get("dialog_id"):
+        result["unidentified_modal"] = True
+    if name == "respond" and effect == "unknown" and not after:
+        for key in ("dialog", "dialog_id", "city_window", "tax_window"):
+            result.pop(key, None)
+    if modal and applied:
+        result["ok"] = True
+        result.pop("reason", None)
+        result.pop("error", None)
+    if effect == "unknown" and result.get("ok"):
+        result.update(fail("unconfirmed", "已发出操作，尚未确认结果，请核查现场，勿重复操作"))
+    result.update(fields)
+    return result
+
+
+def blocked(name, reason, screen=None):
+    state = screen or {}
+    return receipt(name, reason, state, state, "blocked", False)
+
+
+def refused(reply):
+    return reply.get("dispatched") is False or reply.get("error") in REFUSALS
+
+
+def entity(state, collection, index):
+    return next((obj for obj in state[collection] if obj["index"] == index), None)
+
+
+def effect(name, request, reply, before, after):
+    if not after or after["turn"] < before["turn"]:
+        return "unknown"
     modal = reply.get("error") == "modal_open"
-    after = observe(transact) if reply.get("ok") or modal else {}
-    start = before.get("turn")
-    end = after.get("turn", reply.get("turn"))
-    advanced = end > start if type(end) is int and start is not None else None
+    if not reply.get("ok") and not modal and not (reply.get("error") == "illegal" and
+                                                 ("tax_rate" in reply or "options" in reply)):
+        return "unknown"
+    no_change = "unknown" if modal else "unchanged"
+    if name == "end-turn":
+        return "applied" if after["turn"] > before["turn"] else no_change
+    if name == "close-city":
+        if before["city_window"] and after["city_window"] is None:
+            return "applied"
+        return no_change if before["city_window"] == after["city_window"] else "unknown"
+    if name == "produce":
+        old = entity(before, "cities", request["city"])
+        new = entity(after, "cities", request["city"])
+        if not new or not old or new["id"] != old["id"]:
+            return "unknown"
+        if new["building"] == old["building"]:
+            return no_change
+        # List record IDs 62 and up are improvements (see BuildingOfRecord).
+        if "item_id" in request:
+            item = request["item_id"]
+            hit = new["building"] == (item if item < 62 else 62 - item)
+        else:
+            hit = new["building_name"] == request.get("item") or (
+                reply.get("changed") is True and reply.get("building") == new["building"])
+        return "applied" if hit else "unknown"
+    if name in ("rates", "revolt"):
+        old, new = before["civ"], after["civ"]
+        if name == "revolt":
+            return "applied" if old["government"] != new["government"] else no_change
+        rates = (new["tax_rate"], new["science_rate"])
+        if rates == (old["tax_rate"], old["science_rate"]):
+            if before.get("tax_window") and "tax_window" in after and after["tax_window"] is None and reply.get("ok"):
+                return "applied"  # closed the game's mandatory prompt with the current split
+            return no_change
+        return "applied" if rates == (request["tax"], request["science"]) else "partial"
+
+    index = request["unit"]
+    old = entity(before, "units", index)
+    if not old:
+        return "unknown"
+    origin = (old["x"], old["y"])
+    if name == "found-city":
+        def occupied(state):
+            return any((city["x"], city["y"]) == origin for city in state["cities"])
+        if not occupied(before) and occupied(after):
+            return "applied"
+        return "unchanged" if not modal and reply.get("changed") is False else "unknown"
+    new = entity(after, "units", index)
+    if not new:
+        return "partial" if reply.get("lost") is True and name in ("move", "goto") else "unknown"
+    if old["id"] != new["id"]:
+        return "unknown"
+    if name in ("move", "goto"):
+        # The native goto loop's changed flag only describes its final step.
+        # A changed selection alone says nothing about movement.
+        end = (new["x"], new["y"])
+        if end != origin:
+            return "applied" if end == (request["x"], request["y"]) else "partial"
+        if any(k in old and k in new and old[k] != new[k] for k in ("moves_left", "hp_lost")):
+            return "partial"
+        return no_change
+    if name == "activate":
+        if after.get("active_unit") == index:
+            if before.get("active_unit") != index or reply.get("changed") is True:
+                return "applied"
+            return no_change
+        return "unknown"
+    if name == "order":
+        if old["orders"] != new["orders"] or old["moves_left"] != new["moves_left"]:
+            return "applied"
+        if request["order"] in ("wait", "skip") and before.get("active_unit") == index and after["active_unit"] != index:
+            return "applied"
+        return no_change
+    return "unknown"
+
+
+def refusal_effect(name, request, reply, before):
+    """Final values embedded in the DLL's refusal can prove a no-op even
+    if the optional follow-up sample timed out."""
+    if name == "rates":
+        old = before.get("civ") or {}
+        if all(type(reply.get(k)) is int and type(old.get(k)) is int for k in ("tax_rate", "science_rate")):
+            return "unchanged" if all(old[k] == reply[k] for k in ("tax_rate", "science_rate")) else "partial"
+    if name == "produce" and request.get("city") == reply.get("city"):
+        old = entity(before, "cities", request["city"])
+        if old and type(reply.get("building")) is int and old.get("building") == reply["building"]:
+            return "unchanged"
+    return "unknown"
+
+
+def execute(name, request, connect_s, transact):
+    before = observe(transact, connect_s)
+    if not before["ok"]:
+        return blocked(name, before)
+    refusal = guard(request, before)
+    if refusal:
+        return blocked(name, refusal, before)
+    city = before.get("city_window") or {}
+    if (before.get("dialog") or (before.get("tax_window") and name != "rates") or
+            (city.get("modal") and name not in ("close-city", "produce"))):
+        return blocked(name, fail("modal_open", "当前有窗口等待处理，未执行操作"), before)
+
+    reply = send(transact, request, connect_s)
+    ack = reply.get("acknowledgement") is True and name == "end-turn"
+    # Some refusals occur after opening production or manipulating sliders.
+    late_refusal = reply.get("error") == "illegal" and ("tax_rate" in reply or "options" in reply)
+    if refused(reply) and not ack and not late_refusal:
+        if reply.get("error") == "modal_open":
+            return receipt(name, reply, before, reply, "blocked", False)
+        return blocked(name, reply, {} if reply.get("error") in ("wrong_game", "stale_dialog") else before)
+    sample = observe(transact, 0.3)
+    after = sample if sample["ok"] and same_process(before, sample) else {}
     try:
-        applied = effect(name, request, reply, before, after, advanced)
+        outcome = effect(name, request, reply, before, after)
+        if late_refusal and outcome == "unknown" and not sample["ok"]:
+            outcome = refusal_effect(name, request, reply, before)
     except (KeyError, TypeError, AttributeError):
-        applied = None
-    window = after.get("city_window") or {}
-    interaction = bool(after.get("dialog") or after.get("tax_window") or
-                       (isinstance(window, dict) and window.get("modal")))
-    return dict(reply, turn_before=start, turn_after=end, turn_advanced=advanced,
-                action_applied=applied, requires_response=modal or interaction,
-                pending_action=name if modal and applied is None else None)
+        outcome = "unknown"
+    if name == "end-turn" and reply.get("ok") and outcome == "unchanged":
+        ack = True
+    sent = reply.get("dispatched")
+    if ack:
+        sent = False
+    elif reply.get("ok") or reply.get("error") == "modal_open" or late_refusal:
+        sent = True
+    extra = {}
+    if name in ("move", "goto"):
+        arrived = outcome == "applied"
+        if outcome == "unchanged":
+            unit = entity(after, "units", request["unit"])
+            arrived = (unit["x"], unit["y"]) == (request["x"], request["y"])
+        extra = {"changed": None if outcome == "unknown" else outcome in ("partial", "applied"),
+                 "raw_changed": reply.get("changed"), "arrived": None if outcome == "unknown" else arrived}
+    if name in ("close-city", "rates") and request.get("dialog_id"):
+        field = "tax_window" if name == "rates" else "city_window"
+        extra["window_resolved"] = bool(before.get(field) and field in after and after[field] is None)
+    if not after:
+        extra["observation_error"] = sample.get("error", "wrong_game")
+    return receipt(name, reply, before, after, outcome, sent, acknowledgement=ack, **extra)

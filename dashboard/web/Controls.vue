@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { useLive } from "./live";
+import { useLive, type PlayResult } from "./live";
 import { useAtlas } from "./atlas";
 import { message } from "./api";
 import { formatStatus, rate } from "./model";
@@ -10,6 +10,7 @@ const a = useAtlas(),
   live = useLive(),
   drawer = ref<HTMLDialogElement>();
 const note = ref(""),
+  receiptId = ref(""),
   failed = ref(false),
   edits = ref<string[]>([]);
 const game = computed(() => live.game),
@@ -17,67 +18,116 @@ const game = computed(() => live.game),
 const liveView = computed(() => a.atLive && !a.history && !a.comparing && a.page === "map");
 const canTransfer = computed(() => !live.busy && live.connected);
 const canControl = computed(() => liveView.value && live.holding && gate.value.source === "page" && canTransfer.value);
-const canAct = computed(
-  () => canControl.value && !gate.value.recovery_required && game.value.connected && !game.value.busy
-);
+const identified = computed(() => canControl.value && !live.pendingReceipt &&
+  game.value.fresh && game.value.connected && !game.value.busy &&
+  game.value.id === live.session?.id && Boolean(game.value.instance_id) &&
+  game.value.instance_id === live.session?.instance_id);
+const canAct = computed(() => identified.value && !gate.value.recovery_required && game.value.turn != null);
+const canRespond = computed(() => identified.value && game.value.turn != null && Boolean(game.value.dialog_id)
+  && (!gate.value.recovery_required || gate.value.pending_dialog));
+const canCloseCity = computed(() => canRespond.value && !game.value.dialog && Boolean(game.value.cityWindow));
+const canSetRates = computed(() => game.value.taxWindow
+  ? canRespond.value && !game.value.dialog : canAct.value);
 const canRecover = computed(
-  () => canControl.value && gate.value.recovery_required && Boolean(live.session?.id || !live.present)
+  () => canControl.value && gate.value.recovery_required && !live.pendingReceipt && Boolean(live.session?.instance_id || !live.present)
 );
 const confirming = ref<number>();
 watch(() => gate.value.revision, () => {
   confirming.value = undefined;
   note.value = "";
+  receiptId.value = "";
 });
-const form = ref({
+const initialForm = () => ({
   unit: game.value.activeUnit != null && game.value.activeUnit >= 0 ? game.value.activeUnit : undefined,
   x: a.chosen?.x,
   y: a.chosen?.y,
   city: game.value.cities.find((c) => c.x === a.chosen?.x && c.y === a.chosen?.y)?.index,
   item: "",
-  tax: game.value.civ?.tax_rate,
-  science: game.value.civ?.science_rate,
+  tax: game.value.taxWindow?.tax_rate ?? game.value.civ?.tax_rate,
+  science: game.value.taxWindow?.science_rate ?? game.value.civ?.science_rate,
+});
+const form = ref(initialForm());
+watch([() => game.value.instance_id, () => game.value.turn, () => game.value.dialog_id], () => {
+  form.value = initialForm();
 });
 onMounted(() => {
   drawer.value!.showModal();
   void live.checkLease();
 });
 watch(
-  () => JSON.stringify([game.value.dialog?.title, game.value.dialog?.edits]),
+  () => JSON.stringify([game.value.dialog_id, game.value.dialog?.title, game.value.dialog?.edits]),
   () => {
     edits.value = [...(game.value.dialog?.edits || [])];
   },
   { immediate: true }
 );
+function describeOutcome(result: { effect?: string | null; acknowledgement?: boolean | null;
+  requires_response?: boolean | null; ok: boolean | null; reason?: string; error?: string; status?: string }) {
+  const labels: Record<string, string> = { applied: "操作已生效", partial: "操作部分生效，请核对现场",
+    unchanged: "局面未变化", blocked: "操作受阻", unknown: "效果待确认，请核对现场，勿重发命令" };
+  const effect = result.effect ?? (result.status === "unknown" ? "unknown" : undefined);
+  const detail = result.acknowledgement ? "已确认上一回合，本次未推进"
+    : effect ? labels[effect] : result.ok ? "操作完成" : result.reason || result.error || "结果待确认";
+  const blocked = effect === "blocked" && result.reason ? "，" + result.reason : "";
+  return detail + blocked + (result.requires_response ? "，请处理当前窗口" : "");
+}
+function showOutcome(result: PlayResult) {
+  failed.value = result.ok !== true || result.effect === "blocked" || result.effect === "unknown";
+  note.value = describeOutcome(result);
+  receiptId.value = result.request_id ?? "";
+}
+async function checkReceipt() {
+  try {
+    showOutcome(await live.readReceipt());
+  } catch (e) {
+    failed.value = true;
+    note.value = message(e);
+  }
+}
 async function execute(op: string, tool?: string, args?: Record<string, unknown>) {
   if (op === "recover" && !canRecover.value) return;
   const revision = confirming.value;
   confirming.value = undefined;
   failed.value = false;
   note.value = "正在执行…";
+  receiptId.value = "";
   try {
     if (op === "recover") {
       // Only the current session can be verified, never a selected replay.
       const id = live.session?.id ?? "";
-      const turn = game.value.connected && game.value.inGame && !game.value.busy ? game.value.turn ?? undefined : undefined;
-      const result = await live.play({ op, id, turn });
+      const turn = game.value.connected && game.value.fresh && game.value.inGame && !game.value.busy ? game.value.turn ?? undefined : undefined;
+      const result = await live.play({ op, id, instance_id: live.session?.instance_id, turn });
       const scene = !result.active ? "无活动局" :
         result.turn != null ? `${result.id} · T${result.turn}` :
         `${result.id} · ${result.running ? "未进入对局" : "游戏已退出"}`;
-      note.value = `已核对现场（${scene}）。请检查上次操作的实际效果，再决定下一步。`;
+      failed.value = Boolean(result.recovery_required);
+      note.value = `已核对现场（${scene}）。` + (result.recovery_required
+        ? "上次操作的效果仍未确认，写入继续暂停。" : "请检查上次操作的实际效果，再决定下一步。");
       return;
     }
-    const result = await live.play({ op, tool, args, revision });
-    note.value = result.reason || (op === "release" ? "操作权已交回" : op === "act" ? "操作完成" : "已取得操作权");
+    if (op === "act") {
+      showOutcome(await live.play({ op, tool, args, id: game.value.id,
+        instance_id: game.value.instance_id, turn: game.value.turn ?? undefined }));
+      return;
+    }
+    const result = await live.play({ op, revision });
+    note.value = result.reason || (op === "release" ? "操作权已交回" : "已取得操作权");
   } catch (e) {
     failed.value = true;
     note.value = message(e);
   }
 }
 function act(tool: string, args: Record<string, unknown> = {}) {
-  if (canAct.value) void execute("act", tool, args);
+  if (tool === "close-city" && canCloseCity.value)
+    void execute("act", tool, { dialog_id: game.value.dialog_id });
+  else if (tool === "rates" && canSetRates.value)
+    void execute("act", tool, { ...args, dialog_id: game.value.taxWindow ? game.value.dialog_id : undefined });
+  else if (tool !== "close-city" && tool !== "rates" && canAct.value) void execute("act", tool, args);
 }
 function respond(text?: string, index?: number) {
-  act("respond", {
+  if (!canRespond.value) return;
+  void execute("act", "respond", {
+    dialog_id: game.value.dialog_id,
     ...(text ? { text } : { option: index }),
     ...(edits.value.some((value, i) => value !== game.value.dialog?.edits?.[i]) ? { edit: edits.value } : {}),
   });
@@ -104,7 +154,7 @@ function respond(text?: string, index?: number) {
                 ? "对局中 · T" + game.turn
                 : game.connected
                   ? "已连接 · 未进入对局"
-                  : "未连接"
+                  : game.reason || "未连接"
           }}
         </dd>
         <dt v-if="live.session">会话</dt>
@@ -116,12 +166,17 @@ function respond(text?: string, index?: number) {
         <dt v-if="gate.last">最近操作</dt>
         <dd v-if="gate.last">
           {{ gate.last.source === "mcp" ? "MCP · " + gate.last.client : "手动" }} ·
-          {{ gate.last.command }} · {{ gate.last.ok ? "完成" : gate.last.reason || "失败" }}
+          {{ gate.last.command }} · {{ describeOutcome(gate.last) }}
         </dd>
       </dl>
-      <section v-if="gate.recovery_required" class="box">
+      <section v-if="live.pendingReceipt && !live.pending" class="box">
+        <p>上次操作的回包尚未确认，请勿重复操作。</p>
+        <p class="hint">操作编号　{{ live.pendingReceipt }}</p>
+        <button class="secondary wide" :disabled="!live.connected" @click="checkReceipt">查询原操作回执</button>
+      </section>
+      <section v-if="gate.recovery_required || (live.pendingReceipt && !live.pending)" class="box">
         <h3 class="bad" role="alert">写入已暂停</h3>
-        <p>上次操作的结果不确定。核对通过后可继续操作，系统不会重发上次命令。</p>
+        <p>请先确认上次操作的实际效果。核对现场不会重发命令。</p>
         <p v-if="live.session?.id">当前局号　{{ live.session.id }}</p>
         <p v-else-if="live.present">尚未取得活动局号，请等待现场更新。</p>
         <p v-else>当前未显示活动局，请确认游戏已退出。</p>
@@ -131,6 +186,7 @@ function respond(text?: string, index?: number) {
         <p v-else-if="!live.holding" class="hint">当前操作权持有人可以核对现场。</p>
       </section>
       <p role="status" v-if="note" :class="['feedback', { bad: failed }]">{{ note }}</p>
+      <p class="hint" v-if="receiptId">操作编号　{{ receiptId }}</p>
       <template v-if="live.holding">
         <p class="hint">手动操作结束后请交回操作权。MCP 客户端需要重新领取操作权并核对局面。</p>
         <button class="secondary wide" :disabled="!canTransfer" @click="execute('release')">交回操作权</button>
@@ -162,6 +218,7 @@ function respond(text?: string, index?: number) {
         </section>
         <p v-if="game.cityWindow">
           城市窗口　{{ game.cityWindow.name }}{{ game.cityWindow.modal ? " · 等待关闭" : "" }}
+          <button class="secondary" :disabled="!canCloseCity" @click="act('close-city')">关闭城市窗口</button>
         </p>
         <p v-if="game.taxWindow">
           税率窗口　税收 {{ rate(game.taxWindow.tax_rate) }} · 科研 {{ rate(game.taxWindow.science_rate) }} · 奢侈
@@ -177,7 +234,7 @@ function respond(text?: string, index?: number) {
             >输入框 {{ i + 1 }}
             <input
               v-model="edits[i]"
-              :disabled="!canAct"
+              :disabled="!canRespond"
               autocomplete="off"
               :aria-label="'对话框输入 ' + (i + 1)"
             />
@@ -186,7 +243,7 @@ function respond(text?: string, index?: number) {
             <button
               v-for="o in game.dialog.options"
               :key="o.index"
-              :disabled="!canAct || o.disabled"
+              :disabled="!canRespond || o.disabled"
               class="secondary"
               :aria-pressed="o.index != null && o.index === game.dialog.selected"
               @click="respond(o.text, o.index)"
@@ -197,7 +254,7 @@ function respond(text?: string, index?: number) {
               v-for="text in game.dialog.buttons"
               :key="text"
               class="primary"
-              :disabled="!canAct"
+              :disabled="!canRespond"
               @click="respond(text)"
             >
               {{ text }}
@@ -222,6 +279,8 @@ function respond(text?: string, index?: number) {
               <label>生产项目<input v-model.trim="form.item" required /></label>
               <button class="secondary">改产</button>
             </form>
+          </fieldset>
+          <fieldset :disabled="!canSetRates || !game.inGame">
             <form class="step" @submit.prevent="act('rates', { tax: form.tax, science: form.science })">
               <label>税收 0–10<input type="number" min="0" max="10" v-model.number="form.tax" required /></label>
               <label

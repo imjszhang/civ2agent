@@ -2,7 +2,7 @@ import type { GameView } from "../src/types";
 import { emptyGame, type Book, type Index, type Row } from "./model";
 import { strategyTurn } from "./strategy";
 
-export async function api<T>(url: string, data?: unknown) {
+export async function api<T>(url: string, data?: unknown, keepOutcome = false) {
   const zip = data instanceof File;
   const response = await fetch(
     url,
@@ -16,7 +16,7 @@ export async function api<T>(url: string, data?: unknown) {
   );
   if (response.status === 401) throw new Error("登录已失效，请刷新页面");
   const result = await response.json();
-  if (!response.ok || !result.ok) throw new Error(result.reason || result.error || "读取失败");
+  if (!response.ok || (!keepOutcome && !result.ok)) throw new Error(result.reason || result.error || "读取失败");
   return result as T;
 }
 export const message = (e: unknown) => (e instanceof Error ? e.message : "无法连接观察页");

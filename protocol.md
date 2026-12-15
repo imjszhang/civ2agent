@@ -1,6 +1,6 @@
 # civ2agent 命令行接口
 
-日期：2026-12-12，协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
+2026-12-15 更新，管道协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
 
 agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent` 和它通信。agent 只调用命令行，不读进程内存，也不直接连管道。
 
@@ -32,13 +32,21 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 - 先运行 `wait-ready`。它会检查游戏里的 DLL 和命令行是不是同一个协议版本，不是就返回 `protocol_mismatch`。
 - 旧的命令名（`hello`、`snapshot`、`menu`、`act ...`）返回 `usage`，并说明新名字。
 
+### 操作前核对现场
+
+从当前会话读取局号和 `instance_id`，从 `state` 读取回合，向动作命令传入 `--expected-id`、`--expected-instance` 和 `--expected-turn`。网关调用 CLI 时分别使用 `CIV2_EXPECTED_ID`、`CIV2_EXPECTED_INSTANCE`、`CIV2_EXPECTED_TURN`。同时提供旗标和环境变量时，值必须相同。日志只记录格式有效的 `CIV2_REQUEST_ID` 作为关联编号，记录局号、运行实例和动作回执。
+
+CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_turn` 传入 `expected_pid` 和适用的 `expected_turn`。DLL 在派发前核对 PID，进入游戏线程时再核对回合和指定的窗口。窗口已经变化会拒绝执行。恢复核查用 `state` 和 `dialog`，不要调用会清空队列的 `events`。
+
+本机旧脚本仍可省略这些旗标。省略时无法保证读到的是原局、原实例或原回合。协议 4 早期 DLL 没有 `game_pid` 和 `dialog_id`，受保护请求缺少必要证据时会拒绝。请在 Windows 重新构建并注入新版 DLL。
+
 ## 命令
 
 查看，不改变游戏：
 
-- `status`：`protocol`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window`、`lease`。`lease` 为 `null`，或 `{"client","idle_s"}`（当前持有者和已经空闲的秒数）。
-- `state`：当前局面，见「局面」。`--only 部分,部分` 只返回这几部分（`civ`、`units`、`foreign_units`、`cities`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice`、`dialog`），`turn`、`year` 等总是返回；`tiles` 很大，不看地形时不要取。`--out 文件` 另存一份。观察页直连管道时可以在 `snapshot` 上带 `"tiles": false`，这时 `tiles` 是空数组，调用方留着自己已有的地图。
-- `dialog`：`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，见「对话框」；没有对话框时为 `null`。主菜单和开局设置也是对话框。
+- `status`：`protocol`、`game_pid`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window`、`lease`。`lease` 为 `null`，或 `{"client","idle_s"}`（当前持有者和已经空闲的秒数）。
+- `state`：当前局面，见「局面」。`--only 部分,部分` 只返回这几部分（`civ`、`units`、`foreign_units`、`cities`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice`、`dialog`），`game_pid`、`dialog_id`、`turn`、`year` 等总是返回；`tiles` 很大，不看地形时不要取。`--out 文件` 另存一份。观察页直连管道时可以在 `snapshot` 上带 `"tiles": false`，这时 `tiles` 是空数组，调用方留着自己已有的地图。
+- `dialog` 返回 `game_pid`、`dialog_id`、`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，在对局内还返回 `turn`。主菜单和开局设置也是对话框。Windows 文件框阻塞游戏线程时无法读取回合。
 - `events`：取走并清空上次以来的事件，见「事件」。
 
 操作，每个对应玩家的一次操作：
@@ -64,7 +72,7 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
   - 窗口没有取消：确定、回车和 Esc 都保留窗口里的比例。游戏开局的前几个回合，确定会写一次 CIV2.DAT。
   - 游戏自己打开税率窗口时（换政体后比例超限），`tax_window` 不为 null，其他操作返回 `modal_open`；用 `rates` 设好并确定，游戏接着往下走。
 - `revolt`：发动革命，点「王国」菜单的「革命」。菜单是灰的（无政府，或现在不能革命）返回 `illegal`。确认框不代答，返回 `modal_open`，用 `respond` 选。之后的无政府和「选择政府型态」仍是对话框。
-- `end-turn`，可加 `--timeout-ms MS`（默认 120000）：结束回合，等到再次轮到玩家。中途出现对话框时返回 `modal_open`，带 `turn` 和 `turn_ended`。`turn_ended` 为 false 时回合还没结束，处理对话框后先查当前回合和剩余目标。仍需推进时再调用 `end-turn`。关掉回合间的消息后再发的这一次，如果回合已经增加，就返回这一回合，不再结束它。`turn_ended` 为 true 时已经是新回合，回答后直接操作。
+- `end-turn` 可加 `--timeout-ms MS`（默认 120000）。中途弹窗时，`turn_ended` 反映遇到弹窗时的进度。处理窗口后核对最新回合。以 `turn_before` 和 `turn_after` 的差值统计实际推进。若 `acknowledgement=true`，这次调用只确认之前的推进。每次准备结束回合前重新核对目标回合，切勿循环调用到 `ok=true`。
 
 - `save-game --file 路径`，可加 `--overwrite`：存档。点「游戏」菜单的「储存游戏」，在 Windows 文件对话框里填文件名（绝对路径，扩展名 .SAV），按保存，再关掉游戏的「存档完毕!」，等到这张消息不在了才返回。成功时返回 `file`、`bytes`。文件已存在时不加 `--overwrite` 就返回 `illegal`；加了，Windows 问是否替换时回答「是」。
 - `load-game --file 路径`：读档。对局中点「游戏」菜单的「载入游戏」，在主菜单选「读取进度」；填文件名，按打开，再关掉游戏的读档消息（标题「困难程度: ...」）。成功时返回 `turn`、`year`、`civ`、`leader`。
@@ -78,7 +86,7 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 - `wait-ready`，可加 `--in-game`、`--wait-s S`（默认 60）：等游戏启动、civ2agent 就绪；加 `--in-game` 时还要等到进入对局。
 - `skip-intro`，可加 `--timeout-ms MS`（默认 60000）：跳过开场动画，直到主菜单出现。已经在主菜单或对局里时直接返回，`skipped` 为 false。
 
-有对话框时发出的其他操作立即返回 `modal_open` 和 `dialog`，不会执行，也不会替你回答。先用 `respond` 回答。
+请求之前已有弹窗时，受阻动作会返回 `effect=blocked`、`dispatched=false` 和 `error=modal_open`。若执行动作后弹出下一窗口，先检查 `effect` 和 `requires_response`，已生效的动作不能因为后续弹窗而再次执行。
 
 游戏有时自己打开城市窗口，并停下来等它关上（建城、攻下城市、回合结束时的报告）。这时 `city_window.modal` 为 true，除 `produce`（只能是这座城市）和 `close-city` 外的操作都返回 `modal_open`，带 `city_window`。和玩家一样，改完生产或看完后 `close-city`，游戏接着往下走。税率窗口同理，见 `rates`。
 
@@ -108,6 +116,10 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 ## 对话框
 
+`dialog` 和 `state` 的顶层 `dialog_id` 标识当前可见窗口及其内容。城市窗口和税率窗口也有编号。没有可识别窗口时为 `null`。标题相同的连续弹窗可以有不同编号，选中行、按钮可用状态或窗口内容改变也会使旧编号失效。不要自行拼接或持久复用编号。
+
+`respond`、`close-city`、`produce`、`rates` 可通过 `--dialog-id` 指明目标。回答对话框前先读一次 `dialog`，把本次 `dialog_id` 与选项一起传回。旧脚本不传编号时 CLI 只能绑定自己临发前看到的窗口，无法检查调用者之前看到的窗口。先选科技再确认时，需要读取最新编号。系统文件框由存读档流程处理，使用窗口编号和 PID 保护，阻塞期间不接受带回合约束的应答。
+
 `dialog` 命令、`state` 的 `dialog`、`modal_open` 响应和 `dialog` 事件用同一种对象：
 
 - `title`、`text`：标题和正文。
@@ -123,7 +135,7 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 `via` 为 `mouse` 的对话框，控件不接受投递的鼠标消息。DLL 返回屏幕坐标，由 `civ2ctl.py` 把游戏窗口切到前台，用真实鼠标点击，期间不要动鼠标。要点的位置被别的窗口挡住时返回 `window_covered`，不点击。
 
-`respond` 回答后最多等 2 秒，响应里另有 `via`（`game`、`keys`、`mouse` 或 `windows`）、`changed`（对话框是否已关闭或换成了别的，false 表示没生效）和 `dialog`（之后的对话框，没有则为 `null`）。
+`respond` 先验证窗口，再发出一次应答。收到响应后通常等待最多 2 秒观察变化，窗口刚消失时会再等约 0.4 秒检查连续弹窗。响应中的 `via` 可为 `game`、`keys`、`mouse` 或 `windows`。仅当后读成功时才报告 `changed` 和后续 `dialog`。选中研究行属于部分生效，即使选的就是默认行，仍需单独确认。前读失败或编号不匹配时不发送应答，后读失败时 `changed=null`，请重新观察。
 
 ### Windows 对话框
 
@@ -158,11 +170,13 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 - `not_in_game`：还在主菜单，或地图尚未建立
 - `not_your_turn`：现在不是玩家行动的时候
 - `illegal`：界面上不能这样做（单位、坐标、选项、比例不合法，菜单项是灰的）
-- `modal_open`：有对话框，带 `dialog`。先 `respond`
+- `modal_open` 表示窗口等待处理。查看 `effect`、`dialog`、`city_window` 与 `tax_window` 选择后续命令。若 `unidentified_modal=true` 且没有可识别窗口，先停止写入并核查现场。
+- `stale_dialog` 表示指定的窗口已变化，未向新窗口发送应答。
+- `unconfirmed` 表示已收到应答，但后置证据不足，禁止自动重发。
 - `no_dialog`：没有可回答的对话框
 - `window_covered`：要点的位置被别的窗口挡住，没有点击
 - `session_policy`：游戏局进行中，这件事由 `civ2session.py` 负责（读档、离开游戏、存到别处）；或这局已经开始，游戏却在主菜单或开局对话框上，`respond` 拒绝回答
-- `wrong_game`：`checkpoint` 时游戏里的不是这一局（文明、领袖、玩家、难度对不上，或回合比这局记下的早），没有存盘
+- `wrong_game` 表示预期局号、运行实例、进程、回合或对局身份与现场不符，禁止继续操作。
 - `game_over`：这局的游戏已经离开对局回到主菜单（多半是文明被消灭），局已标成 `ended`，带 `end`
 - `forbidden`：观察页拒绝了请求（HTTP 403），见「局域网网关」
 - `game_fault`：游戏内部函数调用异常，游戏进程仍在
@@ -208,12 +222,15 @@ python civ2agent\cli\civ2session.py guides
 ```
 
 - `new --spec`：建目录，备份用户的文件，启动游戏，按 spec 回答开局对话框，进入第一回合。游戏开局时的消息（「在一开始」、初学者指导）按确定，内容记进 `session.json` 的 `setup`；第一个要做选择的对话框（如研究项）留给 agent，返回 `dialog`。spec 没写到、又要做选择的开局对话框返回 `modal_open`：用 `civ2ctl.py respond` 回答，再运行 `setup 目录` 接着开局。
-- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同一回合再运行什么也不存），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。`.SAV` 只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
+- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同回合的存盘点保留首份），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。`.SAV` 只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
 - 局结束：`session.json` 记下游戏进程号 `game_pid`。这局已经开始后，同一个游戏进程不在对局里（回到主菜单）时，`checkpoint` 和 `context` 把局标成 `ended`，在 `end` 里记时间、回合、年份和原因，`checkpoint` 返回 `game_over`。进程号不同或认不出（游戏重开过）时只返回 `not_in_game`，不改状态。已经 `ended` 的局，`checkpoint` 和 `resume` 都拒绝，`close` 保留 `ended`。
 - `respond`：这局已经开始（有身份、状态不是 `setup`、`starting`、`failed`），而游戏不在对局里时返回 `session_policy`，不回答主菜单和开局对话框，避免在别的局上点下去。开局阶段的 `respond` 照常。
-- `resume 目录`：启动游戏（已在运行且就是这局时直接接上），读这局最新的存档，核对文明、领袖是这一局。
+- `resume 目录`：启动游戏（已在运行且就是这局时直接接上），只读 session.json 中的 latest_save。核对已登记的长度、哈希、存档回合、读入后的文明及领袖。损坏或缺失时保留现场，不回退到旧档。重新启动或重载产生新的 instance_id，连接到已经核实的同一进程则保留原值。
 - `--guide` 选择资料库攻略。开局时复制，续玩时可显式更换。
-- `close`：存盘点，离开并退出游戏，恢复用户的文件，解锁。`--status ended` 表示这局已经结束。调用方可使用 `--expected-dir DIR` 核对当前锁的目录。目录不符、收尾时锁已更换或无法核实运行中的游戏时，拒绝继续收尾。`close` 的 `ok: true` 可以带 `warning`，表示本回合没有存上。
+- `close`：存盘点，离开并退出游戏，恢复用户的文件，解锁。`--status ended` 表示这局已经结束。调用方可使用 `--expected-dir DIR` 核对当前锁的目录。目录不符、收尾时锁已更换或无法核实运行中的游戏时，拒绝继续收尾。存盘或校验失败时保留现场和锁。
+- 同回合操作后暂停时保留回合开始的 `T####.SAV` 和快照。局面进度有变化时另存 `P####.SAV`，再次变化可带唯一后缀。已读回的 MGE 开局档提供本局地图及基础长度参考，扣除城市和单位表后发现短写即停。存档内容的所有后续校验使用写入时记录的 SHA-256 和长度。
+- `checkpoint` 和 `close` 支持 `--expected-id`、`--expected-instance`、`--expected-turn`。网关调用时三项必填。直接运行旧版本地命令时可以省略预期上下文，无法获得同等的迟到请求保护。检查 `saved`、`exited`、`restored`、`unlocked` 和 `files.verified`。保留进程的 `--keep-running` 只存盘，保留活动锁和当前备份。
+- `recover-exited --expected-id ID --expected-instance INSTANCE` 仅用于已授权的本局。确认游戏及启动器已退出、管道断开、锁与实例匹配、备份清单及源文件通过校验后才恢复。写回再核对，全部完成后解锁。重复恢复已解锁的同一实例返回 `already_recovered`。只承诺最后验证过的进度。
 - `status`、`list`：一局的 `session.json`、最近几回合和游戏状态；所有局的概要。
 
 目录里：
@@ -223,7 +240,7 @@ python civ2agent\cli\civ2session.py guides
 - `agent/`：agent 的工作目录。`notes.md` 是 agent 的长期笔记；`strategy.md` 由 agent 每回合自己写，末尾有「法则核对」，`checkpoint` 按首行的「第 N 回合」或 `TN`把上一份抄进 `agent/strategy/T####.md`（同一回合已有归档则不覆盖）；`playbook.md`、`brief.md`、`context.md` 由 context 生成，`guide.md` 在选择攻略时复制。`rule.md` 在开局时从选中的法则抄入，默认是 `basic`。这一局里改过的法则留在 `agent/rules/v####.md`，下一段不会把 `rule.md` 盖回模板。`--rule none` 不用法则。
 - `log.jsonl`：这局里每次 `civ2ctl.py`、`civ2session.py` 调用的请求和响应（`state` 只记概要）。`turns.jsonl`：每回合一行。`runs.jsonl`、`runs/`：每段 agent 运行的结果和记录。`runs.jsonl` 的 `rule_hash` 是该段启动时 `agent/rule.md` 的 SHA-256，未启用时为 `null`。替换前的法则摘要记在 `agent/rules/log.jsonl` 的 `hash`。老记录可缺少这两个字段。
 - `saves/`：只放 .SAV，包括游戏自己的自动存档。游戏读档时会把存档所在目录当作覆盖目录（那里有 GAME.TXT 就用它），所以这里不能放别的。
-- `backup/`：开局前用户的文件和 `manifest.json`（SHA-256）。
+- `backup/`：每个实例在独立子目录中保存原件。当前实例的 manifest.json 包含安装路径和逐文件哈希，清单哈希写入 session.json。
 
 开局设置 `spec.json`，没写的键用游戏的默认值：
 
@@ -270,14 +287,16 @@ npm start
 
 `GET /events` 通过 SSE 推送现场信息。初始 `snapshot.gateway` 和后续 `gateway` 事件包含操作权来源 `source`（`mcp`、`page` 或无人持有时的 `null`）、持有者名称 `holder`、操作权版本号 `revision` 和执行中的命令 `command`。最近一次操作的来源和名称保存在 `last.source` 和 `last.client`，不会随操作权转移而改变。每次换发或交回租约，版本号都会变化。来源由网关按入口确定。客户端自填的名字和磁盘上的 Agent 分段记录都不能用来判断当前操作权。单独的 `revision` 事件通知浏览器按对局编号刷新存盘与策略。
 
-`GET /play` 的 `holding` 表示浏览器的租约 cookie 是否仍持有页面操作权。`POST /play` 只接受以下五种 `op`。页面上的领取和接管成功时，网关设置新的租约 cookie。也可以在请求体中传 `lease`，优先于 cookie。
+`snapshot.game` 和后续 `game` 事件带局号 `id`、运行实例 `instance_id`、游戏进程 `process_id`、画面版本 `state_version` 和窗口编号 `dialog_id`。画面版本只用于同一网关进程内比较，独立于操作权版本。写入、切局、换进程和读档都会使旧读失效。已确认关局退出时立刻清空画面并报告 `running=false`。无法确认进程时为 `null`。若 `busy=true` 或 `fresh=false`，旧画面只能作参考。
+
+`GET /play` 的 `holding` 表示浏览器的租约 cookie 是否仍持有页面操作权。传 `?request_id=…` 时还可核对原操作的 `requested_write`。观察页在派发前将编号存入当前标签页的 sessionStorage，回包丢失时按原编号只读查询，刷新后仍可手动查询。`POST /play` 只接受以下五种 `op`。页面上的领取和接管成功时，网关设置新的租约 cookie。也可以在请求体中传 `lease`，优先于 cookie。
 
 | `op` | 行为 |
 | --- | --- |
 | `claim` | 无人持有时领取操作权。续领需要原页面租约，同名不能代领。 |
 | `takeover` | 确认接管时发送看到的操作权版本号，例如 `{"op":"takeover","revision":3}`。没有持有者或版本已变化时返回 `changed`，有命令在执行时返回 `busy`。成功时原租约立即失效，网关向页面发放新租约。 |
-| `act` | 持页面租约调用一次 `tool`，参数放在 `args`，可在外层附 `request_id`。仅支持 `respond`、`end-turn`、`checkpoint`、`move`、`produce` 和 `rates`。 |
-| `recover` | 持页面租约核对现场，传入预期的 `id` 和可选 `turn`，语义同下面的 `recover_game`。 |
+| `act` | 持页面租约调用一次 `tool`。外层须带 `request_id`、`id`、`instance_id` 和 `turn`，操作参数放在 `args`，应答须带 `args.dialog_id`。支持 `respond`、`close-city`、`end-turn`、`checkpoint`、`move`、`produce` 和 `rates`。 |
+| `recover` | 持页面租约核对现场，传入预期的 `id`、活动局的 `instance_id` 和可选 `turn`，语义同下面的 `recover_game`。 |
 | `release` | 交回本页面的租约。成功时清除租约 cookie。 |
 
 观察页显示写入暂停时，持有人先确认当前局号，再点「核对现场并解除暂停」。核对失败时仍可交回操作权。接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
@@ -286,17 +305,19 @@ npm start
 
 ### MCP 客户端
 
-1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。租约有效期内，同一 MCP 名称再次领取会得到原租约。
-2. 携带 `lease` 调用 `start_game` 或 `resume_game`。循环读取局面，由客户端决定并发出每条操作，在每回合开始、没有对话框和城市窗口时调用 `checkpoint`。
-3. 暂停或结束时调用 `close_game`，随后用 `release` 交回租约。只移交现场时直接 `release`。MCP 可以用 `lease` 或持有者的 `client` 名称交回 MCP 租约。
+1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。续领和交回都要提交手里的租约，同名客户端无法取得或释放已有租约。
+2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。每回合开始、没有对话框和城市窗口时调用 `checkpoint`。
+3. 暂停或结束时调用 `close_game`，核对存盘、进程、文件和活动锁的结果，随后用 `release` 交回租约。只移交现场时直接 `release`。
 
 网关一次只执行一条变更。执行期间第二条变更、交回和接管都立即返回 `busy`，不会排队。其他调用方领取已有租约时返回 `busy`、`holder` 和 `source`，不返回租约号。页面和 MCP 的租约不能互用，来源或租约号不匹配的写入返回 `illegal`。游戏断线不会转移操作权。没有命令在执行时，租约空闲满 10 分钟后自动失效（`GATE_LEASE_IDLE_MS`）。交回或到期只影响操作权，游戏局的 `.active` 锁仍由 Python 管理。
 
 #### 断线和写入结果核对
 
-MCP 的游戏、存盘和笔记等写入可以附加全局唯一的 `request_id`，由 1 至 96 个 ASCII 字母、数字或 `._:-` 组成。编号会出现在只读回执里，不要包含密钥或私有内容。网关在执行前登记，当前请求及最近 512 个带编号的已结束请求不能重用编号。重复提交会返回 `duplicate_request`，过期租约先返回 `illegal`。领取、释放和核对现场不使用此编号。网关重启、淘汰旧记录或未传编号时无法保证去重。
+MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1 至 96 个 ASCII 字母、数字或 `._:-` 组成。编号会出现在只读回执里，不要包含密钥或私有内容。领取、释放和核对现场不使用此编号。旧客户端应先刷新工具表，缺少必要标识的写入会被拒绝。
 
-`read_game` 返回 `revision`、`current_write`、`last_write` 和 `recovery_required`，传入 `request_id` 还返回 `requested_write`。摘要含编号、操作名、来源、状态、ok、错误码和可用的回合变化与动作效果，不包含命令正文或租约。接收响应失败时按编号查询，禁止自动重放。
+网关在派发前将编号、来源、命令、目标局、运行实例和参数摘要登记到 `games/.operations/`。相同编号与参数返回 `duplicate_request`，同号异参或换局返回 `request_conflict`。失效租约优先返回 `illegal`。已登记编号跨网关重启保留，登记后尚未准备派发的请求标为 interrupted，编号继续保留。进入派发阶段且没有结果的操作按未决处理。另在 games/.operations.index 追加每个编号的 SHA-256。登记失败、缺项或历史损坏时暂停写入。备份或迁移时连同 games 一起保存两者。若二者被同时清空，无法区分历史丢失和首次运行。
+
+`read_game` 返回 `revision`、`state_version`、`fresh`、`running`、`game_pid`、`current_write`、`last_write`、`unresolved`、`pending_dialog` 和 `recovery_required`，传入 `request_id` 还返回 `requested_write`。摘要含编号、操作名、来源、状态、ok、错误码和可用的回合变化与动作效果，不包含命令正文或租约。接收响应失败时按编号查询，不自动重发或换号重放。
 
 | 查询结果 | 客户端处理 |
 |---|---|
@@ -305,36 +326,41 @@ MCP 的游戏、存盘和笔记等写入可以附加全局唯一的 `request_id`
 | `unknown` | 结果不确定。网关暂时拒绝后续操作并返回 `recovery_required`，换租约也不能跳过核对。 |
 | `null` | 没有可用记录，不能据此推断命令未执行。 |
 
-当前持有人调用 `recover_game(lease,id,turn?)` 时网关独占写入通道，读取活动目录及实际游戏状态。已在局内时比对已记录的文明、领袖、玩家、难度及回合下界。传入 turn 时还须等于现场回合。成功返回活动局标记、进程状态、回合、年份、文明、城市、单位、对话框和窗口信息及上一条写入摘要，不消费事件，不执行之前的动作。若活动局未进入地图，检查 dialog 和进程状态。内部 `civ2session.py status --recovery` 只读核对锁与进程。断管后只有系统进程表确认游戏与启动器都已退出，才能按已退出处理。此时若仍有锁，传入对应 id 并省略 turn，核对成功后另行调用 close_game 收尾。无锁且确认已退出时只接受空 id 和省略 turn。对局不符或核对失败保留写入暂停。成功解除暂停后仍需客户端判断原命令效果，未能确认时停下。
+持有人调用 `recover_game(lease,id,instance_id,turn?,resolve_request_id?)` 时网关独占写入通道，核对活动锁、实例、进程和现场。进入地图后比对文明、领袖、玩家、难度和回合下界。传入 turn 时须等于现场回合。成功返回活动局标记、进程状态、实时局面、窗口信息和上一条写入摘要，不消费事件，也不执行原命令。未进入地图时核对 dialog 和进程。只在已确认无锁且已退出时用空 id 并省略 instance_id 与 turn。
+
+开局、续局、存盘、笔记、策略或导入中断时，可将原编号作为 resolve_request_id 传入。只有对应的命令记录与当前实例及现场一致，或对应文件校验通过，才可解除该项暂停。回答无关窗口或推进回合不能证明已经存盘。resolved 为真表示未决限制已解除，原始结果仍保留供核查。
+
+`ok=true` 只表明本次核对完成，另查 `recovery_required` 与 `unresolved`。核对没有确认原操作的效果时仍须暂停。暂停期间可只读或交回操作权。若 `pending_dialog=true`，可传当前 `dialog_id` 处理同一实例必须应答的窗口，限 `respond`、`close-city` 和 `rates`。仍有活动锁且已确认游戏与启动器退出时，核对原局 id、instance_id 并省略 turn，再按授权调用 `recover_exited`。断管本身不能证明退出。
 
 交接使用 `get_context(id, compact=true)` 获取当前身份、存盘回合、笔记和策略，省略 brief、guide、rule 三段长文。默认调用仍返回完整内容。另读 `read_record` 的 notes 和指定回合 strategy，再用 dialog、state 核对实际现场。不要沿用旧租约或先前缓存的单位编号。
 
 管理工具：
 
 - `list_games`、`game_status`、`read_game`、`read_record`、`pack_game`：不需要租约。`read_game` 是观察页内存里的局面（连接、回合、年份、文明、对话框、城市窗口、税率窗口），同时返回当前操作权的 `source` 和 `holder`，不连管道。`read_record` 读一局目录里的复盘材料，不连游戏。`part` 为 `index`（目录和各段摘要）、`turns`（每回合一行）、`notes`、`strategy`（当前或某一回合）、`snapshot`（某一回合的快照）、`runs`、`run`（一段的 `result.json`）、`log`（命令摘要）、`brief`、`rule`。存档只列名字。`log` 每次最多 100 行，不带完整局面。`pack_game` 返回下载路径。`GET /record?id=<id>&part=index|turns|notes|strategy|snapshot|brief|rule` 为网页提供只读切片。`index` 返回回合数、快照与策略文件名、法则版本和分段摘要，不读取命令日志。`turns` 支持 `offset` 和 `limit`，每页最多 200 行。网页的 `index` 还返回 `turnPageSize` 和各页摘要 `turnPages`，同一局里摘要相同的页可以复用。`snapshot` 要带 `turn`，自动解压并核对回合。旧局只有稀疏快照时，页面使用所选回合之前最近的地图并标明来源。`strategy` 可选 `turn`，`rule` 可选 `version`。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个格式的包，请求体就是 zip，`Content-Type` 为 `application/zip`。两条都要和页面一样登录。包是这一局的目录，不含 `backup/`。已经存在的局，以及正在进行的局，拒绝覆盖。`game_status`、`read_record`、`pack_game` 和 `resume_game` 的 `id` 只能是 `games/` 下的一层目录名。
-- `start_game`：`lease` 和 `spec`（对象，键与上面的 spec.json 相同），可选 `title`、`request`、`id`。交给 `civ2session.py new --spec`，可能要数分钟，开始时发一条进度「正在开局」。
-- `resume_game` 需要 `lease` 和 `id`。它接入同局现场或读取最近存档。客户端自行管理 Agent 的会话上下文。
-- `checkpoint` 和 `close_game` 都需要 `lease`。`close_game` 的 `status` 为 `paused` 或 `ended`，可选 `keep_running`。
+- `start_game` 传 `lease`、`request_id` 和 `spec`（对象，键与上面的 spec.json 相同），可选 `title`、`request`、`id`。交给 `civ2session.py new --spec`，可能要数分钟，开始时发一条进度「正在开局」。
+- `resume_game` 需要 `lease`、`request_id` 和 `id`。它接入同局现场或读取最近存档。客户端自行管理 Agent 的会话上下文。
+- `checkpoint` 和 `close_game` 都需要 `lease`、`request_id`、`id`、`instance_id`、`turn`。`close_game` 的 `status` 为 `paused` 或 `ended`，可选 `keep_running`。分别核对 `saved`、`exited`、`restored`、`unlocked` 和 `latest_save`。保留进程时仍持有活动锁。
+- `recover_exited` 传 `lease`、`request_id`、`id`、`instance_id`。仅在确认进程退出且备份与本局匹配后恢复文件，核实恢复结果再解锁，不承诺最后一次有效存盘之后的进度。
 
 代打工具来自 `civ2ctl.py tools`，启动网关时注册：
 
 - `status`、`state`、`dialog` 不需要租约。有命令正在改局面时不另发命令，返回 `busy` 和上一份快照。`state` 的 `tiles` 很大，说明与命令行相同。
-- `events` 以及 `respond`、`activate`、`move`、`goto`、`order`、`found-city`、`produce`、`close-city`、`rates`、`end-turn` 需要租约。
+- `events` 以及 `respond`、`activate`、`move`、`goto`、`order`、`found-city`、`produce`、`close-city`、`rates`、`revolt`、`end-turn` 需要 `lease`、`request_id`、预期的 `id`、`instance_id`、`turn`。`respond` 还要传 `dialog` 获取的 `dialog_id`。
 - `respond` 的部分对话框会移动运行网关的这台机器的鼠标。操作期间游戏窗口留在屏幕上，不要动鼠标。
 
 不在 MCP 里：`save-game`、`load-game`、`quit-game`、`wait-ready`、`skip-intro`，以及 `civ2session.py` 的 `context`、`record-run`。存档、读档和退出只走 `checkpoint`、`resume_game`、`close_game`。
 
 每个工具的返回内容是命令行的那一行 JSON。`ok` 不为 true 时，MCP 结果标为错误。
 
-管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免网关退出后游戏一直被锁住。网关在领取和交回时发这两条，接管时先释放原租约再同步新租约。游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
+管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免网关退出后游戏一直被锁住。网关在领取和交回时发这两条，接管时先释放原租约再同步新租约。每次派发已运行游戏的写操作前须重新确认 DLL 接受租约，否则返回 `lease_unsynced`，不派发。游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
 ## 资料与交接
 
 `server_info` 列出当前工具及游戏协议版本。攻略、法则和开局预设分别通过 `list_guides`、`list_rules`、`list_presets` 列出，用 `read_guide`、`read_rule`、`read_preset` 传 name 读取 text。将预设 JSON 解析为 spec。start_game 可同时传 guide、rule 和 request。
 
-`get_context` 传 id 获取已记录的回合、身份、目标、开局参数、攻略、法则、策略、笔记。另读 state 核实实时画面。`write_notes` 和 `write_strategy` 传 id、lease 和 text，全文替换当前活动局文件，正文不超过 500 KB。用户法则由人编辑，Agent 读取并记录核对结果。
+`get_context` 传 id 获取已记录的回合、身份、目标、开局参数、攻略、法则、策略、笔记。另读 state 核实实时画面。`write_notes` 和 `write_strategy` 传 id、instance_id、lease、request_id 和 text，全文替换当前活动局文件，正文不超过 500 KB。用户法则由人编辑，Agent 读取并记录核对结果。
 
-`list_saves` 传 id 列出原生存档。用 `import_save` 传 lease、新 id 和 base64 的 data 导入，原始上限 16 MiB。首次 resume_game 时读取身份，已有游戏现场时拒绝接入无身份的存档。pack_game 默认导出完整包，review=true 仅分享回合与快照。下载路径使用同一令牌。上传包不能覆盖任何现有目录，saves 下只允许 SAV。只从可信来源导入。
+`list_saves` 传 id 列出原生存档。用 `import_save` 传 lease、request_id、新 id 和 base64 的 data 导入，原始上限 16 MiB。首次 resume_game 时读取身份，已有游戏现场时拒绝接入无身份的存档。pack_game 默认导出完整包，review=true 仅分享回合与快照。下载路径使用同一令牌。上传包不能覆盖任何现有目录，saves 下只允许 SAV。只从可信来源导入。
 
 `python cli/civ2library.py 操作` 从标准输入读取一个 UTF-8 JSON 对象，输出一行 JSON。观察页 POST /library 将操作名放在 op 字段，支持下表前两行。
 
@@ -355,17 +381,22 @@ MCP 的游戏、存盘和笔记等写入可以附加全局唯一的 `request_id`
 
 城市和单位的 `id` 是当前现场的实体标识，用于关联同一现场的事件。它不保证在游戏重启或读档后保持不变。命令使用当前 state 返回的 `index`，槽位可被复用。跨进程或读档后必须重新读取局面并核实身份。对局目录 id、实体 id 和对话框选项 id 各有不同作用。对比读档结果时，先校验实体记录的完整性和同类标识唯一性，再分开报告原始字段差异与局面变化。
 
-`civ2ctl` 的常规命令与 call 路径为 end-turn、move、goto、found-city、close-city 补充以下字段，MCP 原样返回。保留 ok、error、turn、turn_ended、changed 和退出码。DLL 管道协议仍为 4，直接管道调用和历史 replay 不提供这些附加字段。
+`civ2ctl` 的常规命令与 `call` 为 `end-turn`、`move`、`goto`、`found-city`、`close-city`、`respond`、`activate`、`order`、`produce`、`rates`、`revolt` 生成下列业务回执。直接管道调用和调试重放没有完整的 CLI 保护。
 
 | 字段 | 语义 |
 |---|---|
-| turn_before / turn_after | 尝试执行前和响应后的现场回合号。后置取样不可用时可使用原始回执 turn。缺少依据为 null |
-| turn_advanced | 两次回合号比较结果，未知为 null。以回合差计数，不能只看 ok |
-| action_applied | 是否有预期效果的证据。结束回合看回合号，移动看 changed 或同一单位的变化，建城看原格新增城市，关闭城市看窗口消失。拒绝或确认无变化为 false，无法确认时为 null |
-| requires_response | 原始回执遇到 modal_open 或后置取样有待处理窗口时为 true。应先重新确认当前交互 |
-| pending_action | 遇到 modal_open 且效果仍未知时为本次工具名，其余为 null。不是服务器队列，也不表示可重发 |
+| `effect` | `blocked` 表示目标操作受阻，`unchanged` 表示确认未改变，`partial` 表示部分完成，`applied` 表示已生效，`unknown` 表示证据不足。 |
+| `dispatched` | 目标操作是否已发出。游戏拒绝执行、仅补确认时为 false，失联且无法判断时为 null。 |
+| `raw_ok`、`raw_error` | 底层响应或派发前拒绝的返回值。动作已生效后出现弹窗时，保留 `raw_error=modal_open`，对调用方返回 `ok=true`。底层响应成功但效果无法核实时返回 `ok=false`、`error=unconfirmed`。 |
+| `turn_before`、`turn_after`、`turn_advanced` | 操作前后的现场回合及是否推进。后读不可用时可使用底层响应的 `turn`，缺少依据为 null。 |
+| `acknowledgement` | 只确认先前结束回合的进度时为 true，本次没有再结束下一回合。 |
+| `action_applied` | 生效或部分生效为 true，拒绝或确认无变化为 false，未知为 null。 |
+| `requires_response` | 当前仍有待处理的对话框、强制城市窗口或税率窗口时为 true。后读失败且没有窗口依据时为 null。 |
+| `pending_action` | 待处理窗口出现且原操作的效果未知时记录该命令名。不要据此重发。 |
 
-取样最多增加两次不含地图的只读 snapshot，不消费 events。取样和动作并非原子操作，字段表示观察结果，不保证因果关系。超时、断线或字段缺失时先核对现场。不要将 null 视作未执行。弹窗可能在动作生效后出现，须结合最新状态处理。上一回合的延迟确认可能返回 ok=true 且 turn_advanced=false，此时不会自动结束新回合。
+移动按同一个单位在整次调用前后的状态判断。仅切换当前单位不算移动。`goto` 即使最后一步受阻，之前已经移动仍会报告 `effect=partial`、`changed=true`、`arrived=false`，`raw_changed` 保留 DLL 的末步判断。建城以原格新增城市为准，命名弹窗本身无法证明建城。关城以原窗口消失为准。改产核对同一城市的生产项，税率核对实际比例，革命核对政体。税率超过上限或滑块锁定时，DLL 可返回关窗后的实际比例。若已证明比例没变，回执为 `unchanged`。原有强制窗口已确认关闭时，可在 `rates` 或 `close-city` 回执中看到 `window_resolved=true`。
+
+额外取样使用不含地图的 `snapshot` 或 `menu`。取样和动作并非原子操作。超时、断线或字段缺失时，优先按操作编号核对现场。只有针对当前窗口的必要应答可继续处理，勿将 null 当作未执行。
 
 ### 客户端归档
 

@@ -7,6 +7,8 @@ import type { Piece, Snapshot } from "./types.js";
 
 export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broadcast: (event: string, data: unknown) => void, onChange: () => void) {
   let revision = "";
+  let instance: string | undefined;
+  let generation = 0;
   let checkAt = 0;
   let sessionDir: string | null = null;
   let eventsTail: Tail = freshTail();
@@ -54,8 +56,8 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
     broadcast("reset", { scope: "agent" });
   }
 
-  function clearSession() {
-    onChange();
+  function clearSession(invalidate = onChange) {
+    invalidate();
     snapshot.earlier = null;
     broadcast("earlier", null);
     clearAgent();
@@ -65,10 +67,20 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
     if (!sessionDir) broadcast("session", null);
   }
 
-  return async function followSession() {
+  function reset(invalidate = onChange) {
+    generation++;
+    sessionDir = null;
+    instance = undefined;
+    clearSession(invalidate);
+  }
+
+  async function followSession() {
+    const ticket = generation;
     const lock = await readActive(gamesDir);
+    if (ticket !== generation) return;
     const dir = lock?.dir ?? null;
-    if (dir !== sessionDir) {
+    if (dir !== sessionDir || instance !== lock?.instance_id) {
+      instance = lock?.instance_id;
       sessionDir = dir;
       revision = "";
       checkAt = 0;
@@ -77,7 +89,9 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
       plannedFile = null;
       clearSession();
       if (lock && dir) {
-        snapshot.session = await readSession(dir, lock);
+        const opened = await readSession(dir, lock);
+        if (ticket !== generation) return;
+        snapshot.session = opened;
         logTail.path = path.join(dir, "log.jsonl");
         broadcast("session", snapshot.session);
       }
@@ -89,10 +103,15 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
       const files = ["session.json", "agent/strategy.md", "agent/strategy", "agent/rule.md", "turns.jsonl", "runs.jsonl", "snapshots"];
       const stamp = (await Promise.all(files.map(file => stat(path.join(dir, file))
         .then(s => s.mtimeMs).catch(() => 0)))).join(",");
+      if (ticket !== generation) return;
       if (stamp !== revision && lock) {
-        if (revision && stamp.split(",")[0] !== revision.split(",")[0]) {
+        if (!revision || stamp.split(",")[0] !== revision.split(",")[0]) {
           const updated = await readSession(dir, lock);
-          if (updated?.title !== snapshot.session?.title || updated?.status !== snapshot.session?.status) {
+          if (ticket !== generation) return;
+          const switched = updated?.game_pid !== snapshot.session?.game_pid || updated?.instance_id !== snapshot.session?.instance_id;
+          if (switched) onChange();
+          if (switched ||
+              updated?.title !== snapshot.session?.title || updated?.status !== snapshot.session?.status) {
             snapshot.session = updated;
             broadcast("session", snapshot.session);
           }
@@ -102,23 +121,31 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
       revision = stamp;
     }
     const events = await latestEvents(sessionDir);
+    if (ticket !== generation) return;
     if (events !== eventsTail.path) {
-      snapshot.earlier = await earlierUsage(sessionDir, events);
+      const previous = await earlierUsage(sessionDir, events);
+      if (ticket !== generation) return;
+      snapshot.earlier = previous;
       broadcast("earlier", snapshot.earlier);
       eventsTail = { path: events, offset: 0, rest: "" };
       plannedFile = null;
       clearAgent();
     }
     for (const line of await readAppended(logTail)) {
+      if (ticket !== generation) return;
       const command = commandFromLog(line);
       if (command) apply({ event: "command", data: command });
     }
+    if (ticket !== generation) return;
     for (const line of await readAppended(eventsTail)) {
+      if (ticket !== generation) return;
       for (const piece of piecesFromRuntime(line)) apply(piece);
     }
+    if (ticket !== generation) return;
     if (events && plannedFile !== events) {
       plannedFile = events;
       const plan = await readPlanBrief(events);
+      if (ticket !== generation) return;
       if (plan) {
         apply({
           event: "run",
@@ -132,5 +159,6 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
         });
       }
     }
-  };
+  }
+  return Object.assign(followSession, { reset });
 }

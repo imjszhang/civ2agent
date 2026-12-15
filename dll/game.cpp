@@ -143,13 +143,61 @@ bool GameUnregisteredLock() {
          DialogPtr() == nullptr && !GameMovieOpen() && !GameCouncilOpen();
 }
 
+namespace {
+std::mutex window_mu;
+std::string last_window;
+unsigned long long window_generation = GetTickCount64();
+}  // namespace
+
+void InvalidateWindowId() {
+  std::lock_guard<std::mutex> lock(window_mu);
+  last_window.clear();
+}
+
+// Use both popup lifetime (even two identical consecutive prompts) and
+// contents. A changed selection/disabled option also invalidates old clicks.
+std::string GameWindowId(const std::string& dialog, const std::string& city, const std::string& tax) {
+  std::lock_guard<std::mutex> lock(window_mu);
+  if (dialog == "null" && city == "null" && tax == "null") {
+    last_window.clear();
+    return {};
+  }
+  const auto window = dialog + "\n" + city + "\n" + tax;
+  if (window != last_window) {
+    ++window_generation;
+    last_window = window;
+  }
+  return std::to_string(GetCurrentProcessId()) + "-" + std::to_string(window_generation);
+}
+
+std::string GameWindowFields(const std::string& dialog, const std::string& city, const std::string& tax) {
+  const auto id = GameWindowId(dialog, city, tax);
+  return ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +
+         ",\"dialog_id\":" + (id.empty() ? "null" : JsonString(id));
+}
+
+std::string CheckGameTarget(int turn, const std::string& dialog_id) {
+  if (turn < 0 && dialog_id.empty()) return {};
+  std::string err;
+  if (Blocked(err)) return err;
+  const bool live = MatchLive();
+  if (turn >= 0 && (!live || G()->turn != turn))
+    return ErrJson("wrong_game", "回合已变化，请重新核对");
+  if (!dialog_id.empty() &&
+      GameWindowId(DialogJson(), live ? CityWindowJson() : "null", live ? TaxWindowJson() : "null") != dialog_id)
+    return ErrJson("stale_dialog", "窗口已变化，请重新读取");
+  return {};
+}
+
 void GameObserveDialog() {
   void* now = DialogPtr();
   if (now && now != g_last_dialog) {
+    InvalidateWindowId();
     g_last_dialog = now;
     g_dialog_announced = true;
     PushEvent(std::string("{\"type\":\"dialog\",\"dialog\":") + DialogJson() + "}");
   } else if (!now && g_last_dialog) {
+    InvalidateWindowId();
     g_last_dialog = nullptr;
     g_dialog_announced = false;
     PushEvent("{\"type\":\"dialog_closed\"}");
@@ -157,6 +205,7 @@ void GameObserveDialog() {
   static ModalKind last_screen = ModalKind::None;
   ModalKind screen = now ? ModalKind::None : CurrentModal();
   if (screen != last_screen) {
+    InvalidateWindowId();
     if (screen != ModalKind::None && !now)
       PushEvent(std::string("{\"type\":\"dialog\",\"dialog\":") + DialogJson() + "}");
     else if (screen == ModalKind::None && last_screen != ModalKind::None && !now)
@@ -166,6 +215,7 @@ void GameObserveDialog() {
   static bool last_movie = false;
   bool movie = now == nullptr && screen == ModalKind::None && GameMovieOpen();
   if (movie != last_movie) {
+    InvalidateWindowId();
     if (movie) PushEvent(std::string("{\"type\":\"dialog\",\"dialog\":") + DialogJson() + "}");
     else if (!now) PushEvent("{\"type\":\"dialog_closed\"}");
     last_movie = movie;
@@ -173,6 +223,7 @@ void GameObserveDialog() {
   static bool last_council = false;
   bool council = now == nullptr && screen == ModalKind::None && !movie && GameCouncilOpen();
   if (council != last_council) {
+    InvalidateWindowId();
     if (council) PushEvent(std::string("{\"type\":\"dialog\",\"dialog\":") + DialogJson() + "}");
     else if (!now && !movie) PushEvent("{\"type\":\"dialog_closed\"}");
     last_council = council;
@@ -223,6 +274,7 @@ bool g_gate_cached = false;
 
 std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, const std::string& tax) {
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
+                     ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +
                      ",\"exe_hash\":" + JsonString(g.exe_hash) +
                      ",\"uia_loaded\":" + (g.uia_loaded ? "true" : "false") +
                      ",\"in_game\":" + (g.in_game ? "true" : "false") +
@@ -275,7 +327,8 @@ std::string GameHelloDuringSysDialog() { return HelloJson(CachedGate(), true, "n
 std::string GameDialogDuringSysDialog(const std::string& sys_dialog_json) {
   Gate g = CachedGate();
   return OkJson(std::string("\"in_game\":") + (g.in_game ? "true" : "false") +
-                ",\"city_window\":null,\"tax_window\":null,\"notice\":null,\"dialog\":" + sys_dialog_json);
+                ",\"city_window\":null,\"tax_window\":null,\"notice\":null,\"dialog\":" + sys_dialog_json +
+                GameWindowFields(sys_dialog_json, "null", "null"));
 }
 
 // Blocked reads only what GameInit fixed, so the pipe thread may use it.
@@ -427,11 +480,12 @@ std::string GameSnapshotJson(bool tiles) {
            ",\"status\":" + JsonString(status) +
            ",\"embassy\":" + ((t & kTreatyEmbassy) ? "true" : "false") + "}";
   }
-  out += "],\"city_window\":" + CityWindowJson();
-  out += ",\"tax_window\":" + TaxWindowJson();
+  const auto city = CityWindowJson(), tax = TaxWindowJson(), dialog = DialogJson();
+  out += "],\"city_window\":" + city;
+  out += ",\"tax_window\":" + tax;
   out += ",\"notice\":" + NoticeJson();
-  out += ",\"dialog\":";
-  out += DialogJson();
+  out += ",\"dialog\":" + dialog;
+  out += GameWindowFields(dialog, city, tax);
   out += ",\"lease\":" + LeaseJson();
   RefreshShadow();
   return OkJson(out);
@@ -497,7 +551,7 @@ std::string GameActJson(const ActArgs& a) {
   if (!RequireMatch(err)) return err;
   if (DialogPtr() || GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen() || GameUnregisteredLock()) {
     std::string held;
-    if (GameTakeModalAbort(held)) return held;
+    if (GameTakeModalAbort(held)) return held.insert(1, "\"dispatched\":false,");
   }
 
   // Game menu items, as a click on them: Windows' file dialog (save, load)
@@ -598,7 +652,7 @@ std::string GameBeginEndTurnJson() {
   if (!RequireMatch(err)) return err;
   if (DialogPtr() || GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen() || GameUnregisteredLock()) {
     std::string held;
-    if (GameTakeModalAbort(held)) return held;
+    if (GameTakeModalAbort(held)) return held.insert(1, "\"dispatched\":false,");
   }
   auto* game = G();
   // The news dialog closed and the human turn has already started. Posting
@@ -606,7 +660,7 @@ std::string GameBeginEndTurnJson() {
   // at once. Hand the new turn back instead.
   if (g_turn_inflight && (game->turn != g_inflight_turn || game->year != g_inflight_year)) {
     g_turn_inflight = false;
-    return TurnJson();
+    return TurnJson().insert(1, "\"acknowledgement\":true,\"dispatched\":false,");
   }
   if (g_turn_inflight) {
     g_pending = {};

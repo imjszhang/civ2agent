@@ -12,7 +12,7 @@ class GamePathError(Exception):
 
 DOTENV_FILE = AGENT_ROOT / ".env"
 # The dashboard sets this for one call. A value in .env would outlive that call.
-DOTENV_SKIP = frozenset({"CIV2AGENT_LEASE"})
+DOTENV_SKIP = frozenset({"CIV2AGENT_LEASE", "CIV2_EXPECTED_ID", "CIV2_EXPECTED_INSTANCE", "CIV2_EXPECTED_TURN", "CIV2_EXPECTED_PID", "CIV2_REQUEST_ID"})
 _dotenv_error = None
 
 

@@ -113,7 +113,7 @@ def memory(op, a):
             file = (path if field == "brief" else agent) / (field + ".md")
             result[field] = file.read_text(encoding="utf-8") if file.is_file() else ""
         return result
-    active, _ = require_active()
+    active, _ = require_active(a["id"], a.get("instance_id"))
     check(active == path, "只能记录当前对局")
     write(agent / (op.removeprefix("write_") + ".md"), text(a["text"]))
     return {"id": path.name}

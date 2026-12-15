@@ -181,11 +181,10 @@ bool SysDialogUnready() {
   return ReadSysDialog(d) && DialogUnready(d);
 }
 
-std::string SysDialogJson() {
-  SysDialog d;
-  if (!ReadSysDialog(d) || DialogUnready(d)) return {};
+static std::string DescribeSysDialog(const SysDialog& d) {
   std::string out = "{\"title\":" + JsonString(d.title) + ",\"text\":" + JsonString(d.message) +
                     ",\"kind\":" + JsonString(d.file ? "file" : "message") + ",\"via\":\"windows\"";
+  out += ",\"window\":" + std::to_string(reinterpret_cast<UINT_PTR>(d.hwnd));
   if (d.file) out += ",\"file\":" + JsonString(Utf8(Text(d.name_box)));
   out += ",\"options\":[";
   for (size_t i = 0; i < d.buttons.size(); ++i) {
@@ -198,9 +197,17 @@ std::string SysDialogJson() {
   return out + "]}";
 }
 
-std::string SysDialogRespond(int option, const std::string& text, const std::string* file) {
+std::string SysDialogJson() {
+  SysDialog d;
+  if (!ReadSysDialog(d) || DialogUnready(d)) return {};
+  return DescribeSysDialog(d);
+}
+
+std::string SysDialogRespond(int option, const std::string& text, const std::string* file, const std::string& dialog_id) {
   SysDialog d;
   if (!ReadSysDialog(d)) return ErrJson("no_dialog", "没有打开的 Windows 对话框");
+  if (!dialog_id.empty() && GameWindowId(DescribeSysDialog(d), "null", "null") != dialog_id)
+    return ErrJson("stale_dialog", "Windows 对话框已变化，请重新读取");
   if (!d.enabled) return ErrJson("no_dialog", "这个对话框上面还有一个对话框，先回答上面那个");
   if (file && !d.file) return ErrJson("illegal", "这个对话框没有文件名框");
   int index = option;

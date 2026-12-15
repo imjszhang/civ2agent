@@ -17,11 +17,17 @@ const errors: string[] = [];
 const btn = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const nav = (page: Page, name: string) => btn(page, name).click();
 
+const instance_id = "a".repeat(32);
+const game_pid = 42;
+const dialog_id = "window-48";
+const expected = { id: "test", instance_id };
+
 function snapshot(t: number) {
   const frame = demoFrame(t);
   return {
     ok: true,
     in_game: true,
+    game_pid, dialog_id,
     turn: t,
     year: frame.year,
     cities: frame.cities,
@@ -51,7 +57,7 @@ async function fixture(live = false) {
   await writeFile(
     path.join(folder, "session.json"),
     JSON.stringify({
-      id: "test",
+      ...expected, game_pid,
       title: "沿海开拓",
       turn: 48,
       created: "2026-01-01",
@@ -90,7 +96,7 @@ async function fixture(live = false) {
     board = snapshot(48);
     await writeFile(
       path.join(gamesDir, ".active"),
-      JSON.stringify({ id: "test", dir: folder, since: "2026-02-01" })
+      JSON.stringify({ ...expected, dir: folder, since: "2026-02-01" })
     );
   }
   return folder;
@@ -138,7 +144,7 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
     webDir: path.resolve("dist"),
     pipe,
     ctl,
-    session: info.title.includes("manual recovery") ? ctl : path.resolve("../cli/civ2session.py"),
+    session: /manual recovery|close_game/.test(info.title) ? ctl : path.resolve("../cli/civ2session.py"),
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
   });
 });
@@ -394,6 +400,55 @@ test("waiting room has no runner controls and links to the read-only demo", asyn
   await expect(page.locator(".standby")).toContainText("等待对局");
 });
 
+test("close_game keeps or clears the live board on the first read and rejects replies from an exited process", async ({ page }) => {
+  await fixture(true);
+  await writeFile(path.join(dir, "stub.py"), `import json, os, sys
+lock = os.path.join(os.environ['CIV2AGENT_GAMES_DIR'], '.active')
+if sys.argv[1] == 'status':
+    print(json.dumps(dict(ok=True, active=os.path.exists(lock))))
+elif sys.argv[1] == 'close':
+    keep = '--keep-running' in sys.argv
+    if not keep: os.remove(lock)
+    print(json.dumps(dict(ok=True, id='test', instance_id='${instance_id}', game_pid=${game_pid}, turn=48,
+                          saved=True, exited=not keep, restored=not keep, unlocked=not keep)))
+else:
+    print(json.dumps(dict(ok=True, games=[], rules=[])))
+`);
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    return JSON.parse((result.content as { text: string }[])[0].text);
+  }
+  try {
+    await page.goto(dash.url);
+    await expect(page.locator(".identity")).toContainText("测试文明");
+    const { lease } = await call("claim", { client: "close" });
+    await expect.poll(async () => (await call("read_game")).instance_id).toBe(instance_id);
+    const before = await call("read_game");
+    expect(before).toMatchObject({ ...expected, game_pid, running: true, fresh: true });
+    const close = (keep_running: boolean) => call("close_game", {
+      ...expected, turn: 48, lease, request_id: randomUUID(), status: "paused", keep_running,
+    });
+    expect(await close(true)).toMatchObject({ exited: false, restored: false, unlocked: false });
+    expect(await call("read_game")).toMatchObject({ ...expected, running: true });
+    await expect.poll(async () => (await call("read_game")).fresh).toBe(true);
+    expect(await close(false)).toMatchObject({ exited: true, restored: true, unlocked: true });
+    const after = await call("read_game");
+    expect(after).toMatchObject({ running: false, inGame: false, fresh: true, id: null, turn: null, game_pid: null });
+    expect(after.revision).toBe(before.revision);
+    expect(after.state_version).toBeGreaterThan(before.state_version);
+    expect(await call("game_status", { id: "test" })).toMatchObject({ ok: true, active: false });
+    await expect(page.locator(".standby")).toContainText("等待对局", { timeout: 2000 });
+    // The intentionally stale test pipe still reports the previous process.
+    await expect.poll(async () => (await call("read_game")).reason).toContain("已退出进程");
+    expect(await call("read_game")).toMatchObject({ running: null, fresh: false, turn: null, inGame: false });
+    await expect(page.locator(".standby")).toContainText("等待对局");
+  } finally {
+    await client.close();
+  }
+});
+
 test("manual recovery checks the live game before clearing a write pause and never replays", async ({ page }) => {
   await fixture(true);
   const status = path.join(gamesDir, "target");
@@ -402,10 +457,11 @@ test("manual recovery checks the live game before clearing a write pause and nev
 root = os.environ['CIV2AGENT_GAMES_DIR']
 if sys.argv[1] == 'status':
     with open(os.path.join(root, 'target')) as f:
-        print(json.dumps(dict(ok=True, active=True, session=dict(id=f.read(), turn=48),
+        print(json.dumps(dict(ok=True, active=True, session=dict(id=f.read(), instance_id="${instance_id}", game_pid=${game_pid}, identity=dict(leader="JS"), turn=48),
                               game=dict(running=True, in_game=True))))
 elif sys.argv[4] == 'state':
-    print(json.dumps(dict(ok=True, in_game=True, turn=48, year=-2000, cities=[], units=[], civ=dict(leader='JS'))))
+    turn = 49 if os.path.exists(os.path.join(root, 'advanced')) else 48
+    print(json.dumps(dict(ok=True, in_game=True, turn=turn, game_pid=${game_pid}, year=-2000, cities=[], units=[], civ=dict(leader='JS'))))
 else:
     print(json.dumps(dict(ok=False, error='timeout')))
 `);
@@ -417,7 +473,7 @@ else:
   await expect(page.locator(".watermark")).toContainText("现场");
   await nav(page, "操作台");
   await nav(page, "取得操作权");
-  await nav(page, "贸易");
+  await nav(page, "结束回合");
   await expect(page.locator(".state")).toHaveText("写入已暂停");
   await expect(page.getByRole("alert")).toHaveText("写入已暂停");
   await expect(page.locator(".drawer")).toContainText("当前局号　test");
@@ -432,16 +488,99 @@ else:
   await writeFile(status, "test");
   await nav(page, "核对现场并解除暂停");
   await expect(page.getByRole("status")).toContainText("已核对现场（test · T48）");
+  await expect(btn(page, "贸易")).toBeDisabled();
+  await expect(page.getByRole("alert")).toHaveText("写入已暂停");
+  await writeFile(path.join(gamesDir, "advanced"), "yes");
+  board = { ...snapshot(48), turn: 49 };
+  await expect(page.locator(".drawer")).toContainText("对局中 · T49");
+  await nav(page, "核对现场并解除暂停");
+  await expect(page.getByRole("status")).toContainText("已核对现场（test · T49）");
   await expect(btn(page, "贸易")).toBeEnabled();
   await expect(btn(page, "核对现场并解除暂停")).toHaveCount(0);
-  expect(posts.map(p => p.op)).toEqual(["claim", "act", "release", "claim", "recover", "recover"]);
-  expect(posts.at(-1)).toEqual({ op: "recover", id: "test", turn: 48 });
+  expect(posts.map(p => p.op)).toEqual(["claim", "act", "release", "claim", "recover", "recover", "recover"]);
+  expect(posts[1]).toMatchObject({ ...expected, request_id: expect.stringMatching(/^page-/), turn: 48, tool: "end-turn" });
+  expect(posts.at(-1)).toEqual({ op: "recover", ...expected, turn: 49 });
+});
+
+test("a pending city window only allows a matching close and keeps the request IDs distinct", async ({ page }) => {
+  await fixture(true);
+  await writeFile(path.join(dir, "stub.py"), `import json, sys
+if sys.argv[4] == 'respond':
+    outcome = dict(ok=False, error='modal_open', effect='unknown', requires_response=True)
+else:
+    outcome = dict(ok=True, action_applied=True, effect='applied', requires_response=False)
+print(json.dumps(outcome))
+`);
+  const actions: Record<string, unknown>[] = [];
+  page.on("request", req => {
+    if (req.url() !== dash.url + "/play" || req.method() !== "POST") return;
+    const body = req.postDataJSON();
+    if (body.op !== "act") return;
+    actions.push(body);
+    if (body.tool === "respond") Object.assign(board!, {
+      dialog: null, dialog_id: "next-city", city_window: { modal: true, name: "罗马" },
+    });
+  });
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  await nav(page, "贸易");
+  await expect(page.getByRole("status")).toContainText("效果待确认");
+  await expect(btn(page, "关闭城市窗口")).toBeEnabled();
+  await expect(btn(page, "结束回合")).toBeDisabled();
+  await expect(btn(page, "设定")).toBeDisabled();
+  await nav(page, "关闭城市窗口");
+  await expect(page.getByRole("status")).toHaveText("操作已生效");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(actions).toHaveLength(2);
+  expect(actions[0]).toMatchObject({ tool: "respond", args: { dialog_id } });
+  expect(actions[1]).toMatchObject({ tool: "close-city", args: { dialog_id: "next-city" } });
+  expect(actions[1].request_id).not.toBe(actions[0].request_id);
+});
+
+test("a lost page reply is queried by its original request number, including after refresh", async ({ page }) => {
+  await fixture(true);
+  await writeFile(path.join(dir, "stub.py"), `import json
+print(json.dumps(dict(ok=True, effect="applied", action_applied=True, requires_response=True)))
+`);
+  const sent: Record<string, unknown>[] = [], lookedUp: string[] = [];
+  await page.route("**/play*", async route => {
+    const req = route.request();
+    if (req.method() === "POST" && req.postDataJSON().op === "act") {
+      sent.push(req.postDataJSON());
+      await route.fetch();
+      return route.abort("failed");
+    }
+    const id = new URL(req.url()).searchParams.get("request_id");
+    if (id) {
+      lookedUp.push(id);
+      if (lookedUp.length === 1) return route.abort("failed");
+    }
+    return route.continue();
+  });
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  await nav(page, "贸易");
+  await expect(btn(page, "查询原操作回执")).toBeEnabled();
+  await expect(btn(page, "贸易")).toBeDisabled();
+  await page.reload();
+  await nav(page, "操作台");
+  await nav(page, "查询原操作回执");
+  await expect(page.getByRole("status")).toContainText("操作已生效，请处理当前窗口");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ ...expected, request_id: expect.stringMatching(/^page-/), turn: 48,
+    tool: "respond", args: { dialog_id, text: "贸易" } });
+  expect(lookedUp).toEqual([sent[0].request_id, sent[0].request_id]);
+  await expect(page.locator(".drawer")).toContainText(String(sent[0].request_id));
 });
 
 test("MCP controls play until explicit manual takeover, then must reclaim", async ({ page }) => {
   const client = new Client({ name: "test", version: "1" });
   await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
-  async function call(name: string, args: Record<string, string>) {
+  async function call(name: string, args: Record<string, unknown>) {
     const result = await client.callTool({ name, arguments: args });
     const [block] = result.content as { text: string }[];
     return JSON.parse(block.text);
@@ -452,8 +591,8 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     await page.goto(dash.url);
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await fixture(true);
-    expect((await call("write_notes", { id: "test", text: "交接记录", lease: first.lease })).ok).toBe(true);
-    expect((await call("write_strategy", { id: "test", text: "# 第 48 回合 · 计划", lease: first.lease })).ok).toBe(true);
+    expect((await call("write_notes", { ...expected, request_id: randomUUID(), text: "交接记录", lease: first.lease })).ok).toBe(true);
+    expect((await call("write_strategy", { ...expected, request_id: randomUUID(), text: "# 第 48 回合 · 计划", lease: first.lease })).ok).toBe(true);
     await expect(page.locator(".watermark")).toContainText("现场");
     await nav(page, "操作台");
     await expect(btn(page, "贸易")).toBeDisabled();
@@ -471,8 +610,8 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     await nav(page, "确认接管");
     await expect(page.locator(".drawer")).toContainText("手动 · 本浏览器");
     expect(await call("read_game", {})).toMatchObject({ holder: "观察页", source: "page" });
-    expect((await call("checkpoint", { lease: second.lease })).error).toBe("illegal");
-    expect((await call("release", { client: "观察页" })).ok).toBe(false);
+    expect((await call("checkpoint", { ...expected, turn: 48, request_id: randomUUID(), lease: second.lease })).error).toBe("illegal");
+    expect((await client.callTool({ name: "release", arguments: { client: "观察页" } })).isError).toBe(true);
     const denied = await call("claim", { client: "观察页" });
     expect(denied.error).toBe("busy");
     expect(denied.lease).toBeUndefined();
@@ -486,7 +625,7 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     expect(await call("get_context", {id:"test"})).toMatchObject({notes:"交接记录", strategy:"# 第 48 回合 · 计划"});
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await expect(btn(page, "贸易")).toBeDisabled();
-    await expect(page.locator(".drawer")).toContainText("手动 · respond · 完成");
+    await expect(page.locator(".drawer")).toContainText("手动 · respond · 操作完成");
   } finally {
     await client.close();
   }
@@ -532,7 +671,7 @@ test("live observation follows successive games without mixing maps at the same 
   await page.goto(dash.url);
   await expect(page.locator(".standby")).toContainText("等待对局");
   board = snapshot(48);
-  await writeFile(active, JSON.stringify({ id: "test", dir: folder, since: "2026-04-01" }));
+  await writeFile(active, JSON.stringify({ ...expected, dir: folder, since: "2026-04-01" }));
   await expect(page.locator(".watermark")).toContainText("现场");
   await expect(page.locator(".story h2")).toHaveText("奥斯蒂亚建城");
   board = undefined;
@@ -542,12 +681,12 @@ test("live observation follows successive games without mixing maps at the same 
   await mkdir(path.join(next, "agent"), { recursive: true });
   await writeFile(
     path.join(next, "session.json"),
-    JSON.stringify({ id: "next", status: "active", title: "第二局", turn: 48 })
+    JSON.stringify({ id: "next", instance_id: "b".repeat(32), game_pid, status: "active", title: "第二局", turn: 48 })
   );
   await writeFile(path.join(next, "agent", "strategy.md"), "# 第 48 回合 · 在北岸建城\n本回合做法：沿海开拓");
   board = { ...snapshot(48), tiles: [{ x: 20, y: 38, t: 2, f: 2 }] };
   board.civ.name = "第二文明";
-  await writeFile(active, JSON.stringify({ id: "next", dir: next, since: "2026-04-02" }));
+  await writeFile(active, JSON.stringify({ id: "next", instance_id: "b".repeat(32), dir: next, since: "2026-04-02" }));
   await expect(page.locator(".story h2")).toHaveText("在北岸建城");
   await expect(page.locator(".identity")).toContainText("第二文明");
   await expect(page.locator(".watermark")).toContainText("1 格");

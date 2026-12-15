@@ -1,6 +1,7 @@
 """One JSON line in, one JSON line out, on the local named pipe."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -44,7 +45,11 @@ def log_session(name, req, response):
     if not session:
         return
     entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "command": name, "request": req,
-             "response": summarize(name, response)}
+             "response": summarize(name, response), "session_id": session.get("id"),
+             "instance_id": session.get("instance_id")}
+    request_id = os.environ.get("CIV2_REQUEST_ID", "")
+    if re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", request_id):
+        entry["request_id"] = request_id
     try:
         with open(Path(session["dir"]) / "log.jsonl", "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -73,6 +78,26 @@ def transact(payload, connect_s=10.0):
     missing pipe can be a gap, and any other open error is another client.
     Only a pipe that never showed up means the game is not running."""
     payload = with_lease(payload)
+    expected = os.environ.get("CIV2_EXPECTED_PID")
+    if expected and payload.get("op") in ("act", "end_turn"):
+        if not expected.isascii() or not expected.isdecimal() or len(expected) > 10 or int(expected) <= 0:
+            return fail("wrong_game", "预期进程标识无效，未执行操作")
+        if "expected_pid" in payload and payload["expected_pid"] != int(expected):
+            return fail("wrong_game", "游戏进程已变化，未执行操作")
+        payload = dict(payload, expected_pid=int(expected))
+    if os.environ.get("CIV2_REQUEST_ID") and payload.get("op") in ("act", "end_turn", "skip_intro"):
+        # A new game may have created the DLL after the gateway granted the lease.
+        # Require an explicit hold before even the first setup command.
+        lease = os.environ.get("CIV2AGENT_LEASE")
+        if not lease or payload.get("lease") != lease:
+            return fail("lease_unsynced", "未确认网关操作权，未派发", dispatched=False)
+        held = exchange({"op": "lease", "action": "hold", "lease": lease}, connect_s)
+        if held.get("ok") is not True:
+            return fail("lease_unsynced", "未确认游戏端操作权，未派发", dispatched=False)
+    return exchange(payload, connect_s)
+
+
+def exchange(payload, connect_s):
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     deadline = time.time() + connect_s
     seen_busy = False

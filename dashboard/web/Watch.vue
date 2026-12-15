@@ -27,10 +27,11 @@ const info = computed(() => {
   if (a.error) return a.error;
   if (a.chapter?.warning) return a.chapter.warning;
   if (!openGame.value) return "";
+  if (!live.connected) return "连接中断，现场待确认";
+  if (live.game.busy || !live.game.fresh) return live.game.reason || "现场待确认";
   if (live.game.dialog) return "等待应答 · " + (live.game.dialog.title || "游戏对话框");
   if (live.game.cityWindow) return "城市窗口 · " + (live.game.cityWindow.name || "等待关闭");
   if (live.game.taxWindow) return "税率窗口已打开";
-  if (live.game.busy) return live.game.reason;
   if (live.game.notice) return [live.game.notice.title, live.game.notice.text].filter(Boolean).join(" ");
   if (!live.game.inGame) return live.game.reason || "等待游戏连接";
   return "";
@@ -165,7 +166,7 @@ function hold(e: PointerEvent) {
           ><Icon name="arrow" :size="16" />
         </button>
         <span v-else-if="!a.film" class="watermark"
-          >{{ a.demo ? "示例地图" : a.current ? "现场" : a.source.mode === "live" ? "等待连接" : "复盘" }}　/　{{
+          >{{ a.demo ? "示例地图" : a.current ? (live.game.fresh && live.connected ? "现场" : "现场待确认") : a.source.mode === "live" ? "等待连接" : "复盘" }}　/　{{
             a.board.tiles.length
           }}
           格</span

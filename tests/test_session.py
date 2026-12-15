@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import struct
 import tempfile
 import threading
 import unittest
@@ -48,7 +49,21 @@ def run(argv):
     return code, json.loads(out.getvalue().splitlines()[0])
 
 
+def native(turn):
+    data = bytearray(20000)
+    data[:12] = b"CIVILIZE\x00\x1a\x2c\x00"
+    struct.pack_into("<H", data, 28, turn)
+    struct.pack_into("<HHH", data, 13702, 20, 10, 100)
+    return bytes(data)
+
+
 class ProcessSnapshot(unittest.TestCase):
+    def test_process_context_cannot_replace_another_bound_process(self):
+        with mock.patch.dict(os.environ, CIV2_EXPECTED_PID="4242"), mock.patch("builtins.open") as connect:
+            reply = matchpipe.transact({"op": "act", "expected_pid": 42})
+            self.assertEqual(reply["error"], "wrong_game")
+            connect.assert_not_called()
+
     def test_only_confirmed_absence_counts_as_exit(self):
         tasklist = '"tasklist.exe","840","Console","1","8,580 K"\r\n'
         game = '"CIV2.EXE","4242","Console","1","13,204 K"\r\n'
@@ -189,11 +204,11 @@ class Files(unittest.TestCase):
 
     def test_resume_prefers_recorded_save_over_extraction_time(self):
         latest = self.dir / "saves" / "T0020.SAV"
-        latest.touch()
+        latest.write_bytes(native(20))
         os.utime(latest, (1000000000, 1000000000))
         (latest.parent / "T0001.SAV").touch()
         (self.dir / "session.json").write_text(json.dumps({"latest_save": latest.name}))
-        with mock.patch.object(session, "load_game", return_value={"ok": True}) as loader:
+        with mock.patch.object(session, "load_game", return_value={"ok": True, "file": str(latest)}) as loader:
             session.load_latest(self.dir)
         loader.assert_called_once_with(latest)
 
@@ -212,20 +227,22 @@ class Files(unittest.TestCase):
     def test_backup_then_reconcile_puts_the_user_files_back(self):
         (self.game / "CIV2.DAT").write_bytes(b"prefs")
         (self.game / "尤_自动.SAV").write_bytes(b"user save")
-        files = session.backup(self.dir)
+        record = {"prefix": "测", "id": self.dir.name, "instance_id": "a"*32}
+        files = session.backup(self.dir, record)
         self.assertEqual(files, ["CIV2.DAT", "尤_自动.SAV"])
         (self.game / "尤_自动.SAV").write_bytes(b"agent turn 1")  # the same prefix, overwritten
         (self.game / "CIV2.DAT").write_bytes(b"agent prefs")
         (self.game / "测_自动.SAV").write_bytes(b"agent autosave")
         (self.game / "其它.SAV").write_bytes(b"someone else")
-        result = session.reconcile(self.dir, {"prefix": "测"}, restore_dat=False)
+        result = session.reconcile(self.dir, record, restore_dat=False)
         self.assertEqual((self.game / "尤_自动.SAV").read_bytes(), b"user save")
         self.assertEqual((self.dir / "saves" / "root-尤_自动.SAV").read_bytes(), b"agent turn 1")
         self.assertEqual((self.dir / "saves" / "测_自动.SAV").read_bytes(), b"agent autosave")
         self.assertFalse((self.game / "测_自动.SAV").exists())
         self.assertEqual((self.game / "CIV2.DAT").read_bytes(), b"agent prefs")
-        self.assertEqual(result, {"restored": ["尤_自动.SAV"], "moved": ["测_自动.SAV"], "left": ["其它.SAV"]})
-        session.reconcile(self.dir, {"prefix": "测"}, restore_dat=True)
+        self.assertEqual(result, {"restored": ["尤_自动.SAV"], "moved": ["测_自动.SAV"], "left": ["其它.SAV"],
+                                 "verified": False, "checked": 1, "total": 2})
+        session.reconcile(self.dir, record, restore_dat=True)
         self.assertEqual((self.game / "CIV2.DAT").read_bytes(), b"prefs")
 
     def test_prune_keeps_recent_and_every_tenth(self):
@@ -297,15 +314,17 @@ class Lifecycle(unittest.TestCase):
         second = games / "two"
         first.mkdir()
         second.mkdir()
-        session.take_lock(first, {"id": "one"})
+        initial = {"id": "one"}
+        session.take_lock(first, initial)
         self.assertEqual(matchconfig.active_session()["id"], "one")
-        session.take_lock(first, {"id": "one"})
+        session.take_lock(first, initial)
         with self.assertRaises(session.SessionError) as caught:
             session.take_lock(second, {"id": "two"})
         self.assertEqual(caught.exception.response["error"], "illegal")
         (games / ".active").write_text(json.dumps({"id": "old", "dir": str(games / "missing")}), encoding="utf-8")
-        session.take_lock(second, {"id": "two"})
-        self.assertEqual(matchconfig.active_session()["id"], "two")
+        with self.assertRaises(session.SessionError):
+            session.take_lock(second, {"id": "two"})
+        self.assertEqual(matchconfig.active_session()["id"], "old")
         (games / ".active").unlink()
         barrier = threading.Barrier(2)
         won = []
@@ -339,6 +358,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_new_reports_the_locked_directory_after_a_setup_failure(self):
         with mock.patch.object(session, "transact", return_value={"ok": False, "error": "not_connected"}), \
+                mock.patch.object(session, "game_running", return_value=False), \
                 mock.patch.object(session, "backup", return_value=[]), \
                 mock.patch.object(session, "ensure_menu", side_effect=session.SessionError("modal_open", "请应答")):
             code, out = run(["new", "--spec", "{}"])
@@ -544,9 +564,18 @@ class MatchIdentity(unittest.TestCase):
                   "redirected": True, "saves": [], "turn": 222, "year": 1792, "game_pid": 4242,
                   "guide": None, "rule": None, "segments": 3}
         (self.folder / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        self.install = Path(self.tmp.name) / "install"
+        self.install.mkdir()
+        (self.install / "civ2.exe").touch()
+        (self.install / "CIV2.DAT").write_bytes(b"user settings")
+        self.env = mock.patch.dict(os.environ, CIV2AGENT_GAME=str(self.install))
+        self.env.start()
         session.take_lock(self.folder, record)
+        session.backup(self.folder, record)
+        session.save(self.folder, record)
 
     def tearDown(self):
+        self.env.stop()
         del os.environ["CIV2AGENT_GAMES_DIR"]
         self.tmp.cleanup()
 
@@ -561,14 +590,20 @@ class MatchIdentity(unittest.TestCase):
 
     def game(self, hello, snapshot=None, pid=4242):
         def fake(payload, connect_s=10.0):
-            return hello if payload["op"] == "hello" else snapshot
+            reply = hello if payload["op"] == "hello" else snapshot
+            return dict(reply, game_pid=pid) if reply else reply
+
+        def save_game(target, overwrite=False):
+            target.write_bytes(native(snapshot["turn"]))
+            return {"ok": True, "file": str(target), "bytes": target.stat().st_size}
 
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.object(matchsaves, "transact", fake))
+        stack.enter_context(mock.patch.object(matchregistry, "transact", fake))
         stack.enter_context(mock.patch.object(session, "transact", fake))
         stack.enter_context(mock.patch.object(matchscreen, "call", fake))
         stack.enter_context(mock.patch.object(matchsaves, "game_pid", lambda: pid))
-        stack.enter_context(mock.patch.object(matchsaves, "save_game", lambda target, overwrite=False: {"ok": True}))
+        stack.enter_context(mock.patch.object(matchsaves, "save_game", save_game))
         return stack
 
     def test_another_match_in_the_game_is_not_saved(self):
@@ -587,11 +622,11 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((code, out["error"], out["expected_turn"]), (1, "wrong_game", 222))
 
     def test_this_match_is_saved_with_its_game_process(self):
-        with self.game({"ok": True, "in_game": True}, self.snapshot(223), pid=5150):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223), pid=4242):
             code, out = run(["checkpoint"])
         self.assertEqual((code, out["turn"], out["saved"]), (0, 223, "T0223.SAV"))
         saved = self.saved()
-        self.assertEqual((saved["turn"], saved["game_pid"]), (223, 5150))
+        self.assertEqual((saved["turn"], saved["game_pid"]), (223, 4242))
 
     def test_resume_reports_only_failures_after_taking_the_lock_as_active(self):
         with self.game({"ok": True, "in_game": True}), mock.patch.object(session, "same_game", return_value=False):
@@ -599,6 +634,7 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((code, out["error"]), (1, "illegal"))
         self.assertNotIn("active", out)
         self.assertNotIn("dir", out)
+        self.prepare_paused()
         with self.game({"ok": True, "in_game": False}), \
                 mock.patch.object(session, "ensure_menu", side_effect=OSError("unavailable")):
             code, out = run(["resume", str(self.folder)])
@@ -628,7 +664,13 @@ class MatchIdentity(unittest.TestCase):
             code, out = run(["resume", str(self.folder)])
         self.assertEqual((code, out["turn"], self.saved()["turn"]), (0, 223, 223))
 
+    def prepare_paused(self):
+        session.lock_path().unlink()
+        (self.folder / "saves/T0222.SAV").write_bytes(native(222))
+        session.save(self.folder, dict(self.saved(), status="paused", latest_save="T0222.SAV"))
+
     def test_resume_does_not_report_ownership_if_the_lock_changes(self):
+        self.prepare_paused()
         def changed():
             session.write_json(session.lock_path(), {"dir": self.tmp.name, "id": "other"})
             raise session.SessionError("game_fault", "启动失败")
@@ -654,8 +696,8 @@ class MatchIdentity(unittest.TestCase):
             self.assertFalse((self.folder / "log.jsonl").exists())
         with self.game({"ok": True, "in_game": True}):
             code, out = run(["status", "--recovery"])
-            self.assertEqual((code, out["game"]), (0, {"running": True, "in_game": True}))
-            self.assertEqual(set(out["session"]), {"identity", "turn", "id"})
+            self.assertEqual((code, out["game"]), (0, {"running": True, "in_game": True, "dialog_open": None}))
+            self.assertEqual(set(out["session"]), {"identity", "turn", "id", "game_pid", "instance_id", "status"})
 
     def test_recovery_never_assumes_an_unlocked_game_is_idle(self):
         session.lock_path().unlink()
@@ -683,11 +725,23 @@ class MatchIdentity(unittest.TestCase):
         with mock.patch.object(session, "reconcile") as restore:
             for command in (["status", "--recovery"], ["close"]):
                 self.assertEqual(run(command)[1]["error"], "wrong_game")
-            session.take_lock(self.folder, self.saved())
-            session.save(self.folder, dict(self.saved(), id="other"))
+            session.lock_path().unlink()
+            other = self.saved()
+            session.take_lock(self.folder, other)
+            session.save(self.folder, dict(other, id="other"))
             for command in (["status", "--recovery"], ["close"]):
                 self.assertEqual(run(command)[1]["error"], "wrong_game")
             restore.assert_not_called()
+        self.assertFalse((self.folder / "log.jsonl").exists())
+
+    def test_keep_running_never_restores_or_unlocks_an_exited_game(self):
+        with mock.patch.object(session, "game_running", return_value=False), \
+                mock.patch.object(session, "reconcile") as restore:
+            code, out = run(self.expected("close") + ["--keep-running"])
+        self.assertEqual((code, out["error"]), (1, "illegal"))
+        self.assertFalse(any(out[k] for k in ("saved", "exited", "restored", "unlocked")))
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+        restore.assert_not_called()
 
     def test_close_without_expected_dir_keeps_backups_if_exit_is_unverified(self):
         for sequence in ([None], [False, None], [True]):
@@ -711,27 +765,29 @@ class MatchIdentity(unittest.TestCase):
     def test_close_does_not_remove_a_replaced_lock(self):
         def replace_lock(*args, **kwargs):
             session.write_json(session.lock_path(), {"dir": self.tmp.name, "id": "other"})
-            return {}
+            return {"verified": True}
 
-        with mock.patch.object(session, "game_running", return_value=False), \
+        with self.game({"ok": False, "error": "not_connected"}), \
+                mock.patch.object(session, "game_running", return_value=False), \
                 mock.patch.object(session, "reconcile", side_effect=replace_lock):
             code, out = run(["close", "--expected-dir", str(self.folder)])
-        self.assertEqual((code, out["error"]), (1, "illegal"))
+        self.assertEqual((code, out["error"]), (1, "wrong_game"))
         self.assertEqual(matchconfig.active_session()["id"], "other")
         self.assertEqual(self.saved()["status"], "active")
 
-    def test_close_reports_a_missed_checkpoint_even_when_the_game_exits(self):
-        with self.game({"ok": True, "in_game": True}), \
+    def test_close_keeps_the_game_open_on_a_missed_checkpoint(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(222)), \
                 mock.patch.object(session, "game_running", side_effect=[True, False]), \
                 mock.patch.object(session, "same_game", return_value=True), \
                 mock.patch.object(session, "after_start"), \
                 mock.patch.object(session, "checkpoint", side_effect=session.SessionError("modal_open", "对话框未关")), \
-                mock.patch.object(session, "quit_game", return_value={"ok": True}):
+                mock.patch.object(session, "quit_game") as quit_game:
             code, out = run(["close", "--expected-dir", str(self.folder)])
-        self.assertEqual((code, out["ok"]), (0, True))
-        self.assertIn("对话框未关", out["warning"])
-        self.assertIsNone(matchconfig.active_session())
-        self.assertEqual(self.saved()["status"], "paused")
+        self.assertEqual((code, out["error"]), (1, "modal_open"))
+        quit_game.assert_not_called()
+        self.assertFalse(any(out[k] for k in ("saved", "exited", "restored", "unlocked")))
+        self.assertEqual(matchconfig.active_session()["id"], "match")
+        self.assertEqual(self.saved()["status"], "active")
 
     def test_close_keeps_the_lock_and_files_when_the_game_cannot_exit(self):
         with self.game({"ok": True, "in_game": False}), \
@@ -773,6 +829,161 @@ class MatchIdentity(unittest.TestCase):
         quit_game.assert_not_called()
         self.assertEqual(matchconfig.active_session()["id"], "match")
 
+    def expected(self, command):
+        return [command, "--expected-id", "match", "--expected-instance", self.saved()["instance_id"]]
+
+    def test_late_commands_never_reach_another_instance_or_turn(self):
+        state = self.snapshot(223)
+        for command in ("checkpoint", "close"):
+            for k, v in [("--expected-id", "other"), ("--expected-instance", "a"*32), ("--expected-turn", "222")]:
+                with self.subTest(command=command, arg=k), self.game({"ok": True, "in_game": True}, state), \
+                        mock.patch.object(session, "game_running", return_value=True), \
+                        mock.patch.object(session, "quit_game") as quit_game:
+                    code, out = run([command, k, v])
+                    self.assertEqual((code, out["error"]), (1, "wrong_game"))
+                    quit_game.assert_not_called()
+            with self.game({"ok": True, "in_game": True}, state, pid=5150), \
+                    mock.patch.object(session, "game_running", return_value=True):
+                self.assertEqual(run(self.expected(command))[1]["error"], "wrong_game")
+        self.assertEqual(list((self.folder / "saves").iterdir()), [])
+
+    def test_current_progress_is_distinct_and_reloaded_without_overwriting_checkpoint(self):
+        state = self.snapshot(223)
+        state["units"] = [{"id": 1, "x": 8, "y": 8}]
+        with self.game({"ok": True, "in_game": True}, state):
+            self.assertEqual(run(self.expected("checkpoint"))[0], 0)
+        original = self.folder / "saves/T0223.SAV"
+        before = original.read_bytes()
+        state["units"][0].update(x=9, y=9)
+        with self.game({"ok": True, "in_game": True}, state), \
+                mock.patch.object(session, "game_running", return_value=True), \
+                mock.patch.object(session, "after_start"), mock.patch.object(session, "quit_game") as quit_game:
+            code, out = run(self.expected("close") + ["--keep-running"])
+            self.assertEqual((code, out["saved"], out["latest_save"]), (0, True, "P0223.SAV"))
+            self.assertFalse(any(out[k] for k in ("exited", "restored", "unlocked")))
+            self.assertTrue(matchconfig.active_session())
+            quit_game.assert_not_called()
+        state["units"][0]["id"] = 15
+        with self.game({"ok": True, "in_game": True}, state), \
+                mock.patch.object(session, "game_running", side_effect=[True, False, False, False]), \
+                mock.patch.object(session, "after_start"), \
+                mock.patch.object(session, "quit_game", return_value={"ok": True, "exited": True}):
+            code, out = run(self.expected("close"))
+            self.assertEqual((code, out["latest_save"]), (0, "P0223.SAV"))
+            self.assertTrue(all(out[k] for k in ("saved", "exited", "restored", "unlocked")))
+        self.assertEqual(before, original.read_bytes())
+        self.assertIsNone(matchconfig.active_session())
+        old_instance = self.saved()["instance_id"]
+        with self.game({"ok": True, "in_game": False}, state), mock.patch.object(session, "ensure_menu"), \
+                mock.patch.object(session, "load_game", side_effect=lambda p: {"ok": True, "file": str(p)}) as loader:
+            code, out = run(["resume", str(self.folder)])
+            self.assertEqual(code, 0, out)
+            self.assertFalse(out["attached"])
+            self.assertNotEqual(old_instance, out["instance_id"])
+            loader.assert_called_once_with(self.folder.resolve() / "saves/P0223.SAV")
+        (self.folder / "saves/P0223.SAV").write_bytes(b"partial")
+        with mock.patch.object(session, "load_game") as loader:
+            with self.assertRaises(session.SessionError):
+                session.load_latest(self.folder)
+            loader.assert_not_called()
+
+    def test_save_truncation_keeps_the_game_running_and_refuses_unverified_checkpoint(self):
+        baseline = self.folder / "saves/start.SAV"
+        baseline.write_bytes(native(222))
+        session.save(self.folder, dict(self.saved(), save_layout=matchsaves.mge_layout(baseline)))
+        for data in (b"", native(223)[:5000], native(223)[:14000], native(223)[:-1]):
+            def partial(target):
+                target.write_bytes(data)
+                return {"ok": True, "file": str(target), "bytes": len(data)}
+            with self.game({"ok": True, "in_game": True}, self.snapshot(223)), \
+                    mock.patch.object(session, "game_running", return_value=True), \
+                    mock.patch.object(session, "after_start"), mock.patch.object(session, "quit_game") as quit_game, \
+                    mock.patch.object(matchsaves, "save_game", side_effect=partial):
+                code, out = run(self.expected("close"))
+                self.assertEqual((code, out["saved"], out["unlocked"]), (1, False, False))
+                quit_game.assert_not_called()
+                self.assertTrue(matchconfig.active_session())
+                self.assertEqual(self.saved()["turn"], 222)
+                self.assertFalse((self.folder / "saves/T0223.SAV").exists())
+        (self.folder / "saves/T0223.SAV").touch()
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
+            self.assertEqual(run(self.expected("checkpoint"))[0], 1)
+        self.assertEqual(self.saved()["turn"], 222)
+
+    def test_recover_exited_rejects_missing_corrupt_and_wrong_root_sources(self):
+        folder = self.folder / "backup"
+        manifest = folder / "manifest.json"
+        data = manifest.read_bytes()
+        live = self.install / "CIV2.DAT"
+        live.write_bytes(b"live")
+        def rejected():
+            with self.game({"ok": False, "error": "not_connected"}), \
+                    mock.patch.object(session, "game_running", return_value=False):
+                code, out = run(self.expected("recover-exited"))
+                self.assertEqual((code, out["restored"], out["unlocked"]), (1, False, False))
+            self.assertTrue(matchconfig.active_session())
+            self.assertEqual(live.read_bytes(), b"live")
+
+        manifest.unlink()
+        rejected()
+        manifest.write_bytes(data)
+        replacement = self.folder / "other"
+        replacement.mkdir()
+        (replacement / "civ2.exe").touch()
+        with mock.patch.dict(os.environ, CIV2AGENT_GAME=str(replacement)):
+            rejected()
+        (folder / self.saved()["instance_id"] / "CIV2.DAT").write_bytes(b"corrupt")
+        rejected()
+
+    def test_recover_exited_survives_interrupted_copy_and_is_idempotent(self):
+        live = self.install / "CIV2.DAT"
+        live.write_bytes(b"live")
+        cmd = self.expected("recover-exited")
+        with self.game({"ok": False, "error": "not_connected"}), \
+                mock.patch.object(session, "game_running", return_value=False):
+            with mock.patch("civ2lib.preservation.shutil.copy2", side_effect=OSError()):
+                code, out = run(cmd)
+                self.assertEqual((code, out["restored"], out["unlocked"]), (1, False, False))
+                self.assertEqual(live.read_bytes(), b"live")
+                self.assertTrue(matchconfig.active_session())
+            code, out = run(cmd)
+            self.assertEqual((code, out["saved"], out["exited"], out["restored"], out["unlocked"]),
+                             (0, False, True, True, True))
+            self.assertEqual(live.read_bytes(), b"user settings")
+            self.assertIsNone(matchconfig.active_session())
+            with mock.patch.object(session, "reconcile") as restore:
+                self.assertTrue(run(cmd)[1]["already_recovered"])
+                restore.assert_not_called()
+            another = self.folder.parent / "another"
+            another.mkdir()
+            session.take_lock(another, {"id": "another"})
+            self.assertEqual(matchconfig.active_session()["id"], "another")
+
+    def test_recover_exited_never_claims_live_unknown_or_replaced_lock(self):
+        cmd = self.expected("recover-exited")
+        for running in (True, None):
+            with self.game({"ok": False, "error": "not_connected"}), \
+                    mock.patch.object(session, "game_running", return_value=running), \
+                    mock.patch.object(session, "reconcile") as restore:
+                self.assertEqual(run(cmd)[0], 1)
+                restore.assert_not_called()
+        session.write_json(session.lock_path(), dict(matchconfig.active_session(), instance_id="f"*32))
+        with mock.patch.object(session, "reconcile") as restore:
+            self.assertEqual(run(cmd)[1]["error"], "wrong_game")
+            restore.assert_not_called()
+        self.assertEqual(matchconfig.active_session()["instance_id"], "f"*32)
+
+    def test_abnormal_exit_after_attachment_recovers_only_the_last_saved_turn(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(222)):
+            self.assertEqual(run(self.expected("checkpoint"))[0], 0)
+        with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
+            self.assertEqual(run(["resume", str(self.folder)])[1]["turn"], 223)
+        with self.game({"ok": False, "error": "not_connected"}), \
+                mock.patch.object(session, "game_running", return_value=False):
+            code, out = run(self.expected("recover-exited"))
+        self.assertEqual((code, out["saved"], out["turn"], out["latest_save"]), (0, False, 222, "T0222.SAV"))
+        self.assertEqual(self.saved()["turn"], 222)
+
     def test_the_game_leaving_the_match_ends_it(self):
         with self.game({"ok": True, "in_game": False}):
             code, out = run(["checkpoint"])
@@ -782,7 +993,7 @@ class MatchIdentity(unittest.TestCase):
         with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
             code, out = run(["checkpoint"])
         self.assertEqual(out["error"], "game_over")
-        with mock.patch.object(session, "game_running", lambda: False):
+        with self.game({"ok": False, "error": "not_connected"}), mock.patch.object(session, "game_running", lambda: False):
             code, out = run(["close"])
         self.assertEqual(code, 0)
         self.assertEqual(self.saved()["status"], "ended")

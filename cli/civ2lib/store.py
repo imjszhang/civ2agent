@@ -4,9 +4,10 @@ import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 
-from civ2lib.config import active_session, games_dir
+from civ2lib.config import games_dir
 from civ2lib.pipe import fail
 
 class SessionError(Exception):
@@ -80,48 +81,72 @@ def lock_path():
 
 
 def live_lock():
-    """The lock whose directory is still there. A lock pointing nowhere is removed."""
-    active = active_session()
-    if not active:
+    """Only a missing lock means idle. A stale or unreadable lock needs recovery."""
+    file = lock_path()
+    try:
+        if file.is_symlink():
+            raise ValueError("link")
+        lock = json.loads(file.read_text(encoding="utf-8"))
+        if not isinstance(lock, dict) or not isinstance(lock.get("dir"), str) or not lock["dir"]:
+            raise ValueError("invalid lock")
+        if not isinstance(lock.get("id"), str) or not lock["id"]:
+            raise ValueError("invalid id")
+        return lock
+    except FileNotFoundError:
         return None
-    directory = active.get("dir")
-    if isinstance(directory, str) and Path(directory).is_dir():
-        return active
-    lock_path().unlink(missing_ok=True)
-    return None
+    except (ValueError, OSError) as exc:
+        raise SessionError("game_fault", "无法确认活动锁，保留现场供核对") from exc
 
 
 def take_lock(path, session):
-    """Create the lock exclusively. The same game may take it again; a lock
-    whose directory is gone is replaced."""
-    path = Path(path).resolve()
+    """Publish a complete lock exclusively. A new run, even of this game, gets its own ID."""
+    path = path.resolve()
+    if path.parent != games_dir().resolve() or path.name != session.get("id"):
+        raise SessionError("wrong_game", "游戏局目录与局号不符")
     lock = lock_path()
     lock.parent.mkdir(parents=True, exist_ok=True)
-    record = {"id": session["id"], "dir": str(path), "since": now()}
-    for _ in range(3):
-        try:
-            with lock.open("x", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
-            return
-        except FileExistsError:
-            active = live_lock()
-            if active is None:
-                continue
-            if Path(active["dir"]).resolve() == path:
-                write_json(lock, record)
-                return
-            raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
-    raise SessionError("illegal", "游戏局的锁正在被占用，先 close")
+    run = uuid.uuid4().hex
+    record = {"id": path.name, "dir": str(path), "since": now(), "instance_id": run}
+    tmp = lock.with_name(".lock-" + run)
+    try:
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        # Link an already complete file. O_EXCL followed by write can leave an empty lock.
+        os.link(tmp, lock)
+    except FileExistsError:
+        active = live_lock()
+        if active is not None and active["id"] == path.name and Path(active["dir"]).resolve() == path \
+                and active.get("instance_id") and active["instance_id"] == session.get("instance_id"):
+            return active
+        raise SessionError("illegal", "游戏局的锁正在被占用，先核对现场")
+    finally:
+        tmp.unlink(missing_ok=True)
+    session["instance_id"] = run
+    return record
 
 
-def require_active():
-    active = active_session()
+def locked_session(active, path):
+    if path.parent != games_dir().resolve() or path.name != active.get("id"):
+        raise SessionError("wrong_game", "进行中的游戏局与锁定目录不符")
+    try:
+        session = load(path)
+    except (ValueError, OSError) as exc:
+        raise SessionError("game_fault", "活动局记录缺失或损坏，保留锁") from exc
+    if session.get("id") != active["id"] or not active.get("instance_id") \
+            or session.get("instance_id") != active["instance_id"]:
+        raise SessionError("wrong_game", "游戏局记录或运行实例与锁不符")
+    return session
+
+
+def require_active(expected_id=None, expected_instance=None):
+    active = live_lock()
     if not active:
         raise SessionError("illegal", "没有进行中的游戏局；用 new 或 resume")
     path = Path(active["dir"]).resolve()
-    if not (path / "session.json").is_file():
-        raise SessionError("game_fault", f"锁指向的目录不是游戏局：{path}")
-    return path, load(path)
+    session = locked_session(active, path)
+    if (expected_id is not None and expected_id != session["id"]) or \
+            (expected_instance is not None and expected_instance != session["instance_id"]):
+        raise SessionError("wrong_game", "预期局号或实例与当前游戏局不符")
+    return path, session
 
 
 def new_id(slug):

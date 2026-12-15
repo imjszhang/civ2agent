@@ -9,6 +9,14 @@ export type RuntimeEvent = {
 };
 
 export type GameView = {
+  id?: string | null;
+  instance_id?: string | null;
+  process_id?: number | null;
+  dialog_id?: string | null;
+  /** Distinct from lease revision. Writes and session transitions invalidate earlier reads. */
+  state_version?: number;
+  fresh?: boolean;
+  running?: boolean | null;
   connected: boolean;
   busy: boolean;
   reason: string;
@@ -121,6 +129,8 @@ export type DialogBrief = {
 };
 
 export type SessionView = {
+  instance_id?: string;
+  game_pid?: number;
   id: string;
   dir: string;
   since: string;

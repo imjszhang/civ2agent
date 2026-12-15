@@ -2,27 +2,42 @@
 
 在代理的 MCP 设置中添加 Streamable HTTP 服务。默认本机地址为 http://127.0.0.1:4732/mcp，远端使用游戏主机可访问的局域网地址。观察页在同一地址的根路径。令牌使用客户端的密钥配置传入 Authorization Bearer 头。未配置时说明缺口，不在项目文件中写密钥。
 
+## 写入参数
+
+先读 server_info、read_game 和目标工具 schema。用本次会话独有的 client 领取操作权，保管好 lease，续领和交回都要带它。名字相同无法续领或释放其他会话的租约。领取、交回和 recover_game 不用 request_id。下表中的业务写入都传 lease 和全局唯一 request_id，再按工具传这些参数。
+
+| 工具 | 参数与核对 |
+|---|---|
+| start_game、resume_game、import_save | 开局传 spec，续玩传目标 id，导入传新 id 和 data。记录开局或续玩回执中的 id、instance_id、game_pid 和 turn。 |
+| write_strategy、write_notes | 传本次运行的 id、instance_id、text，全文替换。 |
+| events、局内动作、checkpoint、close_game | 传 id、instance_id 和最新现场 turn。用 game_status 的活动局信息与 state 里的 game_pid、turn 核实归属。events 会消费队列，不能用来恢复核查。 |
+| respond、窗口内的 close-city、rates、produce | 除局内参数外，还要从 dialog 重新取 dialog_id。即使窗口标题相同也先重读。 |
+| recover_exited | 传 id、instance_id，仅在确认本局已退出、获授权恢复时使用。核对 restored 和 unlocked，以 latest_save 为准。 |
+
+read_game 是缓存。fresh 不为 true、busy、连接中断或实例不符时不能依赖旧画面派发。revision 对应租约，state_version 对应画面版本。新开或重载后必须更新 instance_id，即使局号和回合相同。已确认退出可见 running=false，管道失联时 running=null 表示状态未确认。
+
 start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":"large","civs":7,"barbarians":"restless","rules":"standard"}`。以主机支持的文明名称和参数为准。guide、rule 与 spec 并列。原生存档先经资料库导入，再用 resume_game 指定生成的 id。
 
 用 respond 选择当前真实选项，move 使用 state 返回的单位编号和相邻坐标，produce 使用城市编号和项目名称。用 end-turn 前核对尚未行动的单位和用户限制。观察到 game_over 后不要在主菜单继续回答。手动移交期间保持只读。
 
-write_strategy 与 write_notes 都传 id、text、lease，全文替换。策略首行写「# 第 42 回合 · 本回合目标」，下设「## 这一回合的做法」「## 法则核对」。笔记记录文明、最近确认回合、长期目标、重要决策和下一步。
+策略首行写「# 第 42 回合 · 本回合目标」，下设「## 这一回合的做法」「## 法则核对」。笔记记录文明、最近确认回合、长期目标、重要决策和下一步。
 
 ## 跨进程接续
 
-对局 id 用来选择存档。state 中城市和单位的 id 只在当前游戏现场内关联事件，加载后可能重新分配。不要拿实体 id 当命令参数。resume_game 后先核实返回的对局 id、attached、loaded 和回合。attached=true 仅表示接入现场。实际读档时核对文件名。重新调用 state(only="civ,cities,units")，按文明、城市名和位置、单位类型和位置等核对现场，用当前 index 执行命令。位置相同且无法区分的单位先查更多状态，仍不唯一就停止。历史 index 也不能直接复用。
+对局 id 用来选择存档。state 中城市和单位的 id 只在当前游戏现场内关联事件，加载后可能重新分配。不要拿实体 id 当命令参数。resume_game 后先核实返回的对局 id、attached、loaded 和回合。attached=true 仅表示接入现场。实际读档时核对 loaded 与最近确认的 latest_save。T####.SAV 是回合开始时的存档，P####.SAV 可包含同回合后续变化。暂停存盘时先确认 saved，再分别核实 exited、restored 和 unlocked。keep_running 保留进程和活动锁。重新调用 state(only="civ,cities,units")，按文明、城市名和位置、单位类型和位置等核对现场，用当前 index 执行命令。位置相同且无法区分的单位先查更多状态，仍不唯一就停止。历史 index 也不能直接复用。
 
 ## 动作回执
 
-end-turn、move、goto、found-city 和 close-city 的新回执提供 turn_before、turn_after、turn_advanced、action_applied、requires_response 和 pending_action。按实际回合差计数。字段缺失、为 null 或与现场冲突时先查 dialog 和 state，不盲目重发。
+逐步核对局内动作回执中的 turn_before、turn_after、turn_advanced、action_applied、requires_response 和 pending_action。按实际回合差计数。字段缺失、为 null 或与现场冲突时先查 dialog 和 state，不盲目重发。
 
-- end-turn 可能只确认上一轮已完成，ok=true 且 turn_advanced=false 不计新回合。若 turn_ended=false 且弹窗已处理，先取最新回合。到达目标立即停止推进。仅在确认仍需推进、画面正常且没有未决操作时继续。
+- effect 为 blocked 表示受阻，unchanged 表示未观察到变化，partial 表示部分生效，applied 表示已生效，unknown 表示尚未确认。另查 dispatched、raw_ok、raw_error 和 requires_response。动作可能已完成且仍需要处理下一个窗口。后读失败不能证明窗口已关。
+- end-turn 的 acknowledgement=true 表示只确认上一轮已完成，ok=true 且 turn_advanced=false 不计新回合。若 turn_ended=false 且弹窗已处理，先取最新回合。到达目标立即停止推进。仅在确认仍需推进、画面正常且没有未决操作时继续。
 - modal_open 可能发生在动作生效之后。先查看实际对话框或城市、税率窗口，再按屏幕处理。requires_response 提示检查交互，不授权自动点击。pending_action 只提示需要核对的动作，不是可重发队列。建城后查城市位置，移动后查单位和移动力，关闭城市后核对 city_window。遇到超时先核对现场，不自动重试。
 
 ## 断线、超时和接管
 
-网关支持 request_id 时，每个带此参数的写操作使用新的唯一编号，例如本会话 client 附加递增序号。只用字母、数字、点、下划线、冒号或连字符，共 1 至 96 位。不要放入凭据。回包丢失、超时或 duplicate_request 时停止写入，调用 read_game(request_id) 查 requested_write。running 等待，completed 核对 ok、动作回执与现场，unknown 或查不到时保留不确定结论。网关仅在本次进程保留最近 512 个编号。任何情况都不要自动重发或换编号重放。
+每个逻辑写操作在发出前生成并保存唯一 request_id，例如 UUID。编号限 1 至 96 位 ASCII 字母、数字、点、下划线、冒号或连字符。不要放入凭据。网关持久保存请求摘要，重启后原编号仍有效。遇到超时、回包丢失、duplicate_request 或 request_conflict，先停止写入，调用 read_game(request_id) 查 requested_write。running 等待，completed 核对 ok、动作效果与现场，unknown 或查不到时保留不确定结论。不得自动重发或换号重放。
 
-重连先看 read_game 和 game_status()。用户接管时旧租约立即失效，等用户交回并授权再以本会话身份 claim。持有效租约时调用 recover_game(id,lease)，已知现场回合可附 turn。若 recovery_required=true，必须先通过这一步才能继续写入。核实当前局、回合、年份、文明、城市、单位和窗口，未决弹窗先查 dialog。仅在已确认无活动局且需要核实空闲时用空 id。完成核对不会执行之前的命令，不能确定效果时停止并报告。
+重连先看 read_game 和 game_status()。用户接管时旧租约立即失效，等用户交回并授权再 claim。持有效租约时调用 recover_game(id,instance_id,lease,turn)，turn 用最新现场值，已退出或未进入游戏时省略。仅在确认无活动局且需核实空闲时传空 id，省略 instance_id 和 turn。开局、续局、存盘、策略、笔记或导入的结果未知时，附加 resolve_request_id=原操作编号。检查返回的 recovery_required。即使 ok=true，也可能仍有未决请求。核查不会重发命令。仅在 pending_dialog=true 时按最新窗口编号处理必要应答或关闭窗口。无法证明结果时保持暂停，报告未决编号和最后确认的现场，必要时交回操作权。
 
 接续仍在运行的对局时，先以 get_context(id,compact=true) 核实精简交接内容，另读完整 get_context(id) 取得目标、攻略和法则。核对 read_record(part="notes") 与上一份 read_record(part="strategy",turn=...)，再查 dialog 和最新 state。确认交接信息与现场一致后再决策。交接时保留现场，写下当前回合、已执行的操作和下一步，release 后用 read_game 核对操作权。

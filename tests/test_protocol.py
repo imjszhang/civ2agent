@@ -42,7 +42,7 @@ class Schema(unittest.TestCase):
         self.assertEqual(write, {name for name, op in SCHEMA["ops"].items() if op["write"]})
 
     def test_response_fields_are_written_by_the_dll(self):
-        missing = [name for name in SCHEMA["responses"]["hello"] if not quoted(name)]
+        missing = [name for op in ("hello", "menu") for name in SCHEMA["responses"][op] if not quoted(name)]
         snap = SCHEMA["responses"]["snapshot"]
         for section, names in snap.items():
             missing += [f"{section}.{name}" for name in names if not quoted(name)]
@@ -68,6 +68,24 @@ class Schema(unittest.TestCase):
         self.assertEqual(civ2ctl.PROTOCOL, SCHEMA["protocol"])
         version = re.search(r"kProtocolVersion = (\d+)", GAME_H)
         self.assertEqual(int(version.group(1)), SCHEMA["protocol"])
+
+    def test_guard_fields_and_cli_receipts(self):
+        from civ2lib import commands, receipts
+        schema = SCHEMA["cli_receipt"]
+        self.assertEqual(receipts.TRACKED, set(schema["commands"]))
+        self.assertEqual(receipts.TRACKED, {name.replace("_", "-") for name in SCHEMA["acts"]} | {"end-turn"})
+        for op in ("act", "end_turn"):
+            self.assertTrue({"expected_pid", "expected_turn"} <= set(SCHEMA["ops"][op]["fields"]))
+        self.assertIn("dialog_id", SCHEMA["ops"]["act"]["fields"])
+        protected = {cmd.name for cmd in commands.COMMANDS if any(p.name == "dialog_id" for p in cmd.params)}
+        self.assertEqual(protected, {"respond", "produce", "close-city", "rates"})
+        self.assertTrue({"dialog_id", "game_pid"} <= set(commands.STATE_ALWAYS))
+        for outcome in schema["effects"]:
+            result = receipts.receipt("move", {"ok": True}, {}, {}, outcome, True)
+            self.assertTrue(set(schema["fields"]) <= set(result))
+            self.assertIn(f"`{outcome}`", DOC)
+        for field in schema["fields"] + ["expected_pid", "expected_turn", "dialog_id", "game_pid"]:
+            self.assertIn(f"`{field}`", DOC)
 
     def test_names_are_in_the_document(self):
         for name in list(SCHEMA["ops"]) + SCHEMA["acts"]:

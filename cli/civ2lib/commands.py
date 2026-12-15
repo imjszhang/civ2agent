@@ -1,6 +1,7 @@
 """The command table, and the requests it builds."""
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from civ2lib.dialogs import (
     choose, load_game, quit_game, save_game,
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
-from civ2lib.store import started
+from civ2lib.store import SessionError, require_active, started
 from civ2lib import receipts
 
 class UsageError(Exception):
@@ -75,7 +76,7 @@ def build_respond(command, args):
 STATE_FIELDS = ("civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
                 "city_window", "tax_window", "notice", "dialog")
 STATE_ALWAYS = ("ok", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit",
-                "move_unit")
+                "move_unit", "game_pid", "dialog_id")
 
 
 def build_state(command, args):
@@ -116,7 +117,7 @@ def session_guard(action):
                 f"游戏局 {session.get('id')} 正在进行，{action} 由 civ2session.py 管理，agent 不能自己做")
 
 
-def respond_guard(connect_s):
+def respond_guard(connect_s, request):
     """Once the match got going, a dialog outside it (the main menu, the start
     dialogs, loading a save) only leads to another game."""
     lock = active_session()
@@ -124,13 +125,15 @@ def respond_guard(connect_s):
         return None
     try:
         session = json.loads((Path(lock["dir"]) / "session.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, KeyError):
+        return fail("session_policy", "无法核实游戏局，未回答窗口")
     if not started(session):
         return None
-    screen = transact({"op": "menu"}, connect_s=connect_s)
-    if not screen.get("ok") or screen.get("in_game") is not False:
-        return None
+    screen = receipts.send(transact, {"op": "menu"}, connect_s)
+    if not screen["ok"]:
+        return screen
+    if screen.get("in_game") is True:
+        return receipts.guard(request, screen)
     title = (screen.get("dialog") or {}).get("title") or "游戏菜单"
     return fail("session_policy",
                 f"游戏局 {session.get('id')} 已经开局，但游戏现在不在这一局里（屏幕上是「{title}」），"
@@ -173,6 +176,7 @@ def local_config(_args, _connect_s):
     return {"op": "config"}, {"ok": True, "game": game, "games_dir": games}
 
 
+WINDOW = Param("dialog_id", "string", "最新 dialog 或 state 返回的窗口编号，窗口已变时拒绝执行")
 UNIT = Param("unit", "integer", "己方单位的 index，取自 state 的 units", required=True)
 TARGET_X = Param("x", "integer", "目标格的 x", required=True)
 TARGET_Y = Param("y", "integer", "目标格的 y", required=True)
@@ -194,7 +198,7 @@ COMMANDS = (
             build=request("events")),
     Command("respond", "act",
             "回答当前对话框，相当于玩家点选一项；先用 dialog 看选项。via 为 mouse 的对话框要用真实鼠标点，期间不要动鼠标。",
-            params=(Param("option", "integer", "dialog.options 里的 index"),
+            params=(WINDOW, Param("option", "integer", "dialog.options 里的 index"),
                     Param("text", "string", "选项的文字，与 dialog.options 里的 text 完全一致"),
                     Param("edit", "strings", "先在输入框里填字再选，按输入框的顺序，可给多次（自定地图尺寸有横、纵两个）；"
                           "城市名最多 15 字节、领袖名 23 字节，汉字算 2 字节", wire="edits"),
@@ -216,17 +220,17 @@ COMMANDS = (
     Command("produce", "act",
             "改城市的生产，和玩家一样：打开城市窗口，按「更改」，从游戏给的列表里选，再关上窗口。"
             "不给 --item 和 --item-id 时只返回可选项（options），不改生产。游戏弹出确认框时返回 modal_open，用 respond 回答。",
-            params=(Param("city", "integer", "己方城市的 index，取自 state 的 cities", required=True),
+            params=(WINDOW, Param("city", "integer", "己方城市的 index，取自 state 的 cities", required=True),
                     Param("item", "string", "要造的项目，可选项里的 name"),
                     Param("item_id", "integer", "要造的项目，可选项里的 id")),
             build=build_produce),
     Command("close-city", "act",
             "关上城市窗口，相当于按窗口里的「退出」。游戏等城市窗口关上（city_window.modal 为 true）时用它继续。",
-            build=request("act", "close_city")),
+            params=(WINDOW,), build=request("act", "close_city")),
     Command("rates", "act",
             "设税收和科学比例（各 0 到 10，即 0% 到 100%，奢侈是剩下的），和玩家一样在税率窗口里拖滑块再确定；"
             "超过政体上限（max_rate）就拒绝，比例不变。游戏自己打开税率窗口时（tax_window 不为 null）也用它。",
-            params=(Param("tax", "integer", "税收比例 0-10", required=True),
+            params=(WINDOW, Param("tax", "integer", "税收比例 0-10", required=True),
                     Param("science", "integer", "科学比例 0-10", required=True)),
             build=request("act", "rates", timeout_ms=20000)),
     Command("revolt", "act",
@@ -319,6 +323,10 @@ def build_parser():
         add_globals(p, suppress=True)
         for param in command.params:
             add_param(p, param)
+        if command.name in receipts.TRACKED or command.name == "events":
+            p.add_argument("--expected-id", help="预期游戏局号")
+            p.add_argument("--expected-instance", help="预期游戏运行实例")
+            p.add_argument("--expected-turn", type=int, help="预期回合")
     p = sub.add_parser("tools", help="输出全部命令的 JSON Schema，可直接作为 agent 的工具定义。")
     add_globals(p, suppress=True)
     p = sub.add_parser("call", help="调试用。玩的时候不要用：PowerShell 会吃掉 JSON 引号。用各命令自己的旗标。参数为 - 时从 stdin 读。")
@@ -403,15 +411,58 @@ def call_args(name, text):
     return command, argparse.Namespace(**values)
 
 
+def bind_game(args, request):
+    """Resolve CLI guards locally. Only PID, turn and window go to the pipe."""
+    expected = {}
+    for field in ("id", "instance", "turn"):
+        flag = getattr(args, "expected_" + field, None)
+        env = os.environ.get("CIV2_EXPECTED_" + field.upper())
+        if flag is not None and env is not None and str(flag) != env:
+            return fail("wrong_game", "参数与网关指定的对局不符")
+        expected[field] = flag if flag is not None else env
+    if all(value is None for value in expected.values()):
+        return None  # legacy local play, without a caller's identity assertion
+    if not expected["id"] or not expected["instance"]:
+        return fail("wrong_game", "缺少预期局号或运行实例")
+    try:
+        _, session = require_active(expected["id"], expected["instance"])
+    except SessionError as exc:
+        return exc.response
+    pid = session.get("game_pid")
+    if type(pid) is not int or pid <= 0:
+        return fail("wrong_game", "无法核实本局游戏进程")
+    request["expected_pid"] = pid
+    turn = expected["turn"]
+    if turn is not None:
+        if not str(turn).isascii() or not str(turn).isdecimal() or len(str(turn)) > 9:
+            return fail("usage", "预期回合必须是非负整数")
+        request["expected_turn"] = int(turn)
+    return None
+
+
 def run(command, args, connect_s):
     """Run one command; returns (request, response)."""
     if command.local:
         return command.local(args, connect_s)
     req = command.build(command, args)
     if command.name in receipts.TRACKED:
-        response = receipts.execute(command.name, req, connect_s, transact)
-    elif command.answers_dialog:
-        response = respond_guard(connect_s) or choose(req, connect_s=connect_s)
+        refused = bind_game(args, req)
+        if not refused and command.answers_dialog:
+            refused = respond_guard(connect_s, req)
+        if refused:
+            response = receipts.blocked(command.name, refused)
+        elif command.answers_dialog:
+            response = choose(req, connect_s=connect_s)
+        else:
+            response = receipts.execute(command.name, req, connect_s, transact)
+    elif command.name == "events":
+        # This read consumes the queue. Check identity without draining it.
+        expected = {}
+        refused = bind_game(args, expected)
+        if not refused and expected:
+            sample = receipts.observe(transact, connect_s)
+            refused = receipts.guard(expected, sample) if sample["ok"] else sample
+        response = refused or transact(req, connect_s=connect_s)
     else:
         response = transact(req, connect_s=connect_s)
     if command.after:

@@ -14,11 +14,11 @@ import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
 import { pageRecord } from "./atlas.js";
 import { ruleHash } from "./record.js";
 import { readActive } from "./follow.js";
-import { CHECKPOINT_MS, openGame, runSession, sessionEnv } from "./session.js";
+import { CHECKPOINT_MS, expectedArgs, openGame, runSession, sessionEnv } from "./session.js";
 import type { DashboardOptions } from "./server.js";
 import type { Snapshot } from "./types.js";
 
-const PAGE_TOOLS = new Set(["respond", "end-turn", "move", "produce", "rates", "checkpoint"]);
+const PAGE_TOOLS = new Set(["close-city", "respond", "end-turn", "move", "produce", "rates", "checkpoint"]);
 
 export type RouteDeps = {
   options: DashboardOptions;
@@ -49,7 +49,9 @@ export function createRouter(deps: RouteDeps) {
   async function handlePlay(req: IncomingMessage, res: ServerResponse) {
     if (req.method === "GET") {
       const held = cookieValue(header(req, "cookie"), LEASE_COOKIE);
-      sendJson(res, 200, { ok: true, holding: gate.owns(held, "page") });
+      const id = new URL(req.url!, "http://localhost").searchParams.get("request_id");
+      if (id !== null && !validRequestId(id)) return sendJson(res, 400, { ok: false, error: "usage" });
+      sendJson(res, 200, { ok: true, holding: gate.owns(held, "page"), ...(id ? gate.writeStatus(id) : {}) });
       return;
     }
     if (req.method !== "POST") {
@@ -95,7 +97,7 @@ export function createRouter(deps: RouteDeps) {
     }
     if (body.op === "recover") {
       const result = await runMutation(gate, "recover_game", lease, "page",
-        () => inspectGame(options, body.id, body.turn, gate.writeStatus().last_write), deps.markWrite);
+        () => inspectGame(options, body.id, body.turn, gate.writeStatus().last_write, body.instance_id), deps.markWrite, undefined, body);
       sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
       return;
     }
@@ -112,10 +114,10 @@ export function createRouter(deps: RouteDeps) {
       ? body.args as Record<string, unknown> : {};
     const result = await runMutation(gate, tool, lease, "page", async () => {
       if (tool === "checkpoint") {
-        return runSession(options.python, options.session, options.gamesDir, ["checkpoint"], CHECKPOINT_MS, lease);
+        return runSession(options.python, options.session, options.gamesDir, ["checkpoint", ...expectedArgs(body)], CHECKPOINT_MS, lease, { request_id: body.request_id });
       }
-      return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args), sessionEnv(options.gamesDir, lease));
-    }, deps.markWrite, body.request_id);
+      return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args), sessionEnv(options.gamesDir, lease, body));
+    }, deps.markWrite, body.request_id, { ...body, dialog_id: args.dialog_id });
     sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
   }
 

@@ -52,7 +52,6 @@ test("a second mutation is rejected and observe does not spawn", async () => {
   assert.equal(spawned, 1);
   assert.equal(gate.takeover(gate.view().revision).error, "busy");
   assert.equal(gate.release(lease, "mcp").error, "busy");
-  assert.equal(gate.releaseNamed("甲").error, "busy");
   assert.equal(gate.leaseId(), lease);
   release();
   assert.equal((await running).ok, true);
@@ -69,6 +68,8 @@ test("request IDs reserve concurrent writes and retain only bounded, sanitized r
   gate.end("move", { ok: false, error: "modal_open", reason: lease, text: "private", turn_before: 7, turn_after: 7,
     turn_advanced: false, action_applied: true, requires_response: true });
   assert.deepEqual(gate.writeStatus("m.0").requested_write, {
+    id: null, instance_id: null, turn: null, resolved: false, phase: "returned", raw_ok: null, raw_error: null, dialog_id: null, effect: null, dispatched: null, acknowledgement: null,
+    digest: gate.writeStatus("m.0").requested_write!.digest,
     request_id: "m.0", command: "move", source: "mcp", status: "completed", ok: false, error: "modal_open",
     turn_before: 7, turn_after: 7, turn_advanced: false, action_applied: true, requires_response: true,
   });
@@ -115,19 +116,20 @@ test("ongoing writes prevent expiry, and an expired lease cannot be taken over",
   assert.notEqual(second.lease, first.lease);
 });
 
-test("MCP can reclaim and release by name, without disclosing a lease to another client", () => {
+test("MCP requires proof of the original lease, even for a client with the same name", () => {
   const gate = new Gate(60_000, () => 0);
   const held = gate.claim("甲", "mcp");
   const revision = gate.view().revision;
-  assert.equal(gate.claim("甲", "mcp").lease, held.lease);
+  assert.equal(gate.claim("甲", "mcp").error, "busy");
+  assert.equal(gate.claim("甲", "mcp", String(held.lease)).lease, held.lease);
   assert.equal(gate.view().revision, revision);
   const other = gate.claim("乙", "mcp");
   assert.equal(other.error, "busy");
   assert.equal(other.holder, "甲");
   assert.equal(other.source, "mcp");
   assert.equal("lease" in other, false);
-  assert.equal(gate.releaseNamed("乙").ok, false);
-  assert.equal(gate.releaseNamed("甲").ok, true);
+  assert.equal(gate.release("甲", "mcp").ok, false);
+  assert.equal(gate.release(String(held.lease), "mcp").ok, true);
   assert.equal(gate.leaseId(), null);
 });
 
@@ -158,7 +160,6 @@ test("page and MCP leases stay separate even with the same name or a known id", 
     assert.equal(result.error, "illegal");
     assert.equal(gate.release(lease, other).error, "illegal");
     if (source === "page") {
-      assert.equal(gate.releaseNamed("观察页").error, "illegal");
       assert.equal(gate.claim("观察页", "page").error, "busy");
       assert.equal(gate.claim("观察页", "page", "stale").error, "busy");
       assert.equal(gate.claim("观察页", "page", lease).lease, lease);
@@ -199,13 +200,13 @@ test("a stale takeover cannot replace a new lease with the same name and source"
   assert.equal(gate.leaseId(), next.lease);
 });
 
-test("a read does not block a mutation", async () => {
+test("a read does not block a mutation and drops its stale result", async () => {
   const gate = new Gate(60_000, () => 0);
   const held = gate.claim("甲", "mcp");
   const read = whenIdle(gate, async () => "ran", reason => reason);
   const result = await runMutation(gate, "resume_game", String(held.lease), "mcp", async () => ({ ok: true }));
   assert.equal(result.ok, true);
-  assert.equal(await read, "ran");
+  assert.match(await read, /已变化/);
 });
 
 test("game ids stay inside one directory level", async () => {
@@ -253,10 +254,10 @@ test("play tools omit saves, loads, quits and launch commands", () => {
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
   const tools = mcpTools(fixture);
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names.slice(0, 24), [
+  assert.deepEqual(names.slice(0, 25), [
     "server_info", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
     "list_presets", "read_preset", "write_notes", "write_strategy", "list_saves", "import_save",
-    "claim", "release", "list_games", "game_status", "read_game", "recover_game", "read_record",
+    "claim", "release", "recover_exited", "list_games", "game_status", "read_game", "recover_game", "read_record",
     "pack_game", "start_game", "resume_game", "checkpoint", "close_game",
   ]);
   for (const hidden of ["save-game", "load-game", "quit-game", "wait-ready", "skip-intro"]) {
@@ -354,6 +355,8 @@ if (args[0] === "tools") {
   }
 });
 
+const context = { id: "match", instance_id: "a".repeat(32), turn: 7 };
+
 test("MCP drives the match through leased session and play commands, while reads stay unleased", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ2-mcp-play-"));
   const script = path.join(dir, "fake.mjs");
@@ -385,19 +388,19 @@ console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.strin
     const { lease } = await call("claim", { client: "player" });
     assert.equal(typeof lease, "string");
     const spec = { tribe: "罗马" };
-    const start = await call("start_game", { lease, spec });
+    const start = await call("start_game", { lease, spec, request_id: "start" });
     assert.deepEqual(start.args, ["new", "--spec", JSON.stringify(spec)]);
     assert.equal(start.received, lease);
     assert.equal((await call("status", {})).received, undefined);
-    const move = await call("move", { lease, unit: 2, x: 4, y: 6, request_id: "step-2" });
+    const move = await call("move", { ...context, lease, unit: 2, x: 4, y: 6, request_id: "step-2" });
     assert.equal(move.received, lease);
     assert.deepEqual(move.args.slice(2, 4), ["call", "move"]);
     assert.deepEqual(JSON.parse(move.args[4]), { unit: 2, x: 4, y: 6 });
-    assert.equal((await call("checkpoint", { lease })).received, lease);
-    const close = await call("close_game", { lease, status: "paused" });
-    assert.deepEqual(close.args, ["close", "--status", "paused"]);
+    assert.equal((await call("checkpoint", { ...context, lease, request_id: "cp" })).received, lease);
+    const close = await call("close_game", { ...context, lease, status: "paused", request_id: "close" });
+    assert.deepEqual(close.args, ["close", "--status", "paused", "--expected-id", "match", "--expected-instance", context.instance_id, "--expected-turn", "7"]);
     assert.equal(close.received, lease);
-    const resume = await call("resume_game", { lease, id: "match" });
+    const resume = await call("resume_game", { lease, id: "match", request_id: "resume" });
     assert.deepEqual(resume.args, ["resume", path.join(dir, "match")]);
     assert.equal(resume.received, lease);
     assert.equal((await call("release", { lease })).ok, true);
@@ -429,14 +432,15 @@ function run() {
     if (mode === "none" || mode === "unlocked") return { ok: true, active: false, session: null,
       game: { running: mode === "unlocked", in_game: false, process_exited: mode === "none" } };
     const offline = mode === "down" || mode === "exited";
-    return { ok: true, active: true, session: { id: "match", turn: 7, identity: { leader: "JS" } },
+    return { ok: true, active: true, session: { id: "match", instance_id: "a".repeat(32), game_pid: 100, turn: 7, identity: { leader: "JS" } },
       game: { running: !offline, in_game: !offline && mode !== "menu", process_exited: mode === "exited" },
       recent_turns: ["secret"] };
   }
-  if (args[3] === "state") return { ok: true, in_game: true, turn: mode === "older" ? 6 : 8, year: -3600,
+  if (args[3] === "state") return { ok: true, game_pid: 100, dialog_id: "dlg1", in_game: true, turn: mode === "older" ? 6 : 8, year: -3600,
     civ: { leader: mode === "other" ? "Other" : "JS" }, cities: [], units: [], tiles: ["secret"],
     lease: "secret", dialog: { title: "choose" } };
-  if (args[3] === "dialog") return { ok: true, lease: "secret", dialog: { title: "setup" } };
+  if (args[3] === "dialog") return { ok: true, in_game: false, game_pid: 100, dialog_id: "dlg2", lease: "secret", dialog: { title: "setup" } };
+  if (args[0] === "recover-exited") return { ok: true, id: "match", instance_id: "a".repeat(32), unlocked: true };
   if (args[3] === "move" || args[0] === "new" || args[0] === "close" || (args[0] === "checkpoint" && mode === "down"))
     return { ok: false, error: "timeout", reason: "secret" };
   return { ok: true };
@@ -457,13 +461,13 @@ console.log(JSON.stringify(run()));
     assert.equal(full.guide, "guide");
     assert.deepEqual(await call("get_context", { id: "match", compact: true }, first),
       { ok: true, input: { id: "match" }, compact: true, notes: "note", strategy: "plan" });
-    const input = { id: "match", text: "secret" };
+    const input = { id: "match", instance_id: context.instance_id, text: "secret" };
     const write = { ...input, lease, request_id: "note-1" };
     assert.deepEqual((await call("write_notes", write, first)).input, input);
     await first.close();
     await second.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
     assert.equal((await call("read_game", { request_id: "?" })).error, "usage");
-    const move = { lease, unit: 2, x: 4, y: 6, request_id: "move-2" };
+    const move = { ...context, lease, unit: 2, x: 4, y: 6, request_id: "move-2" };
     assert.equal((await call("move", move)).error, "timeout");
     const view = await call("read_game", { request_id: "note-1" });
     assert.equal(view.requested_write.status, "completed");
@@ -474,7 +478,7 @@ console.log(JSON.stringify(run()));
     assert.equal(JSON.stringify(view).includes(lease), false);
     assert.equal(JSON.stringify(view).includes("secret"), false);
     assert.equal((await call("move", move)).error, "duplicate_request");
-    assert.equal((await call("checkpoint", { lease })).error, "recovery_required");
+    assert.equal((await call("checkpoint", { ...context, lease, request_id: "cp" })).error, "recovery_required");
     const page = await play(dash.url, "", { op: "takeover", revision: view.revision });
     assert.equal(page.ok, true);
     assert.equal((await call("write_notes", write)).error, "illegal");
@@ -485,7 +489,7 @@ console.log(JSON.stringify(run()));
     const { lease: next } = await call("claim", { client: "player" });
     assert.notEqual(lease, next);
     assert.equal((await call("recover_game", { lease, id: "match" })).error, "illegal");
-    const recover = { lease: next, id: "match" };
+    const recover = { lease: next, id: "match", instance_id: context.instance_id };
     assert.equal((await call("recover_game", { ...recover, id: "other" })).error, "wrong_game");
     assert.equal((await call("recover_game", { ...recover, turn: 7 })).error, "wrong_game");
     for (const scenario of ["other", "older", "down", "changed"]) {
@@ -502,11 +506,11 @@ console.log(JSON.stringify(run()));
     assert.equal(result.last_write.status, "unknown");
     assert.equal(JSON.stringify(result).includes("secret"), false);
     assert.equal((await call("move", { ...move, lease: next })).error, "duplicate_request");
-    assert.equal((await call("checkpoint", { lease: next })).ok, true);
+    assert.equal((await call("checkpoint", { ...context, turn: 8, lease: next, request_id: "cp2" })).ok, true);
     assert.equal((await call("write_notes", { ...write, lease: next })).error, "duplicate_request");
-    for (const command of ["checkpoint", "start_game"]) {
+    for (const command of ["checkpoint"]) {
       await writeFile(mode, "down");
-      assert.equal((await call(command, { lease: next, spec: {} })).error, "timeout");
+      assert.equal((await call(command, { ...context, turn: 8, lease: next, request_id: command })).error, "timeout");
       assert.equal((await call("recover_game", recover)).error, "not_connected");
       assert.equal((await call("read_game")).recovery_required, true);
       await writeFile(mode, "exited");
@@ -516,21 +520,22 @@ console.log(JSON.stringify(run()));
       assert.equal(exited.running, false);
       assert.equal(exited.last_write.command, command);
       assert.equal(exited.last_write.status, "unknown");
-      assert.equal(exited.recovery_required, false);
+      assert.equal(exited.recovery_required, true);
+      assert.equal((await call("recover_exited", { ...recover, request_id: "cleanup" })).ok, true);
     }
     await writeFile(mode, "menu");
     const menu = await call("recover_game", recover);
     assert.equal(menu.dialog.title, "setup");
     assert.equal(menu.state, null);
     assert.equal(JSON.stringify(menu).includes("secret"), false);
-    assert.equal((await call("close_game", { lease: next })).error, "timeout");
+    assert.equal((await call("close_game", { ...context, turn: 8, lease: next, request_id: "close" })).error, "timeout");
     await writeFile(mode, "unlocked");
     assert.equal((await call("recover_game", { lease: next, id: "" })).error, "not_connected");
     assert.equal((await call("read_game")).recovery_required, true);
     await writeFile(mode, "none");
     assert.equal((await call("recover_game", recover)).error, "wrong_game");
     assert.equal((await call("recover_game", { lease: next, id: "" })).active, false);
-    assert.equal((await call("read_game")).recovery_required, false);
+    assert.equal((await call("read_game")).recovery_required, true);
   } finally {
     await first.close();
     await second.close();
@@ -641,7 +646,7 @@ else console.log(JSON.stringify({ ok: true, args }));
     const claimed = await play(locked.url, pageCookie, { op: "claim", client: "观察页" });
     assert.equal(claimed.ok, true);
     assert.equal(typeof claimed.lease, "string");
-    const acted = await play(locked.url, pageCookie, { op: "act", lease: claimed.lease, tool: "end-turn", args: {} });
+    const acted = await play(locked.url, pageCookie, { ...context, request_id: "page-1", op: "act", lease: claimed.lease, tool: "end-turn", args: {} });
     assert.equal(acted.ok, true, JSON.stringify(acted));
   } finally {
     await locked.close();
@@ -769,7 +774,7 @@ function rawStatus(base: string, pathname: string, host: string): Promise<number
 
 function options(host: string, token: string, script: string, gamesDir: string): DashboardOptions {
   return {
-    host, port: 0, token, python: process.execPath, ctl: script, session: script,
+    skipLeaseSync: true, host, port: 0, token, python: process.execPath, ctl: script, session: script,
     gamesDir, webDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "web"),
     idleMs: 60_000,
     pipe: "\\\\.\\pipe\\civ2agent-test-absent",

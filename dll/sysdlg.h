@@ -16,4 +16,4 @@ std::string SysDialogJson();
 bool SysDialogUnready();
 // Types file into the name box when given, then presses the chosen button:
 // by option index, by exact text, or OK when only file is given.
-std::string SysDialogRespond(int option, const std::string& text, const std::string* file);
+std::string SysDialogRespond(int option, const std::string& text, const std::string* file, const std::string& dialog_id);

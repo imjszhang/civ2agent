@@ -5,6 +5,31 @@ import { retainActions, retainCommands, retainThoughts } from "../src/retain";
 import { api, message } from "./api";
 import { emptyGame, type Game } from "./model";
 
+export type PlayResult = {
+  ok: boolean | null;
+  holding?: boolean;
+  reason?: string;
+  error?: string;
+  id?: string;
+  instance_id?: string;
+  turn?: number | null;
+  running?: boolean;
+  active?: boolean;
+  status?: string;
+  request_id?: string;
+  effect?: "blocked" | "unchanged" | "partial" | "applied" | "unknown";
+  acknowledgement?: boolean;
+  requires_response?: boolean;
+  recovery_required?: boolean;
+};
+
+// crypto.randomUUID is unavailable on some HTTP LAN pages.
+function requestId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return "page-" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+const REQUEST_KEY = "atlas.pending.request";
 type Choice = { name: string; title: string };
 export const useLive = defineStore("live", () => {
   const connected = ref(false),
@@ -22,6 +47,7 @@ export const useLive = defineStore("live", () => {
     source: null,
     revision: 0,
     recovery_required: false,
+    pending_dialog: false,
     holder: null,
     since: null,
   });
@@ -77,19 +103,45 @@ export const useLive = defineStore("live", () => {
       if (ticket === leaseRequest) holding.value = false;
     }
   }
-  async function play(body: Record<string, unknown>) {
+  // Keep only the operation number, never parameters or credentials. A browser
+  // refresh can then check a lost reply without resubmitting the command.
+  const pendingReceipt = ref(sessionStorage.getItem(REQUEST_KEY));
+  function clearReceipt() {
+    sessionStorage.removeItem(REQUEST_KEY);
+    pendingReceipt.value = null;
+  }
+  async function readReceipt(): Promise<PlayResult> {
+    const id = pendingReceipt.value;
+    if (!id) throw new Error("没有待查操作");
+    const { requested_write: row } = await api<{ requested_write: PlayResult | null }>(
+      "/play?request_id=" + encodeURIComponent(id)
+    );
+    if (!row || row.request_id !== id) throw new Error("未查到回执，请核对现场，勿重发命令");
+    if (row.status === "running") throw new Error("操作仍在执行，请稍后再查");
+    if (id === pendingReceipt.value) clearReceipt();
+    return row;
+  }
+  async function play(body: Record<string, unknown>): Promise<PlayResult> {
     if (pending.value) throw new Error("上一条操作尚未完成");
+    const mutation = body.op === "act";
+    if (mutation) {
+      if (pendingReceipt.value) throw new Error("请先核对上一条操作的结果");
+      const request_id = requestId();
+      sessionStorage.setItem(REQUEST_KEY, request_id);
+      pendingReceipt.value = request_id;
+      body = { ...body, request_id };
+    }
     pending.value = true;
+    const ticket = ++leaseRequest;
     try {
-      const result = await api<{
-        holding: boolean; reason?: string;
-        id?: string; turn?: number | null; running?: boolean; active?: boolean;
-      }>("/play", body);
-      ++leaseRequest;
-      holding.value = result.holding;
+      const result = await api<PlayResult>("/play", body, mutation);
+      if (ticket === leaseRequest) holding.value = result.holding === true;
+      else void checkLease();
+      if (mutation) clearReceipt();
       return result;
     } catch (e) {
       void checkLease();
+      if (mutation) return await readReceipt();
       throw e;
     } finally {
       pending.value = false;
@@ -211,6 +263,8 @@ export const useLive = defineStore("live", () => {
     rules,
     checkLease,
     play,
+    readReceipt,
+    pendingReceipt,
     revision,
     connect,
     refreshGames,

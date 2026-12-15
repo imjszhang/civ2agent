@@ -1,3 +1,4 @@
+#include "background.h"
 #include "flow.h"
 #include "game.h"
 #include "jsonutil.h"
@@ -18,8 +19,6 @@
 #include <string>
 
 namespace {
-
-constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\civ2agent";
 
 using DispatchFn = LRESULT(WINAPI*)(const MSG*);
 DispatchFn g_orig_dispatch = nullptr;
@@ -96,6 +95,28 @@ bool HandlesDialogs(const std::string& name) {
   return name == "respond" || name == "produce" || name == "rates";
 }
 
+// The common file dialog can restore its minimized owner. Veto that
+// transition before it is visible, only on Civ2's own UI thread. A
+// subsequent minimize is harmless. Never change the desktop or re-minimize
+// an already restored window to hide a focus change.
+LRESULT CALLBACK KeepMinimized(int code, WPARAM target, LPARAM info) {
+  if (code == HCBT_MINMAX) {
+    const HWND window = reinterpret_cast<HWND>(target);
+    const int command = LOWORD(info);
+    if (IsIconic(window) && GetMenu(window) && command != SW_HIDE && command != SW_MINIMIZE &&
+        command != SW_SHOWMINIMIZED && command != SW_SHOWMINNOACTIVE && command != SW_FORCEMINIMIZE)
+      return 1;
+  }
+  return CallNextHookEx(nullptr, code, target, info);
+}
+
+bool GuardGameThread() {
+  if (!civ2::BackgroundDesktop()) return false;
+  static thread_local HHOOK guard = nullptr;
+  if (!guard) guard = SetWindowsHookExW(WH_CBT, KeepMinimized, nullptr, GetCurrentThreadId());
+  return guard != nullptr;
+}
+
 void ExecuteJob(const std::shared_ptr<Job>& job) {
   if (job->op == "hello") {
     FinishJob(job, WithId(job->id, GameHelloJson()));
@@ -111,6 +132,11 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
   }
   if (job->op == "menu") {
     FinishJob(job, WithId(job->id, GameMenuJson()));
+    return;
+  }
+  if (!GuardGameThread()) {
+    FinishJob(job, WithId(job->id, "{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_unverified\","
+                                   "\"reason\":\"无法确认游戏线程与桌面隔离，未执行操作\"}"));
     return;
   }
   if (job->op == "skip_intro") {
@@ -228,49 +254,13 @@ std::string SystemDialogReply(const Job& job, const std::string& dialog) {
          "\"dialog\":" + dialog + "}";
 }
 
-// A wonder or throne still holds the game thread. Answer from this thread:
-// a queued command would sit until the click, and the click has to be sent
-// from here because the game thread is the one blocked in the wait.
-std::string FilmReply(const Job& job) {
-  if (job.op == "hello") return GameHelloJson();
-  if (job.op == "menu") return GameMenuJson();
-  if (job.op == "snapshot") return GameSnapshotJson();
-  if (job.op == "events") return GameEventsJson();
-  if (job.op == "act" && job.act.name == "respond") {
-    const auto guard = CheckGameTarget(job.expected_turn, job.dialog_id);
-    if (!guard.empty()) return guard;
-    if (job.act.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
-    bool next = job.act.text.empty() ? job.act.option == 0 : job.act.text == "继续";
-    if (!next) return ErrJson("illegal", "这个窗口只有「继续」");
-    return GameClickFilm();
-  }
-  std::string resp;
-  if (!GameTakeModalAbort(resp)) resp = ErrJson("modal_open", "奇观动画在等鼠标，用 respond 继续");
-  return resp.insert(1, "\"dispatched\":false,");
-}
-
-// The advisors page holds the game thread the same way a still does.
-std::string CouncilReply(const Job& job) {
-  if (job.op == "hello") return GameHelloJson();
-  if (job.op == "menu") return GameMenuJson();
-  if (job.op == "snapshot") return GameSnapshotJson();
-  if (job.op == "events") return GameEventsJson();
-  if (job.op == "act" && job.act.name == "respond") {
-    const auto guard = CheckGameTarget(job.expected_turn, job.dialog_id);
-    if (!guard.empty()) return guard;
-    if (job.act.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
-    return GameClickCouncil(job.act.option, job.act.text);
-  }
-  std::string resp;
-  if (!GameTakeModalAbort(resp)) resp = ErrJson("modal_open", "最高议会开着，用 respond 点一个按钮或取消");
-  return resp.insert(1, "\"dispatched\":false,");
-}
-
+// The game's own modal loops also dispatch messages. Let Pump execute
+// respond there, after rechecking the observed window on the UI thread.
+// Never click a stale target from the pipe thread while a scene changes.
 LRESULT WINAPI DispatchHook(const MSG* msg) {
   ++g_depth;
-  if (g_depth == 1 || g_depth > 1) Pump();
+  Pump();
   LRESULT result = g_orig_dispatch(msg);
-  GameReleaseMovieClick();
   --g_depth;
   return result;
 }
@@ -544,7 +534,7 @@ void ServeLoop() {
   for (;;) {
     // Local clients only. There is no authentication: any local process can
     // connect and play.
-    HANDLE pipe = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX,
+    HANDLE pipe = CreateNamedPipeW(civ2::kPipeName, PIPE_ACCESS_DUPLEX,
                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                                    1, 1 << 20, 1 << 16, 0, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -605,6 +595,11 @@ void ServeLoop() {
         }
         const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro";
         if (write) {
+          if (!civ2::BackgroundDesktop()) {
+            reply_now("{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_unverified\","
+                      "\"reason\":\"无法确认游戏与输入桌面隔离，未执行操作\"}");
+            continue;
+          }
           if (job->expected_pid != -1 && static_cast<DWORD>(job->expected_pid) != GetCurrentProcessId()) {
             reply_now(ErrJson("wrong_game", "游戏进程已变化，请重新核对"));
             continue;
@@ -629,8 +624,7 @@ void ServeLoop() {
           now_resp = "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\",\"dialog\":null}";
         else if (!sys.empty()) now_resp = SystemDialogReply(*job, sys);
         else if (job->act.windows) now_resp = ErrJson("no_dialog", "Windows 对话框已经关了，先用 dialog 看一下");
-        else if (GameMovieOpen()) now_resp = FilmReply(*job);
-        else if (GameCouncilOpen()) now_resp = CouncilReply(*job);
+
         if (!now_resp.empty()) {
           resp = WithId(job->id, now_resp) + "\n";
           DWORD wrote = 0;
@@ -648,9 +642,6 @@ void ServeLoop() {
           bool signaled = false;
           bool withdrawn = false;
           bool unready_hold = false;
-          bool film_hold = false;
-          bool council_hold = false;
-          bool film_finished = false;
           while (!signaled) {
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) break;
@@ -674,39 +665,9 @@ void ServeLoop() {
               lock.lock();
               break;
             }
-            // The turn command is already running and the game thread is
-            // inside the still, so it will not reach Pump to abort itself.
-            bool council = false;
-            if (sys.empty() && !GameMovieOpen() && GameCouncilOpen()) council = true;
-            if (sys.empty() && (GameMovieOpen() || council)) {
-              if (Withdraw(job)) {
-                withdrawn = true;
-                film_hold = !council;
-                council_hold = council;
-                lock.lock();
-                break;
-              }
-              bool running = false;
-              {
-                std::lock_guard<std::mutex> qlock(g_qmu);
-                running = g_running == job;
-              }
-              if (running) {
-                std::string body;
-                if (GameTakeModalAbort(body)) {
-                  GameCancelPending();
-                  g_abort_on_dialog = false;
-                  FinishJob(job, WithId(job->id, body.insert(1, "\"dispatched\":true,")));
-                  film_finished = true;
-                }
-              }
-              if (film_finished) {
-                lock.lock();
-                break;
-              }
-              lock.lock();
-              continue;
-            }
+            // A modal can arrive before the end-turn job has returned to
+            // its caller. Wake the nested loop, including for a pending
+            // response. The game thread owns the queue and abort decision.
             // Keys and clicks for the opening movie must not reach a file dialog.
             if (sys.empty()) GameWakeUi(job->op == "skip_intro");
             WakeGame();
@@ -718,10 +679,8 @@ void ServeLoop() {
             resp = unready_hold ? WithId(job->id,
                                         "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框还没准备好，再读一次\","
                                         "\"dialog\":null}")
-                 : council_hold ? WithId(job->id, CouncilReply(*job))
-                 : film_hold ? WithId(job->id, FilmReply(*job))
                                 : WithId(job->id, SystemDialogReply(*job, sys));
-          } else if (film_finished || signaled) {
+          } else if (signaled) {
             resp = job->abandoned ? WithId(job->id, ErrJson("timeout", "游戏线程没有在时限内完成命令"))
                                   : job->response;
           } else {

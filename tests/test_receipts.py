@@ -22,7 +22,7 @@ UNIT = dict(index=0, id=3, x=1, y=5, moves_left=3, orders=0)
 CITY = dict(index=2, id=10, x=1, y=5, building=1, building_name="战士")
 CIV = dict(tax_rate=4, science_rate=6, government=1)
 WINDOW = dict(city=2, modal=True)
-DIALOG = dict(title="确认", options=[dict(index=0, text="确定")])
+DIALOG = dict(title="确认", via="game", options=[dict(index=0, text="确定")])
 PROMPT = board(dialog=DIALOG, dialog_id="101-2")
 MODAL = dict(ok=False, error="modal_open", reason="等待回答", turn=4, turn_ended=False)
 BUSY = dict(ok=False, error="busy", reason="拒绝")
@@ -252,6 +252,63 @@ class Responses(unittest.TestCase):
         self.assertTrue(result["requires_response"])
         result = self.choose([PROMPT, dict(OK, selected=True, index=1), chosen])
         self.assertEqual(result["effect"], "unknown")
+
+    def test_desktop_fallback_is_never_dispatched(self):
+        for via in ("mouse", "unsupported", "unknown", None):
+            result = self.choose([dict(PROMPT, dialog=dict(DIALOG, via=via))], writes=0)
+            self.assertEqual((result["error"], result["effect"], result["dispatched"]),
+                             ("unsupported", "blocked", False))
+        result = self.choose([PROMPT, dict(OK, click={"x": 4, "y": 6})])
+        self.assertEqual((result["error"], result["effect"]), ("protocol_mismatch", "unknown"))
+        self.assertNotIn("click", result)
+
+    def test_checkbox_and_dual_list_require_the_expected_change(self):
+        def menu(key, **data):
+            return dict(PROMPT, dialog_id=key, dialog=dict(DIALOG, options=[dict(index=0, id=4, text="X", **data)]))
+        reply = dict(OK, index=0, checked=False)
+        old = menu("101-2", checked=True)
+        after = menu("101-3", checked=False)
+        result = self.choose([old, reply, after])
+        self.assertEqual(result["effect"], "partial")
+        self.assertTrue(result["requires_response"] and result["changed"])
+        for wrong in (menu("101-3", checked=True), menu("101-3"), board()):
+            result = self.choose([old, reply, wrong, wrong])
+            self.assertEqual(result["effect"], "unknown")
+        reply = dict(OK, index=0, selected=True, list=1)
+        for page in (0, 1):
+            after = menu("101-3", list=page)
+            after["dialog"]["selected"] = 0
+            result = self.choose([PROMPT, reply, after])
+            self.assertEqual(result["effect"], "partial" if page == 1 else "unknown")
+
+    def test_advisor_requires_an_independent_read_of_the_speaker(self):
+        for selected in (0, 1, None):
+            after = dict(PROMPT, dialog_id="101-3", dialog=dict(DIALOG, selected=selected))
+            result = self.choose([PROMPT, dict(OK, index=0, advisor=True), after])
+            self.assertEqual(result["effect"], "applied" if selected == 0 else "unknown")
+
+    def test_palace_response_changes_exactly_one_eligible_part(self):
+        original = [1, 1, 0, 1, 0, 0, 1, 1, 0, 0]
+        old = dict(PROMPT, dialog=dict(DIALOG, palace=original, scene=1))
+        for part, pos, value, expect in ((7, 7, 2, True), (7, 7, 1, False), (6, 7, 2, False),
+                                         (7, 7, 3, False), (10, 8, 1, True), (17, 8, 128, True),
+                                         (10, 8, 3, False), (18, 8, 1, False)):
+            upgraded = list(original)
+            upgraded[pos] = value
+            after = dict(PROMPT, dialog_id="101-3", dialog=dict(DIALOG, palace=upgraded, scene=0))
+            result = self.choose([old, dict(OK, film=True, palace_part=part), after])
+            self.assertEqual(result["effect"], "applied" if expect else "unknown")
+        result = self.choose([old, dict(OK, film=True, palace_part=7), board(), board()])
+        self.assertEqual(result["effect"], "unknown")
+
+    def test_city_icon_is_selected_before_confirm_and_no_default_substitution(self):
+        dialog = dict(title="选择城市风格", via="game", selected=3, options=[
+            dict(index=0, text="确定"), dict(index=1, text="取消"),
+            dict(index=2, icon=True, text="图标 1", id=0), dict(index=3, icon=True, text="图标 2", id=1)])
+        self.assertEqual(setup_flow.pick(dialog, {})[0]["option"], 0)
+        self.assertEqual(setup_flow.pick(dialog, {"city_style": "图标 1"})[0]["option"], 2)
+        self.assertEqual(setup_flow.pick(dialog, {"city_style": "图标 2"})[0]["option"], 0)
+        self.assertIsNone(setup_flow.pick(dialog, {"city_style": "图标 9"})[0])
 
     def test_setup_does_not_repeat_a_lost_response(self):
         dialog = dict(DIALOG, dialog_id="101-2")

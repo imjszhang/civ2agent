@@ -16,7 +16,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 ## 环境
 
-- Windows。管道、启动器和真实鼠标都只在 Windows 上。
+- 已登录的 Windows 会话。启动器把 Civ2UIA、Civ2 和各自的弹窗放在独立的 Win32 桌面。日常桌面上看不到游戏窗口，通过观察页或命令行查看和操作。
 - 《文明 II》多人黄金版 **5.4.0f**，本仓库按中文界面编写。agent 要回答的对话框和菜单是中文（「确定」「王国」等）。`civ2.exe` 必须是 DLL 允许的那几份；其他哈希返回 `version_mismatch`，命令失败，游戏本身仍可玩。
 - 游戏目录里要有 [Civ2UIA](https://github.com/FoxAhead/Civ2-UI-Additions)：`Civ2UIALauncher.exe` 和 `Civ2UIA.dll`。`Civ2UIALauncher.ini` 里的 `bUnitsLimit` 保持 0。打开后命令返回 `unsupported_limits`。
 - `PATH` 上的 Python 3（或用 `CIV2AGENT_PYTHON` 指定）。
@@ -29,7 +29,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 产品版本是 **0.3.1**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
 
-这个号不是 DLL 和命令行之间的协议号。当前协议是 4，`cli/civ2ctl.py` 和注入的 DLL 一起改。
+DLL 与命令行目前使用 **协议 5**。升级时一起更新启动器、DLL、命令行和观察页。
 
 ## 目录
 
@@ -39,7 +39,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 | `cli/civ2session.py` | 一局一个目录：开局、存盘点、续玩、收尾。 |
 | `cli/civ2lib/` | 上面两个脚本共用的代码：配置、管道、对话框、命令表、存档。 |
 | `dll/` | 注入游戏的 `civ2agent.dll`。 |
-| `launch/main.cpp` | `civ2agent-launch.exe`。经 Civ2UIA 启动游戏，或注入已经在跑的游戏。 |
+| `launch/main.cpp` | `civ2agent-launch.exe` 在独立桌面启动 Civ2UIA，核实进程路径和桌面后注入。 |
 | `protocol.md` | 命令说明：参数、局面、对话框、错误码。 |
 | `protocol/schema.json` | 协议的 op 和字段名清单，测试拿它核对 DLL、命令行和观察页。 |
 | `skills/civ2agent/` | 可独立安装的游戏技能。 |
@@ -80,17 +80,17 @@ cmake --build build --config Release
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
 
-`build/` 不进 git。协议变了就要重新编译再注入。DLL 和命令行的协议版本不一致时返回 `protocol_mismatch`。当前协议是 4。
+`build/` 不进 git。升级前先暂停存盘并关闭旧局，重新编译 Win32 产物和观察页，重启网关后再启动游戏。协议 5 不连接旧管道，混用版本可能返回 `not_connected` 或 `protocol_mismatch`。
 
 ## 启动游戏
 
 ```text
-build\bin\civ2agent-launch.exe --game <含有 civ2.exe 的目录>
+build\bin\civ2agent-launch.exe --background-game <含有 civ2.exe 的目录>
 python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-`civ2.exe` 已经在跑时，启动器只注入。管道 `\\.\pipe\civ2agent` 已经在时，它直接退出，不开第二局。管道接受本机任何进程，没有身份校验。
+管道 `\\.\pipe\civ2agent-v5` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol: 5` 和 `background: true`。专用桌面用于隔离输入，本机管道依然没有身份校验。
 
 ## 自己操作
 
@@ -106,7 +106,7 @@ python cli\civ2ctl.py move --unit 0 --x 12 --y 8
 python cli\civ2ctl.py end-turn
 ```
 
-有对话框时，其他操作立刻返回 `modal_open`，并不执行。先用 `respond` 回答。少数对话框（`via` 为 `mouse`）用真实鼠标点：游戏窗口留在前面，不要动鼠标。奇观静帧、皇宫静帧和最高议会也报成对话框，就地回答。
+遇到 `modal_open` 先核对动作效果和当前窗口。动作可能已生效并打开新的弹窗。每次用最新 `dialog_id` 和 `respond` 应答。复选框、图标行、双列表先核对选择再确认，奇观和皇宫每次只处理一页。控件无法识别时停止操作，不接管系统键鼠。
 
 带上 `tiles` 时 `state` 很大。只有要看地图本身时才取。
 
@@ -215,7 +215,7 @@ npm start
 
 回包丢失时，观察页会用原操作编号查询回执。刷新后也可以在操作台查询。MCP 客户端用 `read_game(request_id)` 查询原操作。结果未明时停止推进，核对 `recover_game` 的 `recovery_required`，不要重发。
 
-可以手动回答对话框、关闭城市窗口、结束回合、存盘、移动、改产和设定税率。`via` 为 `mouse` 的对话框会移动游戏主机的鼠标，请让游戏窗口保持可见。
+可通过观察页回答对话框、关闭城市窗口、结束回合、存盘、移动、改产和设定税率。观察页与 MCP 共用后台操作路径。控件无法识别时先核实最新局面。
 
 网关一次只执行一条变更。冲突时立即返回 `busy`，不排队，也不返回别人的租约。页面和 MCP 的租约分开校验，即使同名也不能互用。MCP 和页面续领、交回都需带原租约。断线不会自动转交操作权。默认空闲满 10 分钟后租约自动失效，可通过 `GATE_LEASE_IDLE_MS` 调整。
 

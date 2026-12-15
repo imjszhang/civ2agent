@@ -24,7 +24,6 @@ Pending g_pending;
 bool g_turn_inflight = false;
 int g_inflight_turn = 0;
 int g_inflight_year = 0;
-bool g_movie_button_down = false;
 ProduceRun g_produce;
 int g_produce_runs = 0;
 RatesRun g_rates;

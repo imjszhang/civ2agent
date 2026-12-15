@@ -130,7 +130,7 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
           ? board
             ? { ...board, tiles: request.tiles ? board.tiles : undefined }
             : { ok: true, in_game: false }
-          : { ok: true, protocol: 4 };
+          : { ok: true, protocol: 5, background: true };
       socket.end(JSON.stringify(body) + "\n");
     });
   });
@@ -237,6 +237,26 @@ test("legacy turns name the exact map source, archived rules are read only and p
   await expect(chart).toHaveAttribute("aria-valuenow", picked!);
   await chart.press("ArrowRight");
   await expect(chart).toHaveAttribute("aria-valuenow", String(Number(picked) + 1));
+});
+
+test("controls block old desktop input and use indices for equal list labels", async ({ page }) => {
+  await fixture(true);
+  Object.assign(board!.dialog, { via: "mouse" });
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  await expect(btn(page, "贸易")).toBeDisabled();
+  await expect(page.locator(".drawer")).toContainText("无法在后台安全应答");
+  Object.assign(board!.dialog, { via: "game", title: "选择", selected: 1, buttons: [],
+    options: [{ index: 0, text: "启用", checked: true }, { index: 1, text: "相同", list: 0 },
+      { index: 2, text: "相同", list: 1 }] });
+  await expect(btn(page, "☑ 启用")).toHaveAttribute("aria-pressed", "true");
+  await expect(btn(page, "列表 1 · 相同")).toHaveAttribute("aria-pressed", "true");
+  const post = page.waitForRequest(req => req.method() === "POST" && req.url() === dash.url + "/play" &&
+    req.postDataJSON().tool === "respond");
+  await nav(page, "列表 2 · 相同");
+  expect((await post).postDataJSON().args).toEqual({ dialog_id, option: 2 });
 });
 
 test("live stream, recap, strategy edits, rule versions and leased commands", async ({ page }) => {
@@ -572,7 +592,7 @@ print(json.dumps(dict(ok=True, effect="applied", action_applied=True, requires_r
   await expect(page.getByRole("status")).toContainText("操作已生效，请处理当前窗口");
   expect(sent).toHaveLength(1);
   expect(sent[0]).toMatchObject({ ...expected, request_id: expect.stringMatching(/^page-/), turn: 48,
-    tool: "respond", args: { dialog_id, text: "贸易" } });
+    tool: "respond", args: { dialog_id, option: 0 } });
   expect(lookedUp).toEqual([sent[0].request_id, sent[0].request_id]);
   await expect(page.locator(".drawer")).toContainText(String(sent[0].request_id));
 });

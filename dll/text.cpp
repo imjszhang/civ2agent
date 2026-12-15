@@ -83,14 +83,6 @@ bool ContainsCjk(const std::string& utf8) {
   return false;
 }
 
-bool AllowedMenuByte(unsigned char c) {
-  if (c < 0x80) {
-    return c == ' ' || c == '.' || c == '(' || c == ')' || c == ',' || (c >= '0' && c <= '9') ||
-         (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-  }
-  return false;
-}
-
 // Civ2UIA draws icons inside list rows from markup like "10#644F00:3#"
 // and right-aligns what follows '|'. Report the text a player reads.
 std::string CleanListText(const std::string& text) {

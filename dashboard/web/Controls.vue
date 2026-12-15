@@ -23,7 +23,8 @@ const identified = computed(() => canControl.value && !live.pendingReceipt &&
   game.value.id === live.session?.id && Boolean(game.value.instance_id) &&
   game.value.instance_id === live.session?.instance_id);
 const canAct = computed(() => identified.value && !gate.value.recovery_required && game.value.turn != null);
-const canRespond = computed(() => identified.value && game.value.turn != null && Boolean(game.value.dialog_id)
+const unsupported = computed(() => Boolean(game.value.dialog) && !["game", "windows"].includes(game.value.dialog?.via ?? ""));
+const canRespond = computed(() => identified.value && game.value.turn != null && !unsupported.value && Boolean(game.value.dialog_id)
   && (!gate.value.recovery_required || gate.value.pending_dialog));
 const canCloseCity = computed(() => canRespond.value && !game.value.dialog && Boolean(game.value.cityWindow));
 const canSetRates = computed(() => game.value.taxWindow
@@ -128,7 +129,7 @@ function respond(text?: string, index?: number) {
   if (!canRespond.value) return;
   void execute("act", "respond", {
     dialog_id: game.value.dialog_id,
-    ...(text ? { text } : { option: index }),
+    ...(index == null ? { text } : { option: index }),
     ...(edits.value.some((value, i) => value !== game.value.dialog?.edits?.[i]) ? { edit: edits.value } : {}),
   });
 }
@@ -227,8 +228,8 @@ function respond(text?: string, index?: number) {
         <section v-if="game.dialog" class="box">
           <h3>{{ game.dialog.title || "游戏对话框" }}</h3>
           <pre>{{ game.dialog.text }}</pre>
-          <p v-if="game.dialog.via === 'mouse'" class="bad">
-            应答会移动游戏主机的鼠标。请保持游戏在前台，期间不要动鼠标。
+          <p v-if="unsupported" class="bad">
+            当前控件无法在后台安全应答，已停止操作。
           </p>
           <label v-for="(_, i) in edits" :key="i"
             >输入框 {{ i + 1 }}
@@ -245,9 +246,11 @@ function respond(text?: string, index?: number) {
               :key="o.index"
               :disabled="!canRespond || o.disabled"
               class="secondary"
-              :aria-pressed="o.index != null && o.index === game.dialog.selected"
+              :aria-pressed="o.checked ?? (o.index != null && o.index === game.dialog.selected)"
               @click="respond(o.text, o.index)"
             >
+              <span v-if="o.list != null">列表 {{ o.list + 1 }} · </span>
+              <span v-if="o.checked != null">{{ o.checked ? "☑" : "☐" }}</span>
               {{ o.text || o.index }}
             </button>
             <button

@@ -158,11 +158,15 @@ class StartDialogs(unittest.TestCase):
         self.assertIn("选择第1个对手", reason)
         self.assertEqual(self.choose(dialog("警告！", (), ["确定"]), {})[0], "确定")
 
-    def test_mouse_dialogs_without_ids(self):
+    def test_legacy_capture_without_internal_ids_is_for_analysis_only(self):
         tribes = dialog("选择您的种族", ["罗马人", "埃及人"], ["自定", "确定"], via="mouse")
         for option in tribes["options"]:
             option.pop("id", None)
         self.assertEqual(self.choose(tribes, {"tribe": "埃及"})[0], "埃及人")
+        # Native rows must have ids. Do not guess a target by treating all
+        # unfamiliar buttons as rows. Legacy writes are tested in test_receipts.
+        tribes["via"] = "game"
+        self.assertIsNone(session.pick(tribes, {"tribe": "埃及"})[0])
 
 
 class Files(unittest.TestCase):

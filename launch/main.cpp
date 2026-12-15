@@ -1,7 +1,9 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include "../dll/background.h"
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -77,7 +79,7 @@ bool Inject(DWORD pid, const std::wstring& dll) {
   return code != 0;
 }
 
-bool LaunchUia(const std::wstring& game) {
+bool LaunchUia(const std::wstring& game, std::wstring& desktop) {
   std::wstring launcher = game + L"\\Civ2UIALauncher.exe";
   std::wstring exe = game + L"\\civ2.exe";
   std::wstring uia = game + L"\\Civ2UIA.dll";
@@ -90,6 +92,7 @@ bool LaunchUia(const std::wstring& game) {
   mutable_cmd.push_back(0);
   STARTUPINFOW si{};
   si.cb = sizeof(si);
+  si.lpDesktop = desktop.data();
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, game.c_str(), &si,
                       &pi)) {
@@ -101,14 +104,40 @@ bool LaunchUia(const std::wstring& game) {
   return true;
 }
 
+struct GameWindow {
+  DWORD pid;
+  bool found;
+};
+
+BOOL CALLBACK CheckWindow(HWND hwnd, LPARAM data) {
+  auto& game = *reinterpret_cast<GameWindow*>(data);
+  DWORD owner = 0;
+  GetWindowThreadProcessId(hwnd, &owner);
+  if (owner != game.pid) return TRUE;
+  game.found = true;
+  return FALSE;
+}
+
+bool MatchesInstall(DWORD pid, const std::wstring& game) {
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) return false;
+  wchar_t image[32768]{};
+  DWORD size = _countof(image);
+  const bool known = QueryFullProcessImageNameW(proc, 0, image, &size) != FALSE;
+  CloseHandle(proc);
+  std::error_code ec;
+  return known && std::filesystem::equivalent(image, game + L"\\civ2.exe", ec);
+}
+
 }  // namespace
 
 // The install directory comes from --game or CIV2AGENT_GAME. civ2session.py
-// resolves .env and game.json, then always passes --game.
+// resolves .env and game.json, then passes --background-game so a stale launcher cannot start on Default.
 int wmain(int argc, wchar_t** argv) {
   std::wstring game;
   for (int i = 1; i < argc; ++i) {
-    if (wcscmp(argv[i], L"--game") == 0 && i + 1 < argc) game = argv[++i];
+    if ((wcscmp(argv[i], L"--game") == 0 || wcscmp(argv[i], L"--background-game") == 0) && i + 1 < argc)
+      game = argv[++i];
   }
   if (game.empty()) {
     wchar_t env[32768] = {};
@@ -123,7 +152,7 @@ int wmain(int argc, wchar_t** argv) {
     wprintf(L"目录里没有 civ2.exe：%ls\n", game.c_str());
     return 1;
   }
-  if (WaitNamedPipeW(L"\\\\.\\pipe\\civ2agent", 300)) {
+  if (WaitNamedPipeW(civ2::kPipeName, 300)) {
     wprintf(L"civ2agent 管道已在运行\n");
     return 0;
   }
@@ -132,19 +161,34 @@ int wmain(int argc, wchar_t** argv) {
     wprintf(L"找不到 %ls\n", dll.c_str());
     return 1;
   }
-  DWORD pid = FindPid(L"civ2.exe");
-  if (!pid) {
-    wprintf(L"通过 Civ2UIA 启动 %ls\n", game.c_str());
-    if (!LaunchUia(game)) return 1;
-    for (int i = 0; i < 120 && !pid; ++i) {
-      Sleep(500);
-      pid = FindPid(L"civ2.exe");
-    }
-  } else {
-    wprintf(L"civ2.exe 已在运行，直接注入\n");
+  if (FindPid(L"civ2.exe") || FindPid(L"Civ2UIALauncher.exe")) {
+    wprintf(L"已有游戏或启动器运行，不能接管其他桌面上的游戏\n");
+    return 1;
   }
-  if (!pid) {
-    wprintf(L"没有等到 civ2.exe\n");
+  // Keep this handle open until the child has created its own window. Civ2UIA
+  // and the game's own file dialogs then share the same non-input desktop.
+  std::wstring name = civ2::kDesktopPrefix + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                      std::to_wstring(GetTickCount64());
+  HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
+                                DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_READOBJECTS, nullptr);
+  if (!desktop) {
+    wprintf(L"无法创建游戏专用桌面 %lu\n", GetLastError());
+    return 1;
+  }
+  if (!LaunchUia(game, name)) {
+    CloseDesktop(desktop);
+    return 1;
+  }
+  GameWindow window{};
+  for (int i = 0; i < 120 && !window.found; ++i) {
+    Sleep(500);
+    window.pid = FindPid(L"civ2.exe");
+    if (window.pid) EnumDesktopWindows(desktop, CheckWindow, reinterpret_cast<LPARAM>(&window));
+  }
+  CloseDesktop(desktop);
+  const DWORD pid = window.pid;
+  if (!window.found || !MatchesInstall(pid, game)) {
+    wprintf(L"未在游戏专用桌面找到指定目录的 civ2.exe\n");
     return 1;
   }
   Sleep(800);

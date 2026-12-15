@@ -36,6 +36,13 @@ inline std::string ErrJson(const char* code, const std::string& reason) {
          JsonString(reason) + "}";
 }
 
+// A handler was entered or a message was already accepted. The caller
+// must inspect the game before considering any further mutation.
+inline std::string UnconfirmedJson(const char* reason) {
+  return std::string("{\"ok\":false,\"error\":\"game_fault\",\"dispatched\":true,\"reason\":") +
+         JsonString(reason) + "}";
+}
+
 inline std::string OkJson(const std::string& body_inside_braces) {
   if (body_inside_braces.empty()) return "{\"ok\":true}";
   return std::string("{\"ok\":true,") + body_inside_braces + "}";

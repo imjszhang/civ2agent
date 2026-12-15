@@ -248,7 +248,7 @@ test("play tools omit saves, loads, quits and launch commands", () => {
   assert.equal(needsLease(status), false);
   const respond = visible.find(tool => tool.name === "respond");
   assert.ok(respond);
-  assert.match(toolDescription(respond), /鼠标/);
+  assert.match(toolDescription(respond), /后台应答，不接管系统鼠标/);
 });
 
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
@@ -274,7 +274,7 @@ test("the MCP catalog documents every registered tool and hides the session comm
   assert.equal(start?.lease, true);
   assert.equal(start?.input_schema.properties.spec?.type, "object");
   const respond = tools.find(tool => tool.name === "respond");
-  assert.match(respond?.description ?? "", /鼠标/);
+  assert.match(respond?.description ?? "", /后台应答，不接管系统鼠标/);
   assert.equal(tools.find(tool => tool.name === "read_record")?.input_schema.required.includes("id"), true);
 });
 

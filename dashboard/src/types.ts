@@ -123,7 +123,7 @@ export type DialogBrief = {
   text?: string;
   via?: string;
   selected?: number;
-  options?: { index?: number; text?: string; disabled?: boolean }[];
+  options?: { index?: number; text?: string; disabled?: boolean; checked?: boolean; list?: number; icon?: boolean }[];
   buttons?: string[];
   edits?: string[];
 };

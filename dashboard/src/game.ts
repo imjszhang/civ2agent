@@ -2,7 +2,7 @@ import { pipeRequest } from "./pipe.js";
 import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief, ForeignUnitBrief, GameView, TileBrief, UnitBrief } from "./types.js";
 
 /** The protocol this page speaks. The DLL's kProtocolVersion must match. */
-export const GAME_PROTOCOL = 4;
+export const GAME_PROTOCOL = 5;
 
 const TILES_MS = 5000;
 
@@ -92,7 +92,10 @@ export async function readGame(
     const reply = await ask({ op: "hello" }, 4000);
     if (!reply.ok || reply.response.ok !== true || typeof reply.response.protocol !== "number") return null;
     helloBody = reply.response;
-    if (next.protocol === null && typeof helloBody.protocol === "number") {
+    if (helloBody.protocol === GAME_PROTOCOL && helloBody.background !== true) {
+      protocolReason = "游戏桌面隔离待确认";
+      next = { tilesAt: 0, protocol: null };
+    } else if (next.protocol === null && typeof helloBody.protocol === "number") {
       next = { ...next, protocol: helloBody.protocol };
       if (helloBody.protocol !== GAME_PROTOCOL) {
         protocolReason = `协议是 ${helloBody.protocol}，观察页要的是 ${GAME_PROTOCOL}`;

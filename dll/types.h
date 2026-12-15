@@ -267,6 +267,12 @@ constexpr int kDlgTitle = 0x134;
 constexpr int kDlgFirstText = 0x230;
 constexpr int kDlgListSelected = 0x220;
 constexpr int kDlgListHead = 0x228;
+constexpr int kDlgIconHead = 0x234;
+constexpr int kDlgIconSelected = 0x224;
+constexpr int kDlgIconIdBase = 0x12C;
+constexpr int kDlgCheckControls = 0x26C;
+constexpr int kCheckStride = 0x3C;
+constexpr int kCheckValue = 0x30;
 constexpr int kDlgEditControls = 0x270;
 constexpr int kDlgSysListControls = 0x278;
 constexpr int kDlgButtonTexts = 0x294;
@@ -297,6 +303,9 @@ constexpr int kButtonIdBase = 0x64;
 constexpr std::uint32_t kVaDlgButton = 0x005A3E56;      // cdecl (control id)
 constexpr std::uint32_t kVaDlgChooseRow = 0x005A3BAE;   // cdecl (unused, row index)
 constexpr std::uint32_t kVaDlgSelectRow = 0x005A17E9;   // thiscall (dlg; record, redraw)
+constexpr std::uint32_t kVaDlgIcon = 0x005A3CCA;        // cdecl (300 + picture index)
+constexpr std::uint32_t kVaDlgSetCheck = 0x00402F04;    // thiscall (checkbox; value)
+constexpr std::uint32_t kVaDlgPickList = 0x004035DA;    // thiscall (dlg; list number)
 constexpr std::uint32_t kVaDlgClose = 0x005A3C58;       // cdecl ()
 constexpr std::uint32_t kVaDlgSysListDone = 0x005A3C83; // cdecl ()
 constexpr std::uint32_t kVaPopupCaptions = 0x00635A48;  // OK, Help, Cancel
@@ -377,7 +386,12 @@ constexpr int kMenuTaxRate = 0x201;
 // Kingdom > 革命(R), shortcut Shift+R. Id read from the live menu on this exe.
 constexpr int kMenuRevolt = 222;
 
-// Wonder movies that really show a window. 0x5DD8A0 creates an MSMMWindow at
+// The Wonder video player owns a modal at +0x48. Its picture and the
+// surrounding frame both register the same end-of-film callback (0x4BBED0).
+constexpr std::uint32_t kVaWonderView = 0x006A1864;
+constexpr int kWonderModal = 0x48;
+constexpr std::uint32_t kVaWonderContinue = 0x004025BD;
+// Separate multimedia notification window. 0x5DD8A0 creates an MSMMWindow at
 // startup (style 0, so it stays hidden) and stores it here. Only a visible
 // window is a film. Its window procedure (0x5DD93F) handles MM_MCINOTIFY and
 // ignores mouse buttons.
@@ -397,6 +411,21 @@ constexpr std::uint32_t kVaClickContinue = 0x00403585;
 constexpr std::uint32_t kVaThroneView = 0x00626810;
 constexpr int kThroneModal = 0x54C;
 constexpr int kThroneScene = 0x1924;
+// The left button callback registered by the palace view. The modal's
+// idle handler at +0xa4 is unrelated to clicks.
+constexpr std::uint32_t kVaThroneClick = 0x004034BD;  // cdecl (view x, view y)
+constexpr int kModalLeftHandler = 0x1C;
+constexpr int kThroneSelectedPart = 0x192C;
+// High Council control builder (0x517675), handler (0x5181D8). The
+// object lives only as long as the council, which owns its modal at +48.
+constexpr std::uint32_t kVaCouncilView = 0x00631ACC;
+constexpr std::uint32_t kVaCouncilAnswer = 0x00401B22;  // cdecl (button id)
+constexpr int kCouncilModal = 0x48;
+constexpr int kCouncilMuted = 0xE70;
+constexpr int kCouncilSpeaker = 0xE84;
+constexpr int kCouncilLine = 0x11A8;
+constexpr int kCouncilCancel = 0xCA;
+constexpr int kCouncilButtons[] = {0x12B0, 0x11C0, 0x1274, 0x1238, 0x11FC, 0x12EC};
 // Palace parts for the "which part" page. FUN_0044f4c9 hit-tests the click
 // against rectangles at throne+0x660 (0x18 bytes each: left, top, right,
 // bottom). The count is at throne+0x1920. Scene 0 accepts any click; a later

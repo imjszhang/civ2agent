@@ -83,49 +83,6 @@ std::string NoticeJson() {
   return dlg ? "{" + DialogHeadJson(dlg) + "}" : "null";
 }
 
-void CollectMenuLabels(void* dlg, std::string& title, std::vector<std::string>& options) {
-  auto* base = static_cast<char*>(dlg);
-  const char* title_a = *reinterpret_cast<const char**>(base + kDlgTitle);
-  title = ReadGameText(title_a, 120);
-  const auto* block = reinterpret_cast<const unsigned char*>(*reinterpret_cast<const char**>(base + 0x25C));
-  if (!Readable(block, 16)) block = reinterpret_cast<const unsigned char*>(title_a);
-  if (!Readable(block, 16)) return;
-  const int span = 0x180;
-  if (!Readable(block, span)) return;
-  for (int i = 0; i < span;) {
-    if (block[i] < 0x81 || block[i] > 0xFE) {
-      ++i;
-      continue;
-    }
-    int j = i;
-    int cjk = 0;
-    bool ok = true;
-    while (j < span && block[j] != 0) {
-      if (block[j] < 0x80) {
-        if (!AllowedMenuByte(block[j])) {
-          ok = false;
-          break;
-        }
-        ++j;
-        continue;
-      }
-      if (j + 1 >= span || block[j + 1] < 0x40 || block[j + 1] > 0xFE || block[j + 1] == 0x7F) {
-        ok = false;
-        break;
-      }
-      ++cjk;
-      j += 2;
-    }
-    if (ok && j < span && block[j] == 0 && cjk >= 2 && (j - i) <= 40) {
-      std::string text = ReadGameText(reinterpret_cast<const char*>(block + i), j - i);
-      if (text != title && ContainsCjk(text)) options.push_back(text);
-      i = j + 1;
-    } else {
-      ++i;
-    }
-  }
-}
-
 BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp) {
   auto* find = reinterpret_cast<MenuFind*>(lp);
   DWORD pid = 0;
@@ -145,153 +102,37 @@ BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp) {
   return TRUE;
 }
 
-BOOL CALLBACK CollectMenuRows(HWND hwnd, LPARAM lp) {
-  auto* rows = reinterpret_cast<MenuRows*>(lp);
-  RECT rect{};
-  GetWindowRect(hwnd, &rect);
-  int height = rect.bottom - rect.top;
-  int width = rect.right - rect.left;
-  if (height >= 20 && height <= 48 && width >= 80) rows->rows.push_back({rect.top, hwnd});
-  return TRUE;
+// The checkbox array is allocated by the popup builder. The game reads
+// each live value here when OK is pressed, not from the original row flags.
+static char* CheckControl(char* base, int row) {
+  if (row < 0 || row >= *reinterpret_cast<int*>(base + kDlgNumLines) || row >= kDlgMaxRows) return nullptr;
+  char* controls = *reinterpret_cast<char**>(base + kDlgCheckControls);
+  if (!Readable(controls, (row + 1) * kCheckStride)) return nullptr;
+  return controls + row * kCheckStride;
 }
 
-std::vector<ListLine> ReadDialogList(void* dlg, int* selected) {
-  std::vector<ListLine> lines;
-  if (selected) *selected = -1;
-  auto* base = static_cast<char*>(dlg);
-  const char* head = *reinterpret_cast<const char**>(base + kDlgListHead);
-  const char* current = *reinterpret_cast<const char**>(base + kDlgListSelected);
-  const char* rec = head;
-  while (rec && lines.size() < 64 && Readable(rec, kListNext + sizeof(char*))) {
-    const char* text = *reinterpret_cast<const char* const*>(rec + kListText);
-    std::string label = CleanListText(ReadGameText(text, 160));
-    // Icon rows (the unit stack) store a unit index and draw the picture
-    // instead of a caption. An empty caption is not the end of the list.
-    if (!label.empty()) {
-      if (selected && rec == current) *selected = static_cast<int>(lines.size());
-      lines.push_back({rec, *reinterpret_cast<const int*>(rec + kListId), label});
-    }
-    rec = *reinterpret_cast<const char* const*>(rec + kListNext);
-  }
-  return lines;
-}
-
-std::vector<MenuChoice> BuildMenuChoices(void* dlg, bool* is_list) {
-  std::vector<MenuChoice> choices;
-  if (is_list) *is_list = false;
-  std::string title;
-  std::vector<std::string> labels;
-  CollectMenuLabels(dlg, title, labels);
-  std::vector<ListLine> list = ReadDialogList(dlg, nullptr);
-  if (!list.empty()) {
-    if (is_list) *is_list = true;
-    for (size_t i = 0; i < list.size(); ++i) {
-      MenuChoice choice;
-      choice.text = list[i].text;
-      choice.list_index = static_cast<int>(i);
-      choice.list_id = list[i].id;
-      choices.push_back(choice);
-    }
-    labels.clear();
-  }
-  auto* base = static_cast<char*>(dlg);
-  int num_buttons = *reinterpret_cast<int*>(base + kDlgNumButtons);
-  std::vector<std::string> button_labels;
-  if (num_buttons > 0 && num_buttons <= 6) {
-    auto** texts = reinterpret_cast<char**>(base + kDlgButtonTexts);
-    for (int i = 0; i < num_buttons; ++i) {
-      const char* t = Readable(texts + i, sizeof(char*)) ? texts[i] : nullptr;
-      button_labels.push_back(ReadGameText(t, 80));
-    }
-  }
-  std::vector<std::string> line_labels;
-  for (const std::string& label : labels) {
-    bool is_button = false;
-    for (const std::string& button : button_labels) {
-      if (label == button) is_button = true;
-    }
-    if (!is_button) line_labels.push_back(label);
-  }
-  const char* title_a = *reinterpret_cast<const char**>(base + kDlgTitle);
-  MenuFind find{title_a, nullptr, 0};
-  EnumWindows(FindMenuWindow, reinterpret_cast<LPARAM>(&find));
-  MenuRows rows;
-  if (find.hwnd) EnumChildWindows(find.hwnd, CollectMenuRows, reinterpret_cast<LPARAM>(&rows));
-  std::sort(rows.rows.begin(), rows.rows.end(), [](const std::pair<int, HWND>& a, const std::pair<int, HWND>& b) {
-    if (a.first != b.first) return a.first < b.first;
-    RECT ra{}, rb{};
-    GetWindowRect(a.second, &ra);
-    GetWindowRect(b.second, &rb);
-    return ra.left < rb.left;
-  });
-  std::vector<HWND> lines;
-  std::vector<HWND> buttons;
-  for (const auto& row : rows.rows) {
-    RECT rect{};
-    GetWindowRect(row.second, &rect);
-    int height = rect.bottom - rect.top;
-    if (height <= 32) lines.push_back(row.second);
-    else buttons.push_back(row.second);
-  }
-  std::sort(buttons.begin(), buttons.end(), [](HWND a, HWND b) {
-    RECT ra{}, rb{};
-    GetWindowRect(a, &ra);
-    GetWindowRect(b, &rb);
-    return ra.left < rb.left;
-  });
-  if (list.empty()) {
-    int line_count = static_cast<int>(lines.size());
-    if (line_count > static_cast<int>(line_labels.size())) line_count = static_cast<int>(line_labels.size());
-    for (int i = 0; i < line_count; ++i) {
-      MenuChoice choice;
-      choice.text = line_labels[i];
-      choice.hwnd = lines[i];
-      choice.line = true;
-      choices.push_back(choice);
-    }
-  } else if (lines.size() == list.size()) {
-    // List rows are real controls laid out column by column, in list order.
-    // Posted arrow keys do not move the highlight, so rows are clicked too.
-    std::sort(lines.begin(), lines.end(), [](HWND a, HWND b) {
-      RECT ra{}, rb{};
-      GetWindowRect(a, &ra);
-      GetWindowRect(b, &rb);
-      if (ra.left != rb.left) return ra.left < rb.left;
-      return ra.top < rb.top;
-    });
-    for (size_t i = 0; i < list.size(); ++i) {
-      choices[i].hwnd = lines[i];
-      choices[i].line = true;
-    }
-  }
-  // Buttons without a caption in ButtonTexts are the dialog's own OK and
-  // Cancel, laid out after the captioned ones.
-  static const char* const kUnnamed[] = {"确定", "取消"};
-  int bottom = 0;
-  for (HWND b : buttons) {
-    RECT rect{};
-    GetWindowRect(b, &rect);
-    bottom = (std::max)(bottom, static_cast<int>(rect.top));
-  }
-  size_t unnamed = 0;
-  for (size_t i = 0; i < buttons.size(); ++i) {
+static bool BuildIcons(char* base, int count, std::vector<MenuChoice>& out) {
+  if (count < 2 || count > kDlgMaxRows) return false;
+  const char* icon = *reinterpret_cast<const char**>(base + kDlgIconHead);
+  std::vector<MenuChoice> icons;
+  for (int n = 0; n < count; ++n) {
+    if (!Readable(icon, kListNext + sizeof(char*))) return false;
     MenuChoice choice;
-    choice.hwnd = buttons[i];
-    if (i < button_labels.size()) {
-      choice.text = button_labels[i];
-    } else {
-      RECT rect{};
-      GetWindowRect(buttons[i], &rect);
-      if (rect.top < bottom - 4 || unnamed >= 2) continue;
-      choice.text = kUnnamed[unnamed++];
-    }
-    choices.push_back(choice);
+    choice.answer = Answer::Icon;
+    choice.record = icon;
+    choice.control_id = kDlgIconIdBase + n;
+    choice.list_id = *reinterpret_cast<const int*>(icon);
+    choice.text = "图标 " + std::to_string(n + 1);
+    icons.push_back(choice);
+    icon = *reinterpret_cast<const char* const*>(icon + kListNext);
   }
-  return choices;
+  if (icon) return false;
+  out.insert(out.end(), icons.begin(), icons.end());
+  return true;
 }
 
-// The city-style pictures have no text rows. Keep the current highlight
-// and dispatch only the two standard buttons, without moving the cursor.
+// Keep the two existing indices on the city-style page. Confirming the
+// highlighted style must also work while picture controls are being created.
 static bool CityStyleButtons(char* base, std::vector<MenuChoice>& out) {
   const char* title = *reinterpret_cast<const char**>(base + kDlgTitle);
   if (ReadGameText(title, 120) != "选择城市风格") return false;
@@ -309,10 +150,7 @@ static bool CityStyleButtons(char* base, std::vector<MenuChoice>& out) {
   return true;
 }
 
-// Rows and buttons straight from the dialog object, in screen order, each
-// answered by the handler a click on it would run. Returns false for dialogs
-// that need more than one call to answer (checkboxes, two lists) or show
-// icon rows; those keep the click path.
+// Collect only controls whose records and handlers can be identified.
 bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out) {
   auto* base = static_cast<char*>(dlg);
   if (!Readable(base, 0x2F4)) return false;
@@ -321,35 +159,53 @@ bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out) {
   int items = *reinterpret_cast<int*>(base + kDlgNumListItems);
   int std_buttons = *reinterpret_cast<int*>(base + kDlgNumButtonsStd);
   int custom_buttons = *reinterpret_cast<int*>(base + kDlgNumButtons);
-  if ((flags & (kDlgCheckboxes | kDlgTwoLists)) || (lines == 0 && items > 1))
-    return std_buttons == 2 && custom_buttons == 0 && CityStyleButtons(base, out);
-  if (lines < 0 || std_buttons < 0 || std_buttons > 3 || custom_buttons < 0 || custom_buttons > 6) return false;
-
+  if (lines < 0 || items < 0 || std_buttons < 0 || std_buttons > 3 || custom_buttons < 0 || custom_buttons > 6) return false;
+  const bool checks = (flags & kDlgCheckboxes) != 0;
+  const bool dual = (flags & kDlgTwoLists) != 0;
+  if ((checks && (lines > kDlgMaxRows || dual || (flags & kDlgListbox))) ||
+      (dual && !(flags & kDlgListbox))) return false;
   std::vector<MenuChoice> rows;
+  if (lines == 0 && items > 1) {
+    if (std_buttons == 2 && custom_buttons == 0 && CityStyleButtons(base, out)) {
+      BuildIcons(base, items, out);
+      return true;
+    }
+    if (!BuildIcons(base, items, rows)) return false;
+  }
   if (lines > 0) {
-    Answer kind = !(flags & kDlgListbox)        ? Answer::Row
-                  : (flags & kDlgSystemListbox) ? Answer::SysListRow
-                                                : Answer::ListRow;
+    Answer kind = Answer::Row;
+    if (checks) kind = Answer::Check;
+    else if (dual) kind = Answer::DualRow;
+    else if (flags & kDlgListbox) kind = flags & kDlgSystemListbox ? Answer::SysListRow : Answer::ListRow;
     // Radio rows stop at 40; the dialog's own list shows the rows of its page.
     int limit = kind == Answer::Row ? (std::min)(lines, kDlgMaxRows) : 512;
     int page = *reinterpret_cast<int*>(base + kDlgListPage);
     const char* rec = *reinterpret_cast<const char**>(base + kDlgListHead);
     for (int chain = 0; rec && chain < limit && Readable(rec, kListNext + sizeof(char*)); ++chain) {
-      if (kind == Answer::Row || *reinterpret_cast<const int*>(rec + kListPage) == page) {
+      const int group = *reinterpret_cast<const int*>(rec + kListPage);
+      if (dual && (group < 0 || group > 1)) return false;
+      if (checks || dual || kind == Answer::Row || group == page) {
         MenuChoice choice;
         choice.text = CleanListText(ReadGameText(*reinterpret_cast<const char* const*>(rec + kListText), 160));
         choice.list_id = *reinterpret_cast<const int*>(rec + kListId);
         choice.answer = kind;
         choice.row = chain;
         choice.record = rec;
-        // Only radio rows are disabled controls; the list box ignores the bit.
-        choice.disabled = kind == Answer::Row && (*reinterpret_cast<const std::uint32_t*>(rec + kListFlags) & kListDisabled);
+        if (dual) choice.page = group;
+        if (checks) {
+          auto* control = CheckControl(base, chain);
+          if (!control) return false;
+          choice.checked = *reinterpret_cast<const int*>(control + kCheckValue) != 0;
+        }
+        choice.disabled = (checks || kind == Answer::Row) &&
+                          (*reinterpret_cast<const std::uint32_t*>(rec + kListFlags) & kListDisabled);
         if (!choice.text.empty()) rows.push_back(choice);
       }
       rec = *reinterpret_cast<const char* const*>(rec + kListNext);
     }
   }
 
+  if ((checks || dual) && static_cast<int>(rows.size()) != lines) return false;
   // Standard buttons (OK, Help, Cancel) come first, then the captioned ones;
   // control ids follow that order, the screen shows them by left edge.
   auto** captions = At<const char*>(kVaPopupCaptions);
@@ -375,7 +231,7 @@ bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out) {
                    [](const auto& a, const auto& b) { return a.first < b.first; });
   out = rows;
   for (const auto& p : placed) out.push_back(p.second);
-  return true;
+  return !out.empty();
 }
 
 // "选择现役部队": several units on one tile. The rows are icon pictures, so
@@ -459,24 +315,43 @@ DialogChoices ChoicesFor(void* dlg) {
     for (size_t i = 0; i < out.choices.size(); ++i) {
       if (out.choices[i].answer == Answer::Button) continue;
       out.is_list = true;
-      if (out.choices[i].record == current) out.default_index = static_cast<int>(i);
+      const char* selected = out.choices[i].answer == Answer::Icon
+          ? *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgIconSelected) : current;
+      if (out.choices[i].record == selected) out.default_index = static_cast<int>(i);
     }
     return out;
   }
-  out.choices = BuildMenuChoices(dlg, &out.is_list);
-  if (out.is_list) ReadDialogList(dlg, &out.default_index);
+  out.choices.clear();
   return out;
 }
 
-// The list box control of the dialog's current page, for system list boxes.
-HWND SysListWindow(void* dlg) {
+static bool OwnedControl(HWND hwnd) {
+  DWORD owner = 0;
+  return hwnd && GetWindowThreadProcessId(hwnd, &owner) == GetCurrentThreadId() && owner == GetCurrentProcessId();
+}
+
+// Resolve and validate a system row before changing the active page. The
+// game reads this control by caption, so repeated labels in the same list
+// cannot be disambiguated safely, even when given a protocol index.
+static std::string PickSystemRow(void* dlg, const MenuChoice& choice, const std::string& head) {
   auto* base = static_cast<char*>(dlg);
-  int page = *reinterpret_cast<int*>(base + kDlgListPage);
-  if (page < 0 || page > 1) return nullptr;
+  const bool dual = choice.answer == Answer::DualRow;
+  const int page = dual ? choice.page : *reinterpret_cast<int*>(base + kDlgListPage);
+  if (page < 0 || page > 1) return ErrJson("unsupported", "无法确认系统列表");
   const char* control = *reinterpret_cast<const char* const*>(base + kDlgSysListControls + page * 4);
-  if (!Readable(control, kControlHwnd + sizeof(HWND))) return nullptr;
-  HWND hwnd = *reinterpret_cast<const HWND*>(control + kControlHwnd);
-  return IsWindow(hwnd) ? hwnd : nullptr;
+  if (!Readable(control, kControlHwnd + sizeof(HWND))) return ErrJson("no_dialog", "找不到列表控件");
+  HWND list = *reinterpret_cast<const HWND*>(control + kControlHwnd);
+  if (!OwnedControl(list) || !IsWindowEnabled(list)) return ErrJson("no_dialog", "列表控件不可操作");
+  const char* text = *reinterpret_cast<const char* const*>(choice.record + kListText);
+  const LPARAM label = reinterpret_cast<LPARAM>(text);
+  LRESULT at = SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), label);
+  if (at == LB_ERR || SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(at), label) != at)
+    return ErrJson("unsupported", "系统列表无法唯一定位这一行");
+  if (dual && SehDlgPickList(dlg, page)) return UnconfirmedJson("列表切换未确认");
+  if (SendMessageA(list, LB_SETCURSEL, static_cast<WPARAM>(at), 0) != at ||
+      SendMessageA(list, LB_GETCURSEL, 0, 0) != at || SehDlgSysListDone())
+    return UnconfirmedJson("系统列表选择未确认");
+  return OkJson(head + ",\"via\":\"game\"");
 }
 
 // Runs on the game thread inside the dialog's own loop, so the handler does
@@ -493,6 +368,34 @@ std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string&
   if (choice.disabled) return ErrJson("illegal", "这一行不可选");
   int fault = 0;
   switch (choice.answer) {
+    case Answer::Check: {
+      auto* control = CheckControl(base, choice.row);
+      if (!control) return ErrJson("no_dialog", "找不到复选框");
+      HWND box = *reinterpret_cast<HWND*>(control + kControlHwnd);
+      DWORD owner = 0;
+      if (!GetWindowThreadProcessId(box, &owner) || owner != GetCurrentProcessId() || !IsWindowEnabled(box))
+        return ErrJson("illegal", "复选框未就绪或不可选");
+      const bool checked = *reinterpret_cast<int*>(control + kCheckValue) != 0;
+      if (checked != choice.checked) return ErrJson("stale_dialog", "复选框状态已变");
+      if (SehDlgSetCheck(control, !checked)) return UnconfirmedJson("复选框切换未确认");
+      InvalidateRect(box, nullptr, FALSE);
+      return OkJson(head + ",\"via\":\"game\",\"checked\":" + (checked ? "false" : "true"));
+    }
+    case Answer::Icon:
+      if (SehDlgIcon(choice.control_id)) return UnconfirmedJson("图标选择未确认");
+      if (DialogPtr() == dlg && !(*reinterpret_cast<std::uint32_t*>(base + kDlgFlags) & kDlgClosing))
+        return OkJson(head + ",\"via\":\"game\",\"selected\":true");
+      break;
+    case Answer::DualRow: {
+      if (choice.page < 0 || choice.page > 1) return ErrJson("unsupported", "无法确认列表");
+      if (!Readable(choice.record, kListNext + sizeof(char*)) ||
+          *reinterpret_cast<const int*>(choice.record + kListPage) != choice.page)
+        return ErrJson("stale_dialog", "选项所在列表已变化");
+      if (flags & kDlgSystemListbox) return PickSystemRow(dlg, choice, head);
+      if (SehDlgPickList(dlg, choice.page)) return UnconfirmedJson("列表切换未确认");
+      if (SehDlgHighlight(dlg, choice.record)) return UnconfirmedJson("列表选择未确认");
+      return OkJson(head + ",\"via\":\"game\",\"selected\":true,\"list\":" + std::to_string(choice.page));
+    }
     case Answer::Button:
       fault = SehDlgButton(choice.control_id);
       break;
@@ -502,20 +405,12 @@ std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string&
     case Answer::ListRow:
       fault = SehDlgSelectRow(dlg, choice.record);
       break;
-    case Answer::SysListRow: {
-      HWND list = SysListWindow(dlg);
-      if (!list) return ErrJson("no_dialog", "找不到列表控件");
-      const char* text = *reinterpret_cast<const char* const*>(choice.record + kListText);
-      LRESULT at = SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(text));
-      if (at == LB_ERR) return ErrJson("illegal", "列表里没有这一行");
-      SendMessageA(list, LB_SETCURSEL, static_cast<WPARAM>(at), 0);
-      fault = SehDlgSysListDone();
-      break;
-    }
+    case Answer::SysListRow:
+      return PickSystemRow(dlg, choice, head);
     default:
-      return ErrJson("illegal", "这个选项不能直接应答");
+      return ErrJson("unsupported", "这个选项不能直接应答");
   }
-  if (fault) return ErrJson("game_fault", "对话框处理函数异常");
+  if (fault) return UnconfirmedJson("对话框处理函数异常");
   return OkJson(head + ",\"via\":\"game\"");
 }
 
@@ -531,7 +426,7 @@ std::string DialogEditsJson(void* dlg) {
   for (int i = 0; i < edits; ++i) {
     HWND hwnd = *reinterpret_cast<const HWND*>(controls + i * kEditControlStride + kControlHwnd);
     char buf[256] = {};
-    if (IsWindow(hwnd)) GetWindowTextA(hwnd, buf, sizeof(buf));
+    if (OwnedControl(hwnd)) GetWindowTextA(hwnd, buf, sizeof(buf));
     if (i) out += ',';
     out += "{\"index\":" + std::to_string(i) + ",\"text\":" + JsonString(ReadGameText(buf, sizeof(buf) - 1)) + "}";
   }
@@ -553,9 +448,10 @@ std::string DialogOptionsJson(void* dlg) {
   // The row highlighted when the dialog opened. On the research chooser this
   // is the row index among technologies, and selected follows later choices.
   if (dc.is_list) out += ",\"default\":" + std::to_string(dc.default_index);
-  if (research) out += ",\"selected\":" + std::to_string(dc.default_index);
-  // game: respond calls the dialog's own handler; mouse: it clicks.
-  out += std::string(",\"via\":") + JsonString(dc.native ? "game" : "mouse");
+  if (research || std::any_of(dc.choices.begin(), dc.choices.end(), [](const MenuChoice& c) {
+        return c.answer == Answer::Icon || c.answer == Answer::DualRow;
+      })) out += ",\"selected\":" + std::to_string(dc.default_index);
+  out += std::string(",\"via\":") + JsonString(dc.native ? "game" : "unsupported");
   out += ",\"options\":[";
   bool first = true;
   int shown = 0;
@@ -565,6 +461,9 @@ std::string DialogOptionsJson(void* dlg) {
     first = false;
     out += std::string("{\"index\":") + std::to_string(shown++) + ",\"text\":" + JsonString(c.text);
     if (c.record || c.list_id >= 0) out += ",\"id\":" + std::to_string(c.list_id);
+    if (c.answer == Answer::Check) out += std::string(",\"checked\":") + (c.checked ? "true" : "false");
+    if (c.answer == Answer::Icon) out += ",\"icon\":true";
+    if (c.page >= 0) out += ",\"list\":" + std::to_string(c.page);
     if (c.disabled) out += ",\"disabled\":true";
     out += "}";
   }
@@ -619,7 +518,7 @@ std::string SetDialogEdits(void* dlg, const std::vector<std::string>& utf8) {
   for (size_t i = 0; i < utf8.size(); ++i) {
     const char* control = controls + i * kEditControlStride;
     HWND hwnd = *reinterpret_cast<const HWND*>(control + kControlHwnd);
-    if (!IsWindow(hwnd)) return ErrJson("no_dialog", "输入框还没画出来，稍后再试");
+    if (!OwnedControl(hwnd)) return ErrJson("no_dialog", "输入框还没画出来，稍后再试");
     std::string text;
     if (!ToGameText(utf8[i], text)) return ErrJson("illegal", "输入的文字里有游戏不支持的字符");
     // Typing stops at the box's limit (15 bytes for a city name), but
@@ -638,16 +537,12 @@ std::string SetDialogEdits(void* dlg, const std::vector<std::string>& utf8) {
     SendMessageA(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
     char back[256] = {};
     GetWindowTextA(hwnd, back, sizeof(back));
-    if (text != back) return ErrJson("illegal", "输入框放不下这段文字");
+    if (text != back) return UnconfirmedJson("输入内容未确认，请检查当前窗口");
   }
   return {};
 }
 
-// Most dialogs are answered through the game's own handler for the chosen
-// control. The rest (checkboxes, icon rows) have real controls that ignore
-// posted mouse messages; for those the caller gets screen coordinates and
-// clicks with the real cursor. Rows take a double click, which selects and
-// confirms.
+// Unknown layouts fail before edits or dispatch. No desktop input fallback.
 std::string ClickMenuOption(int index, const std::string& text, const std::vector<std::string>* edits) {
   void* dlg = DialogPtr();
   if (!dlg) {
@@ -658,13 +553,15 @@ std::string ClickMenuOption(int index, const std::string& text, const std::vecto
     if (!close) return ErrJson("illegal", "这个窗口只有「关闭」");
     return CloseModalScreen(screen);
   }
-  std::vector<MenuChoice> choices = ChoicesFor(dlg).choices;
+  auto listed = ChoicesFor(dlg);
+  if (!listed.native) return ErrJson("unsupported", "无法确认当前对话框的控件，未执行操作");
+  const auto& choices = listed.choices;
   if (!text.empty()) {
     index = -1;
     for (size_t i = 0; i < choices.size(); ++i) {
       if (choices[i].text == text) {
+        if (index >= 0) return ErrJson("illegal", "选项名称重复，请指定选项编号");
         index = static_cast<int>(i);
-        break;
       }
     }
     if (index < 0) return ErrJson("illegal", "界面上没有这个选项");
@@ -682,7 +579,7 @@ std::string ClickMenuOption(int index, const std::string& text, const std::vecto
   if (ResearchDialog(dlg) && choice.answer == Answer::Button && choice.std_type == kStdButtonOk) {
     const char* rec = *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgListSelected);
     if (!rec) return ErrJson("illegal", "还没有选中科技，先点科技名再确定");
-    if (SehDlgSelectRow(dlg, rec)) return ErrJson("game_fault", "对话框处理函数异常");
+    if (SehDlgSelectRow(dlg, rec)) return UnconfirmedJson("对话框处理函数异常");
     return OkJson(head + ",\"via\":\"game\"");
   }
   if (edits) {
@@ -690,28 +587,7 @@ std::string ClickMenuOption(int index, const std::string& text, const std::vecto
     std::string refused = SetDialogEdits(dlg, *edits);
     if (!refused.empty()) return refused;
   }
-  if (choice.answer != Answer::Legacy) return AnswerNative(dlg, choice, head);
-  if (choice.list_index >= 0 && !choice.hwnd) {
-    // Without row controls (not drawn yet, or a scrolling list) only the row
-    // highlighted at open can be confirmed: Enter takes the live highlight,
-    // and the list's recorded row is where it started.
-    HWND hwnd = DialogWindow(dlg);
-    if (!hwnd) return ErrJson("no_dialog", "找不到对话框窗口");
-    int start = -1;
-    ReadDialogList(dlg, &start);
-    if (choice.list_index != (start < 0 ? 0 : start))
-      return ErrJson("illegal", "找不到这一行的控件，只能确认默认行；稍后重新读取 menu 再试");
-    PostKey(hwnd, VK_RETURN);
-    return OkJson(head + ",\"via\":\"keys\"");
-  }
-  if (!choice.hwnd || !IsWindow(choice.hwnd)) return ErrJson("no_dialog", "找不到选项控件");
-  RECT rect{};
-  GetWindowRect(choice.hwnd, &rect);
-  HWND top = GetAncestor(choice.hwnd, GA_ROOT);
-  return OkJson(head + ",\"click\":{\"x\":" + std::to_string((rect.left + rect.right) / 2) +
-                ",\"y\":" + std::to_string((rect.top + rect.bottom) / 2) +
-                ",\"hwnd\":" + std::to_string(reinterpret_cast<std::uintptr_t>(top)) +
-                ",\"repeats\":" + (choice.line ? "2" : "1") + "}");
+  return AnswerNative(dlg, choice, head);
 }
 }  // namespace detail
 }  // namespace civ2

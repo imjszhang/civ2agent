@@ -1,53 +1,11 @@
-"""Dialogs, the real mouse, and the menu paths for save, load and quit."""
+"""Dialogs, background controls and the menu paths for save, load and quit."""
 import csv
-import ctypes
 import subprocess
 import time
-from ctypes import wintypes
 from pathlib import Path
 
 from civ2lib import receipts
 from civ2lib.pipe import fail, transact
-
-try:
-    ctypes.windll.user32.SetProcessDPIAware()
-except Exception:
-    pass
-
-def root_window_at(x, y):
-    user32 = ctypes.windll.user32
-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
-    user32.WindowFromPoint.restype = wintypes.HWND
-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetAncestor.restype = wintypes.HWND
-    hit = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
-    return (user32.GetAncestor(hit, 2) or 0) if hit else 0  # GA_ROOT
-
-
-def click_screen(x, y, hwnd, repeats=2, valid=None):
-    """Click with the real cursor, only while the point is on the dialog.
-    Returns False without clicking when another window covers it."""
-    user32 = ctypes.windll.user32
-    if hwnd:
-        user32.ShowWindow(hwnd, 9)
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.15)
-    clicked = False
-    for _ in range(max(1, repeats)):
-        # A row can close the dialog on the first click; the second must not
-        # land on whatever is underneath. Only the low 32 bits of a handle count.
-        if valid is not None and not valid():
-            break
-        if not hwnd or (root_window_at(x, y) & 0xFFFFFFFF) != (hwnd & 0xFFFFFFFF):
-            break
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.05)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)
-        time.sleep(0.05)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)
-        clicked = True
-        time.sleep(0.3)
-    return clicked
 
 
 def read_menu(connect_s=5):
@@ -75,8 +33,9 @@ def dialog_key(dialog):
     if not dialog:
         return None
     return (dialog.get("dialog_id"), dialog.get("window"), dialog.get("title"), dialog.get("text"),
-            tuple((o.get("text"), o.get("disabled")) for o in dialog.get("options") or []),
-            dialog.get("selected"))
+            tuple((o.get("text"), o.get("disabled"), o.get("id"), o.get("list"), o.get("checked"))
+                  for o in dialog.get("options") or []),
+            dialog.get("selected"), dialog.get("scene"), dialog.get("palace"))
 
 
 def target(dialog, **fields):
@@ -84,6 +43,48 @@ def target(dialog, **fields):
     if dialog and dialog.get("dialog_id"):
         request["dialog_id"] = dialog["dialog_id"]
     return request
+
+
+def palace_upgraded(before, after, part):
+    old, new = before.get("palace"), (after or {}).get("palace")
+    if (type(part) is not int or not 0 <= part < 18 or not isinstance(old, list)
+            or len(old) != 10 or any(type(x) is not int or not 0 <= x <= 255 for x in old)):
+        return False
+    expected = old.copy()
+    if part < 10:
+        expected[part] += 1
+    else:
+        expected[8] |= 1 << (part - 10)
+    return new == expected and new != old
+
+
+def answer_effect(response, shown, dialog, changed):
+    index = response.get("index")
+    row = next((o for o in (dialog or {}).get("options") or [] if o.get("index") == index), {})
+    if "palace_part" in response:
+        verified = (shown.get("scene") == 1 and (dialog or {}).get("scene") == 0 and
+                    palace_upgraded(shown, dialog, response["palace_part"]))
+        return "applied" if verified else "unknown"
+    if "checked" in response or response.get("selected") or response.get("advisor"):
+        if (not dialog or dialog.get("window") != shown.get("window")
+                or dialog.get("title") != shown.get("title") or type(index) is not int):
+            return "unknown"
+    if "checked" in response:
+        prior = next((o for o in shown.get("options") or [] if o.get("index") == index), {})
+        verified = (type(response["checked"]) is bool and prior.get("checked") is not response["checked"]
+                    and type(prior.get("checked")) is bool and row.get("checked") is response["checked"]
+                    and row.get("text") == prior.get("text") and row.get("id") == prior.get("id"))
+        return "partial" if verified else "unknown"
+    if response.get("selected") or response.get("advisor"):
+        verified = (type(dialog.get("selected")) is int and dialog["selected"] == index
+                    and ("list" not in response or row.get("list") == response["list"]))
+        if response.get("advisor"):
+            return "applied" if verified and changed else "unknown"
+        return "partial" if verified else "unknown"
+    if response.get("film") and (not changed or
+            (shown.get("film_kind") == "wonder" and (dialog or {}).get("window") == shown.get("window"))):
+        return "unknown"
+    return "applied" if changed else "unchanged"
 
 
 def choose(request, connect_s=10.0, settle_s=2.0):
@@ -97,10 +98,14 @@ def choose(request, connect_s=10.0, settle_s=2.0):
     shown = displayed(before)
     if not shown:
         return receipts.blocked("respond", fail("no_dialog", "没有可回答的对话框"), before)
+    if shown.get("via") not in ("game", "windows"):
+        return receipts.blocked("respond", fail("unsupported", "未识别可后台操作的控件，未执行操作"), before)
     if shown.get("via") == "windows":
         request["windows"] = True
     response = receipts.send(transact, request, connect_s)
-    click = response.pop("click", None)
+    if "click" in response or ("via" in response and response["via"] not in ("game", "windows")):
+        return receipts.receipt("respond", fail("protocol_mismatch", "旧版点击请求已拒绝，请核实当前窗口"),
+                                before, {}, "unknown", response.get("dispatched"), changed=None)
     if receipts.refused(response):
         stale = response.get("error") in ("stale_dialog", "wrong_game", "no_dialog")
         return receipts.blocked("respond", response, None if stale else before)
@@ -109,14 +114,6 @@ def choose(request, connect_s=10.0, settle_s=2.0):
                                 changed=None)
 
     key = dialog_key(shown)
-    if click:
-        def valid():
-            screen = read_menu()
-            return screen["ok"] and receipts.same_process(before, screen) and dialog_key(displayed(screen)) == key
-        if not click_screen(click["x"], click["y"], click.get("hwnd"), repeats=click.get("repeats", 1), valid=valid):
-            return receipts.receipt("respond", response, before, {}, "blocked", False, changed=False,
-                                    **fail("window_covered", "窗口已变化、被遮挡或无法核实，没有点击"))
-        response["via"] = "mouse"
     deadline = time.monotonic() + settle_s
     closing = False
     while True:
@@ -141,12 +138,7 @@ def choose(request, connect_s=10.0, settle_s=2.0):
         if changed or response.get("selected") or time.monotonic() >= deadline:
             break
         time.sleep(0.2)
-    outcome = "applied" if changed else "unchanged"
-    if response.get("selected"):
-        # Selecting a research row is not the confirmation. Require evidence
-        # of the chosen row, even when it was the default.
-        outcome = ("partial" if dialog and dialog.get("selected") == response.get("index")
-                   and type(response.get("index")) is int else "unknown")
+    outcome = answer_effect(response, shown, dialog, changed)
     return receipts.receipt("respond", response, before, after, outcome, True, changed=changed, dialog=dialog)
 
 
@@ -329,7 +321,8 @@ def game_pids():
         # A filtered tasklist prints a localized message when there is no match.
         # Use the unfiltered CSV so an error/empty answer never means "exited".
         result = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                capture_output=True, text=True, errors="replace", timeout=5)
+                                capture_output=True, text=True, errors="replace", timeout=5,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode or result.stderr.strip():
             return None
         pids = []

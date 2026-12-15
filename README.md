@@ -16,7 +16,7 @@ Every call prints one JSON object on one line, always with `"ok"`. The full comm
 
 ## Requirements
 
-- Windows. The pipe, the launcher, and the mouse path are Windows-only.
+- A signed-in Windows session. The launcher creates a separate Win32 desktop for Civ2UIA, Civ2 and their dialogs. Use the dashboard or CLI to follow the game. The game window stays off the input desktop.
 - *Civilization II* MGE **5.4.0f**, the Chinese interface this tree was written against. Dialog and menu text the agent answers is Chinese (`确定`, `王国`, and so on). `civ2.exe` must be one of the builds the DLL allow-lists; any other hash returns `version_mismatch` and commands fail. The game itself still runs.
 - [Civ2UIA](https://github.com/FoxAhead/Civ2-UI-Additions) in the game directory: `Civ2UIALauncher.exe` and `Civ2UIA.dll`. In `Civ2UIALauncher.ini`, leave `bUnitsLimit` at 0. If it is on, commands return `unsupported_limits`.
 - Python 3 on `PATH` (or `CIV2AGENT_PYTHON`).
@@ -29,7 +29,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
-This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl.py` and the injected DLL change together.
+The DLL and CLI use **protocol 5**. Update the launcher, DLL, CLI and dashboard together.
 
 ## Layout
 
@@ -39,7 +39,7 @@ This number is not the DLL/CLI protocol. The current protocol is 4. `cli/civ2ctl
 | `cli/civ2session.py` | One match in its own folder: start, checkpoint, resume, close. |
 | `cli/civ2lib/` | Code shared by the two scripts above: config, pipe, dialogs, command table, saves. |
 | `dll/` | `civ2agent.dll`, injected into the game. |
-| `launch/main.cpp` | `civ2agent-launch.exe`. Starts the game through Civ2UIA, or injects into a game that is already running. |
+| `launch/main.cpp` | `civ2agent-launch.exe` starts Civ2UIA on a private desktop and verifies the game path and desktop before injection. |
 | `protocol.md` | Command reference: arguments, the state object, dialogs, errors. |
 | `protocol/schema.json` | Op and field names of the protocol. Tests check the DLL, the CLI and the dashboard against it. |
 | `skills/civ2agent/` | Portable agent skill. |
@@ -80,17 +80,17 @@ Outputs, both under `build/bin/`:
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
 
-`build/` is not in git. After a protocol change, rebuild and inject again. A DLL and a command line on different protocol versions return `protocol_mismatch`. The current protocol is 4.
+`build/` is ignored by git. Finish or pause and close any existing game before upgrading. Rebuild the Win32 binaries and the dashboard, restart the gateway, then launch a new game process. Version 5 does not use the old pipe. A mixed installation can report `not_connected` or `protocol_mismatch`.
 
 ## Start the game
 
 ```text
-build\bin\civ2agent-launch.exe --game <directory with civ2.exe>
+build\bin\civ2agent-launch.exe --background-game <directory with civ2.exe>
 python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-If `civ2.exe` is already running, the launcher only injects. If the pipe `\\.\pipe\civ2agent` is already up, it exits without starting a second game. The pipe accepts any local process. There is no authentication.
+The launcher reuses a ready `\\.\pipe\civ2agent-v5` endpoint. If another game or launcher is already running, it refuses to attach. Check for `protocol: 5` and `background: true` in `status`. This separation protects desktop input. The local pipe still has no authentication.
 
 ## Drive a game by hand
 
@@ -106,7 +106,7 @@ python cli\civ2ctl.py move --unit 0 --x 12 --y 8
 python cli\civ2ctl.py end-turn
 ```
 
-While a dialog is open, every other action returns `modal_open` and does not run. Answer it with `respond`. A few dialogs (`via` `mouse`) are clicked with the real cursor: leave the game window in front and do not touch the mouse. Wonder stills, palace stills, and the council are reported as dialogs and answered in place.
+When `modal_open` appears, check the action effect and current dialog before continuing. A command may have taken effect and opened a new prompt. Answer each dialog with `respond` and its latest `dialog_id`. For checkboxes, icon rows and two lists, read back the selection before confirming. A film or palace response advances one step. Unknown controls are refused without switching to desktop input.
 
 `state` is large when `tiles` is included. Ask for `tiles` only when the map itself matters.
 
@@ -211,7 +211,7 @@ The controls at top right show who holds the lease and whether it came from the 
 
 After a lost reply the dashboard queries the receipt by its original request ID. You can look it up again after a page refresh. MCP clients can call `read_game(request_id)`. If the result is uncertain, pause and check `recovery_required` in the `recover_game` response. Never replay a command to check its effect.
 
-You can answer a dialog, close a city window, end a turn, checkpoint, move a unit, change production or set taxes. A dialog whose `via` is `mouse` moves the game host's mouse. Keep the game window visible there.
+You can answer a dialog, close a city window, end a turn, checkpoint, move a unit, change production or set taxes. These use the same background actions as MCP. If a control cannot be identified, inspect the latest game state before continuing.
 
 The gateway accepts one change at a time. A conflicting call returns `busy` immediately without disclosing the lease. The gateway checks the source of every lease. Both MCP clients and browsers need their original lease to renew or release it, even if the names match. Disconnecting does not transfer control. An idle lease expires after 10 minutes by default (`GATE_LEASE_IDLE_MS`).
 

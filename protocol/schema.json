@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 5,
   "ops": {
     "hello": { "write": false, "fields": [] },
     "snapshot": { "write": false, "fields": ["tiles", "windows"] },
@@ -10,7 +10,7 @@
       "fields": ["name", "unit", "x", "y", "order", "text", "option", "edits", "edit", "file", "item", "item_id", "city", "tax", "science", "windows", "dialog_id", "expected_pid", "expected_turn"]
     },
     "end_turn": { "write": true, "fields": ["expected_pid", "expected_turn"] },
-    "skip_intro": { "write": true, "fields": [] },
+    "skip_intro": { "write": true, "fields": ["expected_pid"] },
     "end-turn": { "write": false, "fields": [] },
     "skip-intro": { "write": false, "fields": [] },
     "lease": { "write": false, "fields": ["action", "client", "idle_ms"] }
@@ -26,7 +26,7 @@
   },
   "responses": {
     "menu": ["ok", "game_pid", "dialog_id", "turn", "in_game", "city_window", "tax_window", "notice", "dialog"],
-    "hello": ["ok", "error", "reason", "protocol", "game_pid", "exe_hash", "uia_loaded", "in_game", "limits_ok", "multi_type", "dialog_open", "city_window", "tax_window", "lease", "client", "idle_s"],
+    "hello": ["ok", "error", "reason", "protocol", "background", "game_pid", "exe_hash", "uia_loaded", "in_game", "limits_ok", "multi_type", "dialog_open", "city_window", "tax_window", "lease", "client", "idle_s"],
     "snapshot": {
       "top": ["ok", "game_pid", "dialog_id", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit", "move_unit", "civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy", "city_window", "tax_window", "notice", "dialog", "lease"],
       "civ": ["name", "leader", "title", "gold", "tax_rate", "science_rate", "lux_rate", "government", "research", "research_name", "beakers", "research_cost", "future_techs", "techs"],
@@ -36,7 +36,7 @@
       "foreign_cities": ["owner", "name", "x", "y", "size"],
       "tiles": ["x", "y", "t", "f"],
       "diplomacy": ["civ", "name", "status", "embassy"],
-      "dialog": ["title", "text", "window", "kind", "default", "via", "options", "index", "id", "disabled", "edits", "buttons", "selected", "button", "file"],
+      "dialog": ["title", "text", "window", "kind", "default", "via", "options", "index", "id", "disabled", "edits", "buttons", "selected", "button", "file", "checked", "list", "icon", "film_kind", "scene", "palace"],
       "city_window": ["city", "name", "modal"],
       "tax_window": ["max_rate", "tax_rate", "science_rate", "lux_rate"],
       "notice": ["title", "text"]

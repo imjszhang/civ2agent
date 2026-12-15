@@ -280,7 +280,7 @@ def main():
         print("skip: the game is not running")
         return 0
     ready = cli("wait-ready")
-    if not check("protocol 4", bool(ready.get("ok") and ready.get("protocol") == 4), dump(ready)):
+    if not check("protocol 5", bool(ready.get("ok") and ready.get("protocol") == 5 and ready.get("background") is True), dump(ready)):
         return 1
     if not start_game():
         return 1

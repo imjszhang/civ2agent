@@ -1,3 +1,4 @@
+#include "background.h"
 #include "flow.h"
 #include "game.h"
 #include "internal.h"
@@ -66,77 +67,12 @@ bool GameDialogOpen() { return DialogPtr() != nullptr; }
 
 bool GameModalScreenOpen() { return CurrentModal() != ModalKind::None; }
 
-bool GameMovieOpen() { return MovieWindow() != nullptr || ClickFilmWaiting(); }
+bool GameMovieOpen() { return !CouncilModal() && (MovieWindow() != nullptr || ClickFilmWaiting()); }
 
 bool GameCouncilOpen() {
   CouncilButton buttons[12];
   return CouncilButtons(buttons, 12) > 0;
 }
-
-std::string GameClickCouncil(int option, const std::string& text) {
-  CouncilButton buttons[12];
-  int count = CouncilButtons(buttons, 12);
-  if (!count) return ErrJson("no_dialog", "最高议会已经关了");
-  int index = option;
-  if (!text.empty()) {
-    index = -1;
-    for (int i = 0; i < count; ++i) {
-      if (buttons[i].text == text) index = i;
-    }
-    if (index < 0) return ErrJson("illegal", "对话框上没有这个按钮");
-  }
-  if (index < 0 || index >= count) return ErrJson("illegal", "选项下标超出范围");
-  const CouncilButton& button = buttons[index];
-  HWND root = GetAncestor(button.hwnd, GA_ROOT);
-  if (root) {
-    ShowWindow(root, SW_RESTORE);
-    SetForegroundWindow(root);
-    Sleep(30);
-  }
-  RECT client{};
-  GetClientRect(button.hwnd, &client);
-  int x = (client.right - client.left) / 2;
-  int y = (client.bottom - client.top) / 2;
-  LPARAM lp = MAKELPARAM(static_cast<WORD>(x), static_cast<WORD>(y));
-  PostMessageA(button.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
-  PostMessageA(button.hwnd, WM_LBUTTONUP, 0, lp);
-  POINT origin{(client.right - client.left) / 2, (client.bottom - client.top) / 2};
-  if (ClientToScreen(button.hwnd, &origin)) {
-    SetCursorPos(origin.x, origin.y);
-    HWND at = WindowFromPoint(origin);
-    DWORD at_pid = 0;
-    if (at) GetWindowThreadProcessId(at, &at_pid);
-    if (at_pid == GetCurrentProcessId()) {
-      INPUT down{};
-      down.type = INPUT_MOUSE;
-      down.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-      if (SendInput(1, &down, sizeof(down)) == 1) {
-        g_movie_button_down = true;
-        Sleep(40);
-        ReleaseMovieButton();
-      }
-    }
-  }
-  bool cancel = button.text == "取消";
-  bool changed = false;
-  DWORD start = GetTickCount();
-  DWORD wait = cancel ? 2000 : 400;
-  while (GetTickCount() - start < wait) {
-    Sleep(15);
-    if (!GameCouncilOpen()) {
-      changed = true;
-      break;
-    }
-  }
-  if (!cancel && !changed) changed = true;
-  GameLog("council click changed=%d index=%d", changed ? 1 : 0, index);
-  return OkJson(std::string("\"index\":") + std::to_string(index) + ",\"text\":" + JsonString(button.text) +
-                ",\"via\":\"game\",\"changed\":" + (changed ? "true" : "false") + ",\"dialog\":" + DialogJson());
-}
-
-std::string GameClickFilm() { return ClickFilmImpl(); }
-
-void GameReleaseMovieClick() { ReleaseMovieButton(); }
 
 bool GameUnregisteredLock() {
   return MatchLive() && CityWindowLocked() && LockedCityWindow() < 0 && CurrentModal() == ModalKind::None &&
@@ -253,7 +189,7 @@ bool GameTakeModalAbort(std::string& response_json) {
   }
   const char* reason = dialog ? "出现对话框"
                        : screen ? "画面上有一页窗口，用 respond 关闭"
-                       : film   ? "奇观动画在等鼠标，用 respond 继续"
+                       : film   ? "奇观画面等待应答，用 respond 继续"
                        : council ? "最高议会开着，用 respond 点一个按钮或取消"
                        : tax    ? "税率窗口打开着，游戏等它关上；用 rates 设好比例并确定"
                        : city   ? "城市窗口打开着，游戏等它关上；用 produce 或 close-city"
@@ -274,6 +210,7 @@ bool g_gate_cached = false;
 
 std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, const std::string& tax) {
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
+                     ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
                      ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +
                      ",\"exe_hash\":" + JsonString(g.exe_hash) +
                      ",\"uia_loaded\":" + (g.uia_loaded ? "true" : "false") +
@@ -546,6 +483,17 @@ std::string GameActJson(const ActArgs& a) {
     // Windows dialogs are answered from the pipe thread (server.cpp).
     if (a.windows) return ErrJson("no_dialog", "Windows 对话框已经关了，先用 dialog 看一下");
     if (a.has_file) return ErrJson("illegal", "现在打开的是游戏的对话框，file 只用于保存和打开文件的对话框");
+    if (!DialogPtr() && !GameModalScreenOpen()) {
+      if (GameCouncilOpen()) {
+        if (a.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
+        return AnswerCouncil(a.option, a.text);
+      }
+      if (GameMovieOpen()) {
+        if (a.has_edit || (a.text.empty() ? a.option != 0 : a.text != "继续"))
+          return ErrJson("illegal", "这个窗口只有「继续」");
+        return ClickFilmImpl();
+      }
+    }
     return ClickMenuOption(a.option, a.text, a.has_edit ? &a.edits : nullptr);
   }
   if (!RequireMatch(err)) return err;

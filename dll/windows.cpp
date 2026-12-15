@@ -65,36 +65,6 @@ HWND MapWindow() {
   return pick.hwnd;
 }
 
-BOOL CALLBACK PickPicture(HWND hwnd, LPARAM lp) {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
-  char cls[40] = {};
-  GetClassNameA(hwnd, cls, sizeof(cls));
-  if (strcmp(cls, "MSWindowClass") != 0) return TRUE;
-  RECT client{};
-  if (!GetClientRect(hwnd, &client)) return TRUE;
-  int width = client.right - client.left;
-  int height = client.bottom - client.top;
-  if (width < 320 || height < 240) return TRUE;
-  int dw = width - 640;
-  int dh = height - 480;
-  int distance = dw * dw + dh * dh;
-  auto* pick = reinterpret_cast<PicturePick*>(lp);
-  if (!pick->hwnd || distance < pick->distance) {
-    pick->hwnd = hwnd;
-    pick->distance = distance;
-  }
-  return TRUE;
-}
-
-HWND PictureWindow() {
-  PicturePick pick;
-  EnumWindows(PickPicture, reinterpret_cast<LPARAM>(&pick));
-  if (pick.hwnd) return pick.hwnd;
-  return MapWindow();
-}
-
 // The film window created for a wonder. Stale after the window is destroyed.
 // The startup handle stays hidden, so visibility is required. Its procedure
 // does not handle mouse buttons.
@@ -109,6 +79,8 @@ HWND MovieWindow() {
 }
 
 BOOL CALLBACK KickChild(HWND hwnd, LPARAM flags) {
+  DWORD pid = 0;
+  if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId()) return TRUE;
   PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
   PostMessageA(hwnd, WM_LBUTTONUP, 0, 0);
   if (flags & kKickEnter) PostKey(hwnd, VK_RETURN);

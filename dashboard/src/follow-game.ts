@@ -82,7 +82,10 @@ export function createGameFollower(
         dirtyTiles = !read.settled;
         if (!read.view.connected || read.dllLease === false) lease.clearSynced();
         if (read.view.connected && lease.needsSync()) void lease.syncLease();
-        if (!read.view.connected && snapshot.game.running === false && !read.view.busy) return;
+        // Preserve only a *fresh* exit. A later rejected launch can leave the
+        // old running=false on a busy frame. The next pipe miss must clear it.
+        if (!read.view.connected && snapshot.game.running === false && snapshot.game.fresh &&
+            !snapshot.game.busy && !read.view.busy) return;
         const identified = !!(session?.instance_id && session.game_pid && read.view.process_id === session.game_pid);
         const view = { ...read.view, id: session?.id ?? null, instance_id: session?.instance_id ?? null };
         if (session && !identified && view.connected) {

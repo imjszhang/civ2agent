@@ -52,8 +52,8 @@ async function fakePipe(handler: (req: Req, index: number) => Record<string, unk
   };
 }
 
-function hello(protocol = 4): Record<string, unknown> {
-  return { ok: true, protocol, in_game: true, dialog_open: false, city_window: null, tax_window: null };
+function hello(protocol = 5): Record<string, unknown> {
+  return { ok: true, protocol, background: true, in_game: true, dialog_open: false, city_window: null, tax_window: null };
 }
 
 function snap(turn: number, tiles: TileBrief[]): Record<string, unknown> {
@@ -92,7 +92,7 @@ test("the same turn reuses the map", async () => {
     const first = await readGame(dll.name, null, fresh, false, now);
     assert.equal(first.view.turn, 4);
     assert.deepEqual(first.view.tiles, [tile(1)]);
-    assert.equal(first.cursor.protocol, 4);
+    assert.equal(first.cursor.protocol, 5);
     assert.equal(first.dllLease, false);
     const again = await readGame(dll.name, first.view, first.cursor, false, now + 1000);
     assert.deepEqual(again.view.tiles, [tile(1)]);
@@ -207,6 +207,39 @@ test("a late full snapshot cannot combine different turns or processes", async (
   } finally {
     await dll.close();
   }
+});
+
+test("an unverified game desktop keeps controls busy until a new hello verifies isolation", async () => {
+  let isolated = false;
+  const dll = await fakePipe(req => req.op === "hello" ? { ...hello(), background: isolated } : snap(5, [tile(1)]));
+  try {
+    const read = await readGame(dll.name, null, fresh, true);
+    assert.equal(read.view.busy, true);
+    assert.match(read.view.reason, /隔离/);
+    assert.equal(read.cursor.protocol, null);
+    isolated = true;
+    const verified = await readGame(dll.name, read.view, read.cursor, false);
+    assert.equal(verified.view.busy, false);
+  } finally {
+    await dll.close();
+  }
+});
+
+test("a rejected launch after exit cannot leave an absent game busy forever", async () => {
+  const name = pipeName();
+  const gate = new Gate(60000);
+  const snapshot = { game: { ...EMPTY }, session: null } as Snapshot;
+  const follower = createGameFollower(name, snapshot, gate, view => { snapshot.game = view; },
+    createLeaseSync(name, 60000, () => gate, () => false), async () => true);
+  follower.markWrite("close_game", { ok: true, exited: true, unlocked: true });
+  await follower.followGame();
+  assert.equal(snapshot.game.running, false);
+  follower.markWrite("start_game", { ok: false, error: "usage" });
+  assert.equal(snapshot.game.busy, true);
+  await follower.followGame();
+  assert.equal(snapshot.game.busy, false);
+  assert.equal(snapshot.game.running, null);
+  assert.equal(snapshot.game.connected, false);
 });
 
 test("a read that was in flight when close confirmed exit cannot restore the old board", async () => {

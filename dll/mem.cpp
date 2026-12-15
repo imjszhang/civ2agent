@@ -150,6 +150,46 @@ int SehDlgButton(int id) {
   }
 }
 
+int SehDlgIcon(int id) {
+  __try {
+    GameFn<FnDlgId>(kVaDlgIcon)(id);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
+int SehDlgSetCheck(void* control, bool checked) {
+  using SetCheck = void(__fastcall*)(void*, int, int);
+  __try {
+    GameFn<SetCheck>(kVaDlgSetCheck)(control, 0, checked ? 1 : 0);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
+// Page selection and row selection are separate game operations. Use the
+// page setter, not hit testing: the two list rectangles can overlap.
+int SehDlgPickList(void* dlg, int page) {
+  using Pick = void(__fastcall*)(void*, int, int);
+  __try {
+    GameFn<Pick>(kVaDlgPickList)(dlg, 0, page);
+    return *reinterpret_cast<int*>(static_cast<char*>(dlg) + kDlgListPage) == page ? 0 : 1;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
+int SehDlgHighlight(void* dlg, const void* record) {
+  __try {
+    GameFn<FnDlgSelect>(kVaDlgSelectRow)(dlg, 0, record, 1);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
 int SehDlgChooseRow(int row) {
   __try {
     GameFn<FnDlgRow>(kVaDlgChooseRow)(0, row);

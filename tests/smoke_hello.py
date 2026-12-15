@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -29,9 +30,10 @@ def main():
         print("missing", LAUNCH)
         return 1
     already = civ2_running()
-    if already:
-        print("civ2.exe already running; injecting only")
-    proc = subprocess.Popen([str(LAUNCH), "--game", str(ROOT)], cwd=str(ROOT))
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CIV2AGENT_GAME"}
+    proc = subprocess.Popen([str(LAUNCH), "--background-game", str(ROOT)], cwd=str(ROOT), env=env,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    owned = None
     try:
         code = proc.wait(timeout=90)
         if code != 0:
@@ -46,9 +48,11 @@ def main():
             timeout=40,
         )
         response = json.loads(run.stdout)
-        print(json.dumps(response, ensure_ascii=False, indent=2))
-        if not response.get("ok") or response.get("protocol") != 4:
+        print("protocol", response.get("protocol"), "background", response.get("background"))
+        if not response.get("ok") or response.get("protocol") != 5 or response.get("background") is not True:
             return 1
+        if not already and not response.get("in_game"):
+            owned = response.get("game_pid")
         if "exe_hash" not in response or "uia_loaded" not in response:
             return 1
         snap = subprocess.run(
@@ -75,9 +79,15 @@ def main():
             return 1
         return 0
     finally:
-        if not already:
-            subprocess.run(["taskkill", "/F", "/IM", "civ2.exe"], check=False, capture_output=True)
-            subprocess.run(["taskkill", "/F", "/IM", "Civ2UIALauncher.exe"], check=False, capture_output=True)
+        if owned:
+            # Never kill by image name. Only close the verified test instance.
+            env["CIV2_EXPECTED_PID"] = str(owned)
+            from civ2lib.pipe import transact
+            skipped = transact(dict(op="skip_intro", expected_pid=owned, timeout_ms=60000))
+            if not skipped.get("ok"):
+                raise RuntimeError("could not reach the test game's main menu")
+            subprocess.run([sys.executable, str(CLI), "quit-game", "--exit"], env=env, check=True,
+                           capture_output=True, timeout=90)
 
 
 if __name__ == "__main__":

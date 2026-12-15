@@ -82,32 +82,20 @@ struct MenuFind {
   int best_area;
 };
 
-struct MenuRows {
-  std::vector<std::pair<int, HWND>> rows;
-};
-
-// How act respond answers one option: through the game's own handler for that
-// control (read from the dialog object), or with a real click (Legacy).
-enum class Answer { Legacy, Button, Row, ListRow, SysListRow };
+// Only recognized controls have an answer. No screen coordinate fallback.
+enum class Answer { None, Button, Row, ListRow, SysListRow, Check, Icon, DualRow };
 
 struct MenuChoice {
   std::string text;
-  HWND hwnd = nullptr;
-  int list_index = -1;
   int list_id = -1;
-  bool line = false;
-  Answer answer = Answer::Legacy;
+  int page = -1;
+  bool checked = false;
+  Answer answer = Answer::None;
   int control_id = -1;            // Button: id passed to the button handler
   int std_type = -1;              // Button: 0 OK, 1 Help, 2 Cancel; -1 for captioned buttons
   int row = -1;                   // Row: index in the dialog's row chain
   const char* record = nullptr;   // rows: the chain record
   bool disabled = false;
-};
-
-struct ListLine {
-  const char* record;
-  int id;
-  std::string text;
 };
 
 struct DialogChoices {
@@ -122,13 +110,6 @@ struct TopPick {
   int area = 0;
 };
 
-// The still is drawn in the 640x480 view. Civ2UIA also creates a fullscreen
-// shell of the same class; the largest window is that shell, and a click in
-// its lower middle lands on the black border.
-struct PicturePick {
-  HWND hwnd = nullptr;
-  int distance = 0;
-};
 
 // The advisors page (title painted as 「某某最高议会」) is a modal view, not a
 // popup. Its wait flag is set and its click handler is empty, so it matches
@@ -140,6 +121,7 @@ constexpr int kWindowHwnd = 4;
 
 struct CouncilButton {
   HWND hwnd = nullptr;
+  int control_id = -1;
   int left = 0;
   int top = 0;
   int right = 0;
@@ -151,6 +133,7 @@ struct CouncilPick {
   CouncilButton* out = nullptr;
   int count = 0;
   int cap = 0;
+  bool overflow = false;
 };
 
 constexpr LPARAM kKickEnter = 1;
@@ -223,7 +206,6 @@ extern Pending g_pending;
 extern bool g_turn_inflight;
 extern int g_inflight_turn;
 extern int g_inflight_year;
-extern bool g_movie_button_down;
 extern ProduceRun g_produce;
 extern int g_produce_runs;
 extern RatesRun g_rates;
@@ -249,6 +231,10 @@ int SehYear(int turn, int* ret);
 MapSquare* SehSquare(int x, int y, int* fault);
 const char* SehString(int index);
 int SehDlgButton(int id);
+int SehDlgIcon(int id);
+int SehDlgSetCheck(void* control, bool checked);
+int SehDlgPickList(void* dlg, int page);
+int SehDlgHighlight(void* dlg, const void* record);
 int SehDlgChooseRow(int row);
 int SehDlgSelectRow(void* dlg, const void* record);
 int SehDlgSysListDone();
@@ -301,20 +287,14 @@ std::string UnitBrief(int index);
 bool HumansTurn();
 bool OwnUnit(int index, std::string& err);
 bool ContainsCjk(const std::string& utf8);
-bool AllowedMenuByte(unsigned char c);
-void CollectMenuLabels(void* dlg, std::string& title, std::vector<std::string>& options);
 BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp);
-BOOL CALLBACK CollectMenuRows(HWND hwnd, LPARAM lp);
 std::string CleanListText(const std::string& text);
-std::vector<ListLine> ReadDialogList(void* dlg, int* selected);
-std::vector<MenuChoice> BuildMenuChoices(void* dlg, bool* is_list);
 bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out);
 bool UnitStackDialog(void* dlg);
 std::string UnitTypeName(int unit);
 void AppendCancel(void* dlg, std::vector<MenuChoice>& out);
 bool BuildUnitStackChoices(void* dlg, std::vector<MenuChoice>& out);
 DialogChoices ChoicesFor(void* dlg);
-HWND SysListWindow(void* dlg);
 std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string& head);
 std::string DialogEditsJson(void* dlg);
 HWND DialogWindow(void* dlg);
@@ -331,8 +311,6 @@ BOOL CALLBACK PickMainWindow(HWND hwnd, LPARAM lp);
 BOOL CALLBACK PickMapChild(HWND hwnd, LPARAM lp);
 HWND MainWindow();
 HWND MapWindow();
-BOOL CALLBACK PickPicture(HWND hwnd, LPARAM lp);
-HWND PictureWindow();
 HWND MovieWindow();
 bool ThroneWaiting();
 bool ClickFilmWaiting();
@@ -344,9 +322,9 @@ HWND CouncilHwnd(void* modal);
 BOOL CALLBACK CollectCouncilChild(HWND hwnd, LPARAM lp);
 int CouncilButtons(CouncilButton* out, int cap);
 std::string CouncilJson();
-void ReleaseMovieButton();
+std::string AnswerCouncil(int option, const std::string& text);
 bool PalacePartOpen(const char* throne, int partId);
-int OpenPalaceParts(int* xs, int* ys, int cap);
+bool PalaceTarget(const char* throne, int& x, int& y);
 std::string ClickFilmImpl();
 BOOL CALLBACK KickChild(HWND hwnd, LPARAM flags);
 BOOL CALLBACK KickWindow(HWND hwnd, LPARAM flags);

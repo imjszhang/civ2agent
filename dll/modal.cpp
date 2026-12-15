@@ -203,40 +203,54 @@ std::string CloseModalScreen(ModalKind kind) {
   return ErrJson("no_dialog", "没有打开的界面");
 }
 
-// Palace stills keep the view object at kVaThroneView for the whole wait.
-// The click handler is installed only when a graphic option is high enough,
-// so the pointer plus the wait flag is the signal on a normal game.
-bool ThroneWaiting() {
-  auto** slot = At<void*>(kVaThroneView);
-  if (!Readable(slot, sizeof(void*))) return false;
-  void* throne = *slot;
-  if (!Readable(throne, kThroneModal + kModalRunning + sizeof(int))) return false;
-  auto* modal = static_cast<char*>(throne) + kThroneModal;
-  if (*reinterpret_cast<int*>(modal + kModalRunning) == 0) return false;
-  int depth = ReadIntAt(kVaModalDepth);
-  if (depth < 0 || depth > 14) return false;
-  auto** stack = At<void*>(kVaModalStack);
-  if (!Readable(stack, 16 * sizeof(void*))) return false;
-  return stack[depth] == modal;
+// Bind the live top of the modal stack to its owner and window. The
+// multimedia notification window can stay hidden during an entire movie.
+static char* TopView() {
+  if (!g_base || !MatchLive()) return nullptr;
+  const int depth = ReadIntAt(kVaModalDepth);
+  auto** stack = At<char*>(kVaModalStack);
+  if (depth < 0 || depth > 14 || !Readable(stack, 16 * sizeof(char*))) return nullptr;
+  char* modal = stack[depth];
+  if (!Readable(modal, kModalHandler + sizeof(void*)) || !*reinterpret_cast<int*>(modal + kModalRunning))
+    return nullptr;
+  return modal;
 }
 
-// A still that waits on a mouse click without showing MSMMWindow.
+static HWND ViewWindow(char* modal) {
+  if (!modal) return nullptr;
+  auto* win = *reinterpret_cast<char**>(modal + kModalWindowObj);
+  if (!Readable(win, kWindowHwnd + sizeof(HWND))) return nullptr;
+  HWND hwnd = *reinterpret_cast<HWND*>(win + kWindowHwnd);
+  char cls[40]{};
+  DWORD owner = 0;
+  if (!GetWindowThreadProcessId(hwnd, &owner) || owner != GetCurrentProcessId() || !IsWindowVisible(hwnd) ||
+      !GetClassNameA(hwnd, cls, sizeof(cls)) || strcmp(cls, "MSWindowClass") != 0) return nullptr;
+  return hwnd;
+}
+
+static bool OwnedView(char* modal, std::uint32_t slot, int offset) {
+  auto** owner = At<char*>(slot);
+  return modal && Readable(owner, sizeof(void*)) && Readable(*owner, offset + kModalRunning + sizeof(int)) &&
+         *owner + offset == modal;
+}
+
+bool ThroneWaiting() {
+  return OwnedView(TopView(), kVaThroneView, kThroneModal);
+}
+
+static HWND WonderWindow() {
+  auto* modal = TopView();
+  if (!OwnedView(modal, kVaWonderView, kWonderModal) ||
+      *reinterpret_cast<void**>(modal + kModalLeftHandler) != At<void>(kVaWonderContinue)) return nullptr;
+  return ViewWindow(modal);
+}
+
 bool ClickFilmWaiting() {
-  if (!g_base || !MatchLive()) return false;
-  if (DialogPtr() || CurrentModal() != ModalKind::None) return false;
-  if (GameTaxWindowOpen() || GameCityWindowOpen()) return false;
-  if (ThroneWaiting()) return true;
-  int depth = ReadIntAt(kVaModalDepth);
-  if (depth < 0 || depth > 14) return false;
-  auto** stack = At<void*>(kVaModalStack);
-  if (!Readable(stack, 16 * sizeof(void*))) return false;
-  void* modal = stack[depth];
-  if (!Readable(modal, kModalHandler + sizeof(void*))) return false;
-  auto* base = static_cast<char*>(modal);
-  if (*reinterpret_cast<int*>(base + kModalRunning) == 0) return false;
-  auto handler = *reinterpret_cast<std::uintptr_t*>(base + kModalHandler);
-  auto stub = reinterpret_cast<std::uintptr_t>(g_base) + (kVaClickContinue - kImageBase);
-  return handler == stub;
+  if (!g_base || !MatchLive() || DialogPtr() || CurrentModal() != ModalKind::None ||
+      GameTaxWindowOpen() || GameCityWindowOpen()) return false;
+  if (ThroneWaiting() || WonderWindow()) return true;
+  auto* modal = TopView();
+  return modal && !CouncilModal() && *reinterpret_cast<void**>(modal + kModalHandler) == At<void>(kVaClickContinue);
 }
 
 // Throne stills keep a scene number on the parent object (this+0x1924).
@@ -250,60 +264,66 @@ int FilmScene(void* modal) {
 }
 
 int CurrentFilmScene() {
-  if (!ClickFilmWaiting()) return -1;
+  if (!ThroneWaiting()) return -1;
   int depth = ReadIntAt(kVaModalDepth);
   if (depth < 0 || depth > 14) return -1;
   return FilmScene(At<void*>(kVaModalStack)[depth]);
 }
 
 std::string MovieJson() {
-  HWND hwnd = MovieWindow();
+  if (CouncilModal()) return {};
+  HWND wonder = WonderWindow();
+  HWND hwnd = wonder ? wonder : MovieWindow();
   bool still = ClickFilmWaiting();
   if (!hwnd && !still) return {};
-  std::string text = "按鼠标键继续";
+  std::string text = wonder ? "奇观影片" : "继续";
   int scene = CurrentFilmScene();
-  if (scene >= 0) text += "\n" + std::to_string(scene);
+  if (scene >= 0) text = scene == 0 ? "皇宫" : "皇宫改建";
   if (hwnd) {
     char caption[512] = {};
     GetWindowTextA(hwnd, caption, sizeof(caption));
     std::string title = ReadGameText(caption, 400);
     if (!title.empty()) text = title + "\n" + text;
   }
-  return "{\"title\":" + JsonString("奇观") + ",\"text\":" + JsonString(text) +
+  std::string evidence;
+  if (hwnd) evidence = ",\"window\":" + std::to_string(reinterpret_cast<std::uintptr_t>(hwnd));
+  if (wonder) evidence += ",\"film_kind\":\"wonder\"";
+  if (scene >= 0) {
+    const auto* throne = *At<char*>(kVaThroneView);
+    const int civ = *reinterpret_cast<const int*>(throne + kThroneCiv);
+    if (civ >= 0 && civ < 8) {
+      auto levels = At<unsigned char>(kVaPalaceLevel) + civ * kPalaceCivStride;
+      if (Readable(levels, 10)) {
+        evidence += ",\"film_kind\":\"palace\",\"scene\":" + std::to_string(scene) + ",\"palace\":[";
+        for (int i = 0; i < 10; ++i) {
+          if (i) evidence += ',';
+          evidence += std::to_string(levels[i]);
+        }
+        evidence += ']';
+      }
+    }
+  }
+  return "{\"title\":" + JsonString("奇观") + evidence + ",\"text\":" + JsonString(text) +
          ",\"kind\":\"controls\",\"via\":\"game\",\"options\":[{\"index\":0,\"text\":" + JsonString("继续") + "}]}";
 }
 
 void* CouncilModal() {
   if (!g_base || !MatchLive()) return nullptr;
   if (DialogPtr() || CurrentModal() != ModalKind::None) return nullptr;
-  if (GameTaxWindowOpen() || GameCityWindowOpen() || GameMovieOpen()) return nullptr;
-  int depth = ReadIntAt(kVaModalDepth);
-  if (depth < 0 || depth > 14) return nullptr;
-  auto** stack = At<void*>(kVaModalStack);
-  if (!Readable(stack, 16 * sizeof(void*))) return nullptr;
-  void* modal = stack[depth];
-  if (!Readable(modal, kModalHandler + sizeof(void*))) return nullptr;
-  auto* base = static_cast<char*>(modal);
-  if (*reinterpret_cast<int*>(base + kModalRunning) == 0) return nullptr;
-  if (!Readable(base + kModalWindowObj, sizeof(void*))) return nullptr;
-  void* win = *reinterpret_cast<void**>(base + kModalWindowObj);
-  if (!Readable(static_cast<char*>(win) + kWindowHwnd, sizeof(HWND))) return nullptr;
-  HWND hwnd = *reinterpret_cast<HWND*>(static_cast<char*>(win) + kWindowHwnd);
-  if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return nullptr;
-  char cls[40] = {};
-  if (GetClassNameA(hwnd, cls, sizeof(cls)) == 0 || strcmp(cls, "MSWindowClass") != 0) return nullptr;
+  if (GameTaxWindowOpen() || GameCityWindowOpen()) return nullptr;
+  auto* modal = TopView();
+  if (!OwnedView(modal, kVaCouncilView, kCouncilModal) ||
+      !Readable(modal - kCouncilModal, kCouncilButtons[5] + 0x3C) || !ViewWindow(modal)) return nullptr;
   return modal;
 }
 
 HWND CouncilHwnd(void* modal) {
-  if (!modal) return nullptr;
-  void* win = *reinterpret_cast<void**>(static_cast<char*>(modal) + kModalWindowObj);
-  return *reinterpret_cast<HWND*>(static_cast<char*>(win) + kWindowHwnd);
+  return ViewWindow(static_cast<char*>(modal));
 }
 
 BOOL CALLBACK CollectCouncilChild(HWND hwnd, LPARAM lp) {
   auto* pick = reinterpret_cast<CouncilPick*>(lp);
-  if (!IsWindowVisible(hwnd) || pick->count >= pick->cap) return TRUE;
+  if (!IsWindowVisible(hwnd)) return TRUE;
   char cls[40] = {};
   GetClassNameA(hwnd, cls, sizeof(cls));
   if (strcmp(cls, "MSControlClass") != 0) return TRUE;
@@ -312,6 +332,10 @@ BOOL CALLBACK CollectCouncilChild(HWND hwnd, LPARAM lp) {
   int width = rect.right - rect.left;
   int height = rect.bottom - rect.top;
   if (width < 8 || height < 8) return TRUE;
+  if (pick->count >= pick->cap) {
+    pick->overflow = true;
+    return FALSE;
+  }
   CouncilButton& button = pick->out[pick->count++];
   button.hwnd = hwnd;
   button.left = rect.left;
@@ -333,42 +357,86 @@ int CouncilButtons(CouncilButton* out, int cap) {
     if (a.top / 8 != b.top / 8) return a.top < b.top;
     return a.left < b.left;
   });
-  // This page is five advisor buttons on one row and a wide 取消 under them.
-  // The captions are painted, not stored on the window.
-  static const char* kNames[] = {"军事", "科技", "贸易", "外交", "态度", "取消"};
-  bool named = pick.count == 6;
-  if (named) {
-    int narrow = out[0].right - out[0].left;
-    int wide = out[5].right - out[5].left;
-    if (narrow < 8 || wide < narrow * 3) named = false;
-  }
+  // Match the actual controls installed by the game. The painted captions
+  // aren't window text, and the member offsets aren't in visual order.
+  static const char* names[] = {"军事", "科技", "贸易", "外交", "态度", "取消"};
+  auto* view = static_cast<char*>(modal) - kCouncilModal;
+  if (pick.overflow || pick.count != 6) return 0;
+  bool seen[6]{};
   for (int i = 0; i < pick.count; ++i) {
-    if (!out[i].text.empty()) continue;
-    out[i].text = named ? kNames[i] : "按钮" + std::to_string(i + 1);
+    for (int n = 0; n < 6; ++n) {
+      auto* control = view + kCouncilButtons[n];
+      if (*reinterpret_cast<HWND*>(control + kControlHwnd) != out[i].hwnd) continue;
+      if (seen[n] || *reinterpret_cast<void**>(control + 0x30) != At<void>(kVaCouncilAnswer)) return 0;
+      seen[n] = true;
+      out[i].control_id = n == 5 ? kCouncilCancel : n;
+      if (out[i].text.empty()) out[i].text = names[n];
+      break;
+    }
+    if (out[i].control_id < 0) return 0;
   }
   return pick.count;
 }
 
-std::string CouncilJson() {
-  CouncilButton buttons[12];
-  int count = CouncilButtons(buttons, 12);
-  if (!count) return {};
-  std::string options = ",\"kind\":\"controls\",\"via\":\"game\",\"options\":[";
-  for (int i = 0; i < count; ++i) {
-    if (i) options += ',';
-    options += "{\"index\":" + std::to_string(i) + ",\"text\":" + JsonString(buttons[i].text) + "}";
-  }
-  options += "]}";
-  return "{\"title\":" + JsonString("最高议会") + ",\"text\":\"\"" + options;
+static int Speaker(char* view) {
+  const int line = *reinterpret_cast<int*>(view + kCouncilLine);
+  const int speaker = *reinterpret_cast<int*>(view + kCouncilSpeaker);
+  return line >= 1 && line <= 3 && speaker >= 0 && speaker < 5 ? speaker : -1;
 }
 
-void ReleaseMovieButton() {
-  if (!g_movie_button_down) return;
-  g_movie_button_down = false;
-  INPUT up{};
-  up.type = INPUT_MOUSE;
-  up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-  SendInput(1, &up, sizeof(up));
+std::string CouncilJson() {
+  CouncilButton buttons[6];
+  int count = CouncilButtons(buttons, 6);
+  if (!count) return {};
+  auto* view = *At<char*>(kVaCouncilView);
+  const bool muted = *reinterpret_cast<int*>(view + kCouncilMuted) != 0;
+  const int speaker = Speaker(view);
+  std::string options = ",\"kind\":\"controls\",\"via\":\"game\",\"options\":[";
+  int selected = -1;
+  for (int i = 0; i < count; ++i) {
+    if (i) options += ',';
+    const auto& b = buttons[i];
+    if (speaker == b.control_id) selected = i;
+    options += "{\"index\":" + std::to_string(i) + ",\"text\":" + JsonString(b.text);
+    if (!IsWindowEnabled(b.hwnd) || (muted && b.control_id != kCouncilCancel)) options += ",\"disabled\":true";
+    options += '}';
+  }
+  options += "]";
+  if (selected >= 0) options += ",\"selected\":" + std::to_string(selected);
+  const auto hwnd = reinterpret_cast<UINT_PTR>(CouncilHwnd(CouncilModal()));
+  return "{\"title\":" + JsonString("最高议会") + ",\"window\":" + std::to_string(hwnd) +
+         ",\"text\":\"\"" + options + "}";
+}
+
+static bool CouncilPress(int id) {
+  __try {
+    GameFn<FnDlgId>(kVaCouncilAnswer)(id);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+std::string AnswerCouncil(int index, const std::string& text) {
+  CouncilButton buttons[6];
+  const int count = CouncilButtons(buttons, 6);
+  if (!count) return ErrJson("no_dialog", "最高议会已经关了");
+  if (!text.empty()) {
+    index = -1;
+    for (int i = 0; i < count; ++i) {
+      if (buttons[i].text == text) index = i;
+    }
+  }
+  if (index < 0 || index >= count) return ErrJson("illegal", "最高议会没有这个选项");
+  const auto& button = buttons[index];
+  auto* view = *At<char*>(kVaCouncilView);
+  const bool cancel = button.control_id == kCouncilCancel;
+  if (!IsWindowEnabled(button.hwnd) || (!cancel && *reinterpret_cast<int*>(view + kCouncilMuted)))
+    return ErrJson("illegal", "顾问按钮当前不可用");
+  if (!CouncilPress(button.control_id))
+    return UnconfirmedJson("顾问应答时发生异常，请核实议会现场");
+  return OkJson("\"via\":\"game\",\"index\":" + std::to_string(index) + ",\"text\":" +
+                JsonString(button.text) + (cancel ? "" : ",\"advisor\":true"));
 }
 
 // True when FUN_0044f4c9 would still accept this part. A finished part beeps
@@ -396,134 +464,76 @@ bool PalacePartOpen(const char* throne, int partId) {
   return (have & (1u << bit)) == 0;
 }
 
-// Centers of the parts this palace page can still improve, in view coordinates.
-int OpenPalaceParts(int* xs, int* ys, int cap) {
-  auto** slot = At<void*>(kVaThroneView);
-  if (!Readable(slot, sizeof(void*)) || !*slot) return 0;
-  auto* throne = static_cast<char*>(*slot);
-  if (!Readable(throne + kThronePartCount, sizeof(int))) return 0;
-  int count = *reinterpret_cast<int*>(throne + kThronePartCount);
-  if (count < 0 || count > 40) return 0;
-  int kept = 0;
-  for (int i = 0; i < count && kept < cap; ++i) {
-    auto* part = throne + kThroneParts + i * kThronePartBytes;
-    if (!Readable(part, kThronePartId + sizeof(int))) break;
-    int left = *reinterpret_cast<int*>(part);
-    int top = *reinterpret_cast<int*>(part + 4);
-    int right = *reinterpret_cast<int*>(part + 8);
-    int bottom = *reinterpret_cast<int*>(part + 12);
-    int id = *reinterpret_cast<int*>(part + kThronePartId);
-    if (right <= left || bottom <= top || left < 0 || top < 0 || right > 2000 || bottom > 2000) continue;
-    if (!PalacePartOpen(throne, id)) continue;
-    xs[kept] = (left + right) / 2;
-    ys[kept] = (top + bottom) / 2;
-    ++kept;
+// Choose just one eligible part. Never advance another page on a slow reply.
+bool PalaceTarget(const char* throne, int& x, int& y) {
+  if (!Readable(throne, kThronePartSet + sizeof(int))) return false;
+  const int count = *reinterpret_cast<const int*>(throne + kThronePartCount);
+  if (count <= 0 || count > 40) return false;
+  for (int i = 0; i < count; ++i) {
+    const auto* part = throne + kThroneParts + i * kThronePartBytes;
+    const auto& rect = *reinterpret_cast<const RECT*>(part);
+    int candidate = *reinterpret_cast<const int*>(part + kThronePartId);
+    if (rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
+        rect.right > 2000 || rect.bottom > 2000 || !PalacePartOpen(throne, candidate)) continue;
+    x = (rect.left + rect.right) / 2;
+    y = (rect.top + rect.bottom) / 2;
+    return true;
   }
-  return kept;
+  return false;
 }
 
-// FUN_005c61b0 waits while *(view+0x8c) != 0. Scene 0 accepts any click.
-// A later palace scene hit-tests the point against the part rectangles, so
-// the middle of the window (the empty floor) does not count.
+static bool PressFilm(std::uint32_t handler, int x, int y) {
+  __try {
+    GameFn<void(__cdecl*)(int, int)>(handler)(x, y);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+// Called inside the game's own message loop. Return to the loop immediately:
+// the next scene and the actual palace upgrade happen *after* the callback.
 std::string ClickFilmImpl() {
-  HWND movie = MovieWindow();
-  bool still = ClickFilmWaiting();
-  if (!movie && !still) return ErrJson("no_dialog", "没有打开的界面");
-  int depth = still ? ReadIntAt(kVaModalDepth) : -1;
-  void* modal = nullptr;
-  int scene = -1;
-  if (still && depth >= 0 && depth <= 14) {
-    modal = At<void*>(kVaModalStack)[depth];
-    scene = FilmScene(modal);
+  if (!GameMovieOpen()) return ErrJson("no_dialog", "没有打开的影片");
+  std::string head = "\"index\":0,\"text\":" + JsonString("继续") + ",\"via\":\"game\",\"film\":true";
+  if (ThroneWaiting()) {
+    auto* throne = *At<char*>(kVaThroneView);
+    if (!Readable(throne, kThroneSelectedPart + sizeof(int)) ||
+        *reinterpret_cast<void**>(throne + kThroneModal + kModalLeftHandler) != At<void>(kVaThroneClick))
+      return ErrJson("unsupported", "未识别皇宫操作，未派发");
+    const int scene = FilmScene(throne + kThroneModal);
+    int x = 320, y = 240;
+    if (scene < 0 || (scene > 0 && !PalaceTarget(throne, x, y)))
+      return ErrJson("unsupported", "没有可核实的皇宫部件，未派发");
+    if (!PressFilm(kVaThroneClick, x, y)) return UnconfirmedJson("皇宫应答异常，请核实当前页面");
+    if (scene > 0) {
+      const int part = *reinterpret_cast<int*>(throne + kThroneSelectedPart);
+      const int set = *reinterpret_cast<int*>(throne + kThronePartSet);
+      head += ",\"palace_part\":" + std::to_string(part + (set ? 10 : 0));
+    }
+    return OkJson(head);
   }
-  HWND target = PictureWindow();
-  if (!target) target = movie ? movie : MainWindow();
-  if (!target) return ErrJson("game_fault", "找不到影片窗口");
+  if (WonderWindow()) {
+    if (!PressFilm(kVaWonderContinue, 0, 0)) return UnconfirmedJson("影片应答未确认，请核实当前页面");
+    return OkJson(head);
+  }
+  // Other animated views consume one message on their own picture surface.
+  // The multimedia playback child itself does not handle mouse input.
+  auto* modal = TopView();
+  HWND picture = ViewWindow(modal);
+  if (!picture || !ClickFilmWaiting() || !*reinterpret_cast<void**>(modal + kModalLeftHandler) || GetMenu(picture))
+    return ErrJson("unsupported", "没有可核实的影片控件，未派发");
   RECT client{};
-  if (!GetClientRect(target, &client)) return ErrJson("game_fault", "找不到影片窗口");
-  int width = client.right - client.left;
-  int height = client.bottom - client.top;
-  if (width < 8 || height < 8) return ErrJson("game_fault", "找不到影片窗口");
-  int aims[40][2];
-  int aim_count = 0;
-  if (scene > 0) {
-    int xs[40], ys[40];
-    int open = OpenPalaceParts(xs, ys, 40);
-    for (int i = 0; i < open; ++i) {
-      aims[aim_count][0] = xs[i];
-      aims[aim_count][1] = ys[i];
-      ++aim_count;
-    }
-  }
-  if (!aim_count) {
-    aims[0][0] = width / 2;
-    aims[0][1] = height / 2;
-    aim_count = 1;
-  }
-  HWND root = GetAncestor(target, GA_ROOT);
-  if (!root) root = MainWindow();
-  if (root) {
-    ShowWindow(root, SW_RESTORE);
-    SetForegroundWindow(root);
-    Sleep(30);
-  }
-  bool changed = false;
-  int used_x = aims[0][0], used_y = aims[0][1];
-  for (int i = 0; i < aim_count && !changed; ++i) {
-    used_x = aims[i][0];
-    used_y = aims[i][1];
-    LPARAM lp = MAKELPARAM(static_cast<WORD>(used_x), static_cast<WORD>(used_y));
-    PostMessageA(target, WM_LBUTTONDOWN, MK_LBUTTON, lp);
-    PostMessageA(target, WM_LBUTTONUP, 0, lp);
-    POINT origin{used_x, used_y};
-    if (ClientToScreen(target, &origin)) {
-      SetCursorPos(origin.x, origin.y);
-      HWND at = WindowFromPoint(origin);
-      DWORD at_pid = 0;
-      if (at) GetWindowThreadProcessId(at, &at_pid);
-      if (at_pid == GetCurrentProcessId()) {
-        INPUT down{};
-        down.type = INPUT_MOUSE;
-        down.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        if (SendInput(1, &down, sizeof(down)) == 1) {
-          g_movie_button_down = true;
-          Sleep(40);
-          ReleaseMovieButton();
-        }
-      }
-    }
-    DWORD start = GetTickCount();
-    DWORD wait = scene > 0 ? 400 : 2000;
-    while (GetTickCount() - start < wait) {
-      Sleep(15);
-      bool dialog = DialogPtr() != nullptr || CurrentModal() != ModalKind::None;
-      bool open = MovieWindow() != nullptr || ClickFilmWaiting();
-      bool stepped = false;
-      if (still && open) {
-        int now_depth = ReadIntAt(kVaModalDepth);
-        void* now = (now_depth >= 0 && now_depth <= 14) ? At<void*>(kVaModalStack)[now_depth] : nullptr;
-        int now_scene = now ? FilmScene(now) : -1;
-        bool scene_step = scene >= 0 && now_scene >= 0 && now_scene != scene;
-        bool cleared = modal && Readable(modal, kModalRunning + sizeof(int)) &&
-                       *reinterpret_cast<int*>(static_cast<char*>(modal) + kModalRunning) == 0;
-        stepped = now_depth != depth || now != modal || scene_step || cleared;
-      }
-      if (movie && MovieWindow() == nullptr) stepped = true;
-      if (!dialog && !stepped && open) continue;
-      changed = true;
-      DWORD settle = GetTickCount();
-      while (GetTickCount() - settle < 500) {
-        if (DialogPtr() || CurrentModal() != ModalKind::None || MovieWindow() || ClickFilmWaiting()) break;
-        Sleep(20);
-      }
-      break;
-    }
-  }
-  ReleaseMovieButton();
-  GameLog("film click changed=%d at=%d,%d depth=%d scene=%d parts=%d", changed ? 1 : 0, used_x, used_y, depth,
-          scene, aim_count);
-  return OkJson(std::string("\"index\":0,\"text\":") + JsonString("继续") + ",\"via\":\"game\",\"changed\":" +
-                (changed ? "true" : "false") + ",\"dialog\":" + DialogJson());
+  DWORD owner{};
+  if (!picture || !GetWindowThreadProcessId(picture, &owner) || owner != GetCurrentProcessId() ||
+      !GetClientRect(picture, &client) || client.right < 8 || client.bottom < 8)
+    return ErrJson("unsupported", "未识别影片窗口，未派发");
+  const LPARAM point = MAKELPARAM(client.right / 2, client.bottom / 2);
+  if (!PostMessageA(picture, WM_LBUTTONDOWN, MK_LBUTTON, point))
+    return ErrJson("unsupported", "影片已关闭，未派发");
+  if (!PostMessageA(picture, WM_LBUTTONUP, 0, point))
+    return UnconfirmedJson("影片应答未确认，请核实当前页面");
+  return OkJson(head);
 }
 }  // namespace detail
 }  // namespace civ2

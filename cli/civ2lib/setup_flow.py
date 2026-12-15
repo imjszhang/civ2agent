@@ -1,4 +1,5 @@
 """Open a match by answering the game's own start dialogs."""
+import os
 import re
 import subprocess
 import time
@@ -27,7 +28,12 @@ def launch():
     if not LAUNCHER.is_file():
         raise SessionError("game_fault", f"没有 {LAUNCHER}；先编译 civ2agent")
     root = game_root()
-    proc = subprocess.run([str(LAUNCHER), "--game", str(root)], cwd=str(root), capture_output=True, timeout=180)
+    # A v4 launcher ignores this new flag. Remove its fallback as well so a
+    # partially upgraded installation cannot launch a game on the input desktop.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CIV2AGENT_GAME"}
+    proc = subprocess.run([str(LAUNCHER), "--background-game", str(root)], cwd=str(root), env=env,
+                          capture_output=True, timeout=180,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise SessionError("game_fault", "启动器失败：" + proc.stdout.decode("mbcs", errors="replace")[:200])
     ready = wait_ready(False, 120)
@@ -119,8 +125,7 @@ STANDARD_BUTTONS = ("确定", "取消", "说明", "自定", RANDOM)
 
 
 def is_row(dialog, option):
-    """Rows carry the game's record id; a dialog answered with the mouse has no
-    ids, and there everything but the standard buttons is a row."""
+    """Native rows carry a record id. Older read-only captures may lack it."""
     if dialog.get("via") == "game":
         return "id" in option
     return option.get("text") not in STANDARD_BUTTONS
@@ -192,6 +197,17 @@ def pick(dialog, spec):
         return answer(ok, [leader] if leader else None, leader or f"{dialog['edits'][0]['text']}（默认）")
     if title == "选择城市风格":
         style = spec.get("city_style")
+        icons = [o for o in rows(dialog) if o.get("icon")]
+        if icons:
+            if style:
+                target = next((o for o in icons if style == o.get("text")), None)
+                if not target:
+                    return None, "城市风格里没有指定的图标"
+                if target["index"] != dialog.get("selected"):
+                    return answer(target)
+            return answer(ok) if ok else (None, "城市风格没有确定按钮")
+        if style and not rows(dialog):
+            return None, "无法核实指定的城市风格"
         row = next((o for o in rows(dialog) if style and style in (o.get("text") or "")), None) or default_row(dialog)
         if row:
             return answer(row)

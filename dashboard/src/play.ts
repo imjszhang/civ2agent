@@ -18,8 +18,6 @@ export type CtlTool = {
 /** Session lifecycle and process control stay on the session tools. */
 export const HIDDEN_TOOLS = new Set(["save-game", "load-game", "quit-game", "wait-ready", "skip-intro"]);
 
-const MOUSE_NOTE = "部分对话框会移动本机鼠标，操作期间游戏窗口留在屏幕上。";
-
 export function visiblePlayTools(tools: CtlTool[]): CtlTool[] {
   return tools.filter(tool => (tool.kind === "observe" || tool.kind === "act") && !HIDDEN_TOOLS.has(tool.name));
 }
@@ -30,7 +28,8 @@ export function needsLease(tool: CtlTool): boolean {
 }
 
 export function toolDescription(tool: CtlTool): string {
-  return tool.name === "respond" ? `${tool.description} ${MOUSE_NOTE}` : tool.description;
+  if (tool.name === "respond") return tool.description + " 仅在游戏专用桌面后台应答，不接管系统鼠标。重复名称用选项编号。";
+  return tool.description;
 }
 
 export function actTimeoutMs(args: Record<string, unknown>): number {

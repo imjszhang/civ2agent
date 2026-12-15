@@ -1,3 +1,4 @@
+import { GAME_PROTOCOL } from "./game.js";
 import { library } from "./library.js";
 import { timingSafeEqual, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -300,7 +301,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     }, handler);
   };
 
-  on("server_info", async () => asTool({ ok: true, protocol: 4, tools: mcpTools(deps.playTools).map(t => t.name) }));
+  on("server_info", async () => asTool({ ok: true, protocol: GAME_PROTOCOL, tools: mcpTools(deps.playTools).map(t => t.name) }));
   on("get_context", async args => {
     const result = await library(deps, "get_context", { id: args.id });
     if (args.compact !== true || result.ok !== true) return asTool(result);

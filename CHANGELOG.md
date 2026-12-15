@@ -4,15 +4,18 @@ Product versions follow Semantic Versioning. During 0.x, an incompatible change
 increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub
 Release of the same name.
 
-This number is not the DLL/CLI protocol. That contract is protocol 4.
+This number is not the DLL/CLI protocol. That contract is protocol 5.
 `cli/civ2ctl.py` and the injected DLL change together.
 
 ## [Unreleased]
 
+- The launcher runs Civ2UIA and Civ2 on a separate Win32 desktop. The DLL rejects writes if isolation cannot be verified. Upgrade the launcher, DLL, CLI and dashboard together. The v5 pipe is separate from older versions. Attaching to a manually started game is no longer supported.
+- Wonder films, palace upgrades, council choices, checkboxes, icon rows and two-list dialogs now use game controls without taking over the desktop. Read the refreshed selection or scene before the next response. Replay stops on a failed write.
+
 - MCP clients can check write receipts by request ID after reconnecting. The gateway rejects duplicate IDs in its bounded in-memory history and pauses writes after an uncertain outcome until the lease holder verifies the live game with `recover_game`. The observation page offers the same check and disables game actions while paused. A disconnected pipe alone no longer counts as proof of process exit during recovery or cleanup.
 - `get_context(compact=true)` keeps game identity, strategy and notes together without lengthy reference material for clients with response limits.
 
-- New games can confirm the default city style through the game's own dialog buttons without taking the mouse. Returning to the main menu prefers Cancel and stops if the dialog does not change.
+- New games can select a specific city style by its icon label or confirm the default. Returning to the main menu prefers Cancel and stops if the dialog does not change.
 - `cli/civ2archive.py` downloads verified, versioned game archives on macOS and Linux and supports offline verification and review. `pack_game` reports the ZIP SHA-256 and downloads support ETag and If-Match.
 - CLI and MCP results for end-turn, found-city, move, goto and close-city now include observed turn changes, action effects and interaction hints. Unconfirmed effects remain unknown. The portable skill explains delayed acknowledgements and refreshing entity indexes after reload.
 

@@ -1,8 +1,8 @@
 # civ2agent 命令行接口
 
-2026-12-15 更新，管道协议 4。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
+2026-12-16 更新，管道协议 5。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
 
-agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent` 和它通信。agent 只调用命令行，不读进程内存，也不直接连管道。
+agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent-v5` 和它通信。agent 只调用命令行或 MCP，不读进程内存，也不直接连管道。
 
 ## 三条规则
 
@@ -38,7 +38,7 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_turn` 传入 `expected_pid` 和适用的 `expected_turn`。DLL 在派发前核对 PID，进入游戏线程时再核对回合和指定的窗口。窗口已经变化会拒绝执行。恢复核查用 `state` 和 `dialog`，不要调用会清空队列的 `events`。
 
-本机旧脚本仍可省略这些旗标。省略时无法保证读到的是原局、原实例或原回合。协议 4 早期 DLL 没有 `game_pid` 和 `dialog_id`，受保护请求缺少必要证据时会拒绝。请在 Windows 重新构建并注入新版 DLL。
+本机旧脚本仍可省略这些旗标。省略时无法保证读到的是原局、原实例或原回合。受保护请求缺少必要证据时会拒绝。协议 5 不回退到旧管道。升级前先存盘关闭旧游戏，同步重建启动器、DLL、命令行和观察页并重启网关。
 
 ## 命令
 
@@ -125,17 +125,17 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `title`、`text`：标题和正文。
 - `kind`：`list` 表示有可选的行（列表行或选项行，如主菜单、开局设置、选研究），`controls` 表示只有按钮和输入框（城市命名、提示框）。
 - `default`：只有 `list` 有，打开时高亮的行。
-- `via`：`game` 表示 `respond` 调用对话框自己的处理函数，`mouse` 表示要用真实鼠标点（复选框、图标行、双列表）。
+- `via` 为 `game` 表示使用游戏线程和目标控件，`windows` 表示游戏自己的系统对话框，`unsupported` 表示无法安全识别控件。后者只允许观察。
 - `options`：可选项。`index` 从 0 起，`text` 是显示的文字，列表行另有游戏内部的 `id`，灰色不可选的行带 `disabled: true`。顺序是列表行或选项行，然后是按钮。研究框（标题含「专心研究」）例外：`options` 只有科技，`buttons` 才是「说明」「目标」「确定」，`selected` 是当前选中的科技行。先 `respond` 科技名，只改 `selected`，对话框还在；再 `respond --text 确定` 才锁定这一行。没改选中就按「确定」，锁的是打开时的默认行。
 - `edits`：有输入框时才有，每个输入框当前的文字。
 
-`via` 为 `game` 的对话框，`respond` 在游戏线程里调用对话框处理这次点击的函数，效果和玩家点击一样，不动鼠标，游戏窗口也不用在前台。灰色的行返回 `illegal`。奇观或皇宫静帧也报成这种对话框，选项是「继续」。只要继续的那一页，DLL 点画面正中。改建页（「我们应改进那一部份」）只认宫殿部件。DLL 读每个部件的升级记录，已经升满的不点，点一个还能升级的部件的矩形中心。一次 `respond` 只翻一页。后面如果是普通对话框，选「继续」会被拒绝。最高议会（军事、科技、贸易、外交、态度、取消）也报成这种对话框。`respond` 按按钮文字点；点「取消」关掉。
+普通应答在专用桌面完成。灰色行或同名歧义返回 `illegal`。复选框读 `checked`，一次只切换指定项。图标行有 `icon`，双列表的行以 `list=0/1` 区分。一律用 `option` 传对应的 `index`，特别是两列都有同名选项时。选择后检查 `selected` 或 `checked`，重新读取窗口编号后才确认或取消。
 
-开局的「选择城市风格」仅显示图标行时，若能识别标准「确定」「取消」按钮，DLL 通过 `via=game` 操作这两个按钮。「确定」保留当前高亮的风格，不提供按图标指定风格的功能。返回主菜单时优先选「取消」，应答失败或界面未变化时停止。
+开局时可把 `city_style` 设为当前窗口给出的图标名，例如 `图标 2`。若已选中或未指定，只按「确定」。返回主菜单时优先选「取消」，应答失败或界面未变化时停止。
 
-`via` 为 `mouse` 的对话框，控件不接受投递的鼠标消息。DLL 返回屏幕坐标，由 `civ2ctl.py` 把游戏窗口切到前台，用真实鼠标点击，期间不要动鼠标。要点的位置被别的窗口挡住时返回 `window_covered`，不点击。
+奇观和皇宫在同名画面之间仍需重新读取 `dialog_id`。`film_kind=wonder` 用 `window` 核实影片窗口消失或替换。`film_kind=palace` 的 `scene` 区分静帧和改建页，改建回执的 `palace_part` 对应 `palace` 中唯一增加一级的部件。最高议会用 `selected` 核对已选顾问，「取消」退出议会。每次只处理当前目标，不向地图或系统桌面补点。
 
-`respond` 先验证窗口，再发出一次应答。收到响应后通常等待最多 2 秒观察变化，窗口刚消失时会再等约 0.4 秒检查连续弹窗。响应中的 `via` 可为 `game`、`keys`、`mouse` 或 `windows`。仅当后读成功时才报告 `changed` 和后续 `dialog`。选中研究行属于部分生效，即使选的就是默认行，仍需单独确认。前读失败或编号不匹配时不发送应答，后读失败时 `changed=null`，请重新观察。
+`respond` 先验证窗口，再发出一次应答。随后通常等待最多 2 秒观察变化，窗口刚消失时再等约 0.4 秒检查连续弹窗。只有后读成功才能判定 `changed` 和后续 `dialog`。需要确认的选择属于部分生效。前读失败或编号不匹配时不发应答。后读失败或收到旧版点击指示时，先核查现场，不重发。没有屏幕点击、全局按键或抢前台的兼容路径。
 
 ### Windows 对话框
 
@@ -174,7 +174,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `stale_dialog` 表示指定的窗口已变化，未向新窗口发送应答。
 - `unconfirmed` 表示已收到应答，但后置证据不足，禁止自动重发。
 - `no_dialog`：没有可回答的对话框
-- `window_covered`：要点的位置被别的窗口挡住，没有点击
+- `desktop_unverified` 表示无法确认游戏专用桌面与输入桌面分离，或无法安装游戏线程的最小化保护，未派发。
 - `session_policy`：游戏局进行中，这件事由 `civ2session.py` 负责（读档、离开游戏、存到别处）；或这局已经开始，游戏却在主菜单或开局对话框上，`respond` 拒绝回答
 - `wrong_game` 表示预期局号、运行实例、进程、回合或对局身份与现场不符，禁止继续操作。
 - `game_over`：这局的游戏已经离开对局回到主菜单（多半是文明被消灭），局已标成 `ended`，带 `end`
@@ -196,12 +196,12 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 都没有则拒绝，并说明要设置。
 
 ```text
-civ2agent\build\bin\civ2agent-launch.exe --game <游戏目录>
+civ2agent\build\bin\civ2agent-launch.exe --background-game <游戏目录>
 python civ2agent\cli\civ2ctl.py wait-ready
 python civ2agent\cli\civ2ctl.py skip-intro
 ```
 
-`civ2session.py` 启动游戏时会把上面决定的目录传给 `--game`。已有 `civ2.exe` 时只注入，不另开一局。管道已在则直接退出。直接运行启动器、又没写 `--game` 时，只看环境变量 `CIV2AGENT_GAME`，不读 `.env` 或 `game.json`。`python cli\civ2ctl.py config` 打印命令行解析出的安装目录和各局目录。
+`civ2session.py` 传 `--background-game` 并清除启动器子进程的旧路径环境变量，避免旧启动器误开到输入桌面。新版启动器也接受 `--game`，省略路径时只读环境变量 `CIV2AGENT_GAME`。用 `python cli\civ2ctl.py config` 查看目录。新版管道已就绪时启动器直接返回，否则如已有游戏或启动器就拒绝接管。新进程在独立 Win32 桌面启动，核对路径和窗口所属桌面后才注入。可通过 `status` 查看 `background` 和 `protocol`。游戏窗口不会显示在用户桌面上。
 
 管道只接受本机连接，但没有身份校验：本机任何进程都能连上来操作游戏。
 
@@ -253,7 +253,7 @@ python civ2agent\cli\civ2session.py guides
 - `map_size`：`small`、`medium`、`large`，或 `{"width": 60, "height": 80}`（自定尺寸）。用户没指定世界大小时写 `large`（对话框里的「大」，75×120）。
 - `difficulty`：`chieftain`、`warlord`、`prince`、`king`、`emperor`、`deity`。
 - `civs`：3 到 7（竞争程度，对话框里的「七个文明」等），或 `random`。
-- `barbarians`：`villages`、`roaming`、`restless`、`raging` 或 `random`。`rules`：`standard`（`custom` 的选项框要用鼠标点）。`gender`：`male`、`female`。
+- `barbarians` 可选 `villages`、`roaming`、`restless`、`raging` 或 `random`。`rules` 建议使用 `standard`。自定规则需要根据窗口核对选项。`gender` 可选 `male`、`female`。
 - `tribe`：种族名，与列表里的字一致或是它的一部分（`罗马` 对上 `罗马人`）；对不上时返回全部可选项。`leader`：领袖名（最多 23 字节）。`city_style`：城市风格。
 - `world`（`custom` 时）：`land`（`small`、`normal`、`large`）、`form`（`archipelago`、`varied`、`continents`）、`climate`（`arid`、`normal`、`wet`）、`temperature`（`cool`、`temperate`、`warm`）、`age`（`3`、`4`、`5`，单位十亿年），各项也可以是 `random`。
 - `title`、`id`：这局的名字和目录名里的英文标识。
@@ -346,7 +346,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 - `status`、`state`、`dialog` 不需要租约。有命令正在改局面时不另发命令，返回 `busy` 和上一份快照。`state` 的 `tiles` 很大，说明与命令行相同。
 - `events` 以及 `respond`、`activate`、`move`、`goto`、`order`、`found-city`、`produce`、`close-city`、`rates`、`revolt`、`end-turn` 需要 `lease`、`request_id`、预期的 `id`、`instance_id`、`turn`。`respond` 还要传 `dialog` 获取的 `dialog_id`。
-- `respond` 的部分对话框会移动运行网关的这台机器的鼠标。操作期间游戏窗口留在屏幕上，不要动鼠标。
+- CLI、MCP 和观察页使用相同的后台应答路径。无法核实桌面或控件时暂停并检查原因，禁止切换到用户桌面完成应答。
 
 不在 MCP 里：`save-game`、`load-game`、`quit-game`、`wait-ready`、`skip-intro`，以及 `civ2session.py` 的 `context`、`record-run`。存档、读档和退出只走 `checkpoint`、`resume_game`、`close_game`。
 
@@ -375,7 +375,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 ## 调试
 
-`--record 文件` 把每一对请求和响应追加成 jsonl。`replay 文件` 按顺序重发这种文件里的请求，每个请求输出一行；其中的 `respond` 同样可能点鼠标。这两个只用于排错，不在 `tools` 里。
+`--record 文件` 把每一对请求和响应追加成 jsonl。`replay 文件` 按顺序重发并逐行输出结果。应答必须携带窗口编号，缺失或过期时拒绝。写入失败即停止，避免把后续步骤发给错误窗口。两者只用于排错，不在 `tools` 里。
 
 ## CLI 与 MCP 的动作回执补充
 

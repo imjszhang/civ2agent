@@ -197,7 +197,7 @@ COMMANDS = (
     Command("events", "observe", "取走上次以来的事件：对话框出现和关闭、建议框、己方单位损失或受伤、己方相关的城市易手、研究项变化。",
             build=request("events")),
     Command("respond", "act",
-            "回答当前对话框，相当于玩家点选一项；先用 dialog 看选项。via 为 mouse 的对话框要用真实鼠标点，期间不要动鼠标。",
+            "先用 dialog 核对选项及窗口编号，在游戏专用桌面应答一次。未知控件不执行，结果不明时只读核查。",
             params=(WINDOW, Param("option", "integer", "dialog.options 里的 index"),
                     Param("text", "string", "选项的文字，与 dialog.options 里的 text 完全一致"),
                     Param("edit", "strings", "先在输入框里填字再选，按输入框的顺序，可给多次（自定地图尺寸有横、纵两个）；"
@@ -485,11 +485,16 @@ def replay(path, record, connect_s):
             item = json.loads(raw)
             req = item.get("request", item)
             if req.get("op") == "act" and req.get("name") == "respond":
-                response = choose(req, connect_s=connect_s)
+                if not req.get("dialog_id"):
+                    response = receipts.blocked("respond", fail("stale_dialog", "回放缺少原窗口编号，未执行操作"))
+                else:
+                    response = choose(req, connect_s=connect_s)
             else:
                 response = transact(req, connect_s=connect_s)
             if emit(response, record, req) != EXIT_OK:
                 code = EXIT_REFUSED
+                if req.get("op") in ("act", "end_turn", "end-turn", "skip_intro", "skip-intro"):
+                    break
     return code
 
 

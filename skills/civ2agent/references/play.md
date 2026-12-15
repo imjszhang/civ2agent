@@ -2,6 +2,12 @@
 
 在代理的 MCP 设置中添加 Streamable HTTP 服务。默认本机地址为 http://127.0.0.1:4732/mcp，远端使用游戏主机可访问的局域网地址。观察页在同一地址的根路径。令牌使用客户端的密钥配置传入 Authorization Bearer 头。未配置时说明缺口，不在项目文件中写密钥。
 
+## 后台应答
+
+确认协议 5，游戏连接后检查 status 的 background=true。只在 via 为 game 或 windows 时应答。遇到 unsupported、desktop_unverified 或未知控件时暂停并报告。不要切到前台或用外部桌面工具补点。
+
+复选框核对 checked，图标和双列表核对 selected。按 option 传行的 index，同名项先看 list。选择与确认分开，每步重新读 dialog_id。皇宫看 scene、palace_part 和 palace，奇观看 window，议会看 selected。一次只答一页。后读失败或效果未知先检查回执和最新局面，不能自动重发。
+
 ## 写入参数
 
 先读 server_info、read_game 和目标工具 schema。用本次会话独有的 client 领取操作权，保管好 lease，续领和交回都要带它。名字相同无法续领或释放其他会话的租约。领取、交回和 recover_game 不用 request_id。下表中的业务写入都传 lease 和全局唯一 request_id，再按工具传这些参数。

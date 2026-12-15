@@ -12,6 +12,7 @@ from civ2lib.dialogs import (
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
 from civ2lib.store import started
+from civ2lib import receipts
 
 class UsageError(Exception):
     pass
@@ -407,7 +408,9 @@ def run(command, args, connect_s):
     if command.local:
         return command.local(args, connect_s)
     req = command.build(command, args)
-    if command.answers_dialog:
+    if command.name in receipts.TRACKED:
+        response = receipts.execute(command.name, req, connect_s, transact)
+    elif command.answers_dialog:
         response = respond_guard(connect_s) or choose(req, connect_s=connect_s)
     else:
         response = transact(req, connect_s=connect_s)

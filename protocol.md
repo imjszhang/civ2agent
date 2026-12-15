@@ -64,7 +64,7 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
   - 窗口没有取消：确定、回车和 Esc 都保留窗口里的比例。游戏开局的前几个回合，确定会写一次 CIV2.DAT。
   - 游戏自己打开税率窗口时（换政体后比例超限），`tax_window` 不为 null，其他操作返回 `modal_open`；用 `rates` 设好并确定，游戏接着往下走。
 - `revolt`：发动革命，点「王国」菜单的「革命」。菜单是灰的（无政府，或现在不能革命）返回 `illegal`。确认框不代答，返回 `modal_open`，用 `respond` 选。之后的无政府和「选择政府型态」仍是对话框。
-- `end-turn`，可加 `--timeout-ms MS`（默认 120000）：结束回合，等到再次轮到玩家。中途出现对话框时返回 `modal_open`，带 `turn` 和 `turn_ended`。`turn_ended` 为 false 时回合还没结束，回答对话框后再发一次 `end-turn`。关掉回合间的消息后再发的这一次，如果回合已经增加，就返回这一回合，不再结束它。`turn_ended` 为 true 时已经是新回合，回答后直接操作。
+- `end-turn`，可加 `--timeout-ms MS`（默认 120000）：结束回合，等到再次轮到玩家。中途出现对话框时返回 `modal_open`，带 `turn` 和 `turn_ended`。`turn_ended` 为 false 时回合还没结束，处理对话框后先查当前回合和剩余目标。仍需推进时再调用 `end-turn`。关掉回合间的消息后再发的这一次，如果回合已经增加，就返回这一回合，不再结束它。`turn_ended` 为 true 时已经是新回合，回答后直接操作。
 
 - `save-game --file 路径`，可加 `--overwrite`：存档。点「游戏」菜单的「储存游戏」，在 Windows 文件对话框里填文件名（绝对路径，扩展名 .SAV），按保存，再关掉游戏的「存档完毕!」，等到这张消息不在了才返回。成功时返回 `file`、`bytes`。文件已存在时不加 `--overwrite` 就返回 `illegal`；加了，Windows 问是否替换时回答「是」。
 - `load-game --file 路径`：读档。对局中点「游戏」菜单的「载入游戏」，在主菜单选「读取进度」；填文件名，按打开，再关掉游戏的读档消息（标题「困难程度: ...」）。成功时返回 `turn`、`year`、`civ`、`leader`。
@@ -330,3 +330,19 @@ npm start
 ## 调试
 
 `--record 文件` 把每一对请求和响应追加成 jsonl。`replay 文件` 按顺序重发这种文件里的请求，每个请求输出一行；其中的 `respond` 同样可能点鼠标。这两个只用于排错，不在 `tools` 里。
+
+## CLI 与 MCP 的动作回执补充
+
+城市和单位的 `id` 是当前现场的实体标识，用于关联同一现场的事件。它不保证在游戏重启或读档后保持不变。命令使用当前 state 返回的 `index`，槽位可被复用。跨进程或读档后必须重新读取局面并核实身份。对局目录 id、实体 id 和对话框选项 id 各有不同作用。对比读档结果时，先校验实体记录的完整性和同类标识唯一性，再分开报告原始字段差异与局面变化。
+
+`civ2ctl` 的常规命令与 call 路径为 end-turn、move、goto、found-city、close-city 补充以下字段，MCP 原样返回。保留 ok、error、turn、turn_ended、changed 和退出码。DLL 管道协议仍为 4，直接管道调用和历史 replay 不提供这些附加字段。
+
+| 字段 | 语义 |
+|---|---|
+| turn_before / turn_after | 尝试执行前和响应后的现场回合号。后置取样不可用时可使用原始回执 turn。缺少依据为 null |
+| turn_advanced | 两次回合号比较结果，未知为 null。以回合差计数，不能只看 ok |
+| action_applied | 是否有预期效果的证据。结束回合看回合号，移动看 changed 或同一单位的变化，建城看原格新增城市，关闭城市看窗口消失。拒绝或确认无变化为 false，无法确认时为 null |
+| requires_response | 原始回执遇到 modal_open 或后置取样有待处理窗口时为 true。应先重新确认当前交互 |
+| pending_action | 遇到 modal_open 且效果仍未知时为本次工具名，其余为 null。不是服务器队列，也不表示可重发 |
+
+取样最多增加两次不含地图的只读 snapshot，不消费 events。取样和动作并非原子操作，字段表示观察结果，不保证因果关系。超时、断线或字段缺失时先核对现场。不要将 null 视作未执行。弹窗可能在动作生效后出现，须结合最新状态处理。上一回合的延迟确认可能返回 ok=true 且 turn_advanced=false，此时不会自动结束新回合。

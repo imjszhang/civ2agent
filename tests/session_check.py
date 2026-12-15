@@ -76,16 +76,44 @@ def play_turn():
     drain()
     point = cli("civ2session.py", "checkpoint")
     check(f"checkpoint turn {point.get('turn')}", point.get("ok"), json.dumps(point, ensure_ascii=False)[:200])
-    r = cli("civ2ctl.py", "end-turn")
+    start = point.get("turn")
+    if not point.get("ok") or start is None:
+        return
     for _ in range(10):
-        if r.get("error") != "modal_open":
-            break
-        ended = r.get("turn_ended")
-        drain()
-        if ended:
-            return
         r = cli("civ2ctl.py", "end-turn")
-    check("end-turn", r.get("ok"), json.dumps(r, ensure_ascii=False)[:200])
+        if r.get("error") == "modal_open":
+            drain()
+        elif not r.get("ok"):
+            check("end-turn", False, str(r.get("error")))
+            return
+        current = cli("civ2ctl.py", "state", "--only", "civ,dialog,city_window,tax_window")
+        turn = current.get("turn")
+        if turn is not None and turn > start:
+            check("one turn", turn == start + 1, f"{start} -> {turn}")
+            return
+        # A successful reply can acknowledge the preceding turn. Do not
+        # reissue on a missing observation, an unresolved prompt or a timeout.
+        if (turn != start or r.get("turn_advanced") is not False or
+                any(current.get(k) for k in ("dialog", "city_window", "tax_window"))):
+            break
+    check("end-turn verified", False, f"started at {start}")
+
+
+def visible_board():
+    state = cli("civ2ctl.py", "state", "--only", "civ,cities,units")
+    if not state.get("ok") or not state.get("in_game"):
+        return None
+    board = {key: state[key] for key in ("turn", "year", "civ")}
+    for kind in ("cities", "units"):
+        rows = state.get(kind)
+        if not isinstance(rows, list):
+            return None
+        for field, minimum in (("index", 0), ("id", 1)):
+            values = [row.get(field) for row in rows]
+            if not all(type(v) is int and v >= minimum for v in values) or len(set(values)) != len(rows):
+                return None
+        board[kind] = [{key: value for key, value in row.items() if key != "id"} for row in rows]
+    return board
 
 
 def main():
@@ -105,6 +133,7 @@ def main():
         play_turn()
     drain()
     cli("civ2session.py", "checkpoint")
+    baseline = visible_board()
     autosaves = sorted(p.name for p in (folder / "saves").glob("测_自动*.SAV"))
     check("autosaves land in saves/", bool(autosaves), str(autosaves))
     closed = cli("civ2session.py", "close")
@@ -112,6 +141,9 @@ def main():
     check("root files as before", root_hashes() == before)
     resumed = cli("civ2session.py", "resume", str(folder), timeout=600)
     check("resume", resumed.get("ok") and resumed.get("turn") == 3, json.dumps(resumed, ensure_ascii=False)[:300])
+    check("loaded same save", resumed.get("attached") is False and resumed.get("id") == made.get("id")
+          and Path(resumed.get("loaded") or "").name == "T0003.SAV")
+    check("visible state after reload", baseline is not None and visible_board() == baseline)
     closed = cli("civ2session.py", "close", "--status", "ended")
     check("close again", closed.get("ok"), json.dumps(closed, ensure_ascii=False)[:300])
     check("root files as before at the end", root_hashes() == before)

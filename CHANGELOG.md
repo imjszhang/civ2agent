@@ -9,6 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+- CLI and MCP results for end-turn, found-city, move, goto and close-city now include observed turn changes, action effects and interaction hints. Unconfirmed effects remain unknown. The portable skill explains delayed acknowledgements and refreshing entity indexes after reload.
+
 - `checkpoint` checks that the game is this match before saving: the same civ, leader, human player and difficulty, and a turn no earlier than the one recorded. Otherwise it returns `wrong_game` and writes nothing.
 - A match records its game process. When that process leaves the match for the main menu, `checkpoint` and `context` mark the match `ended` with the reason. `checkpoint` then returns `game_over`, `resume` refuses the match, and the runner stops starting segments. A restarted game only gets `not_in_game`.
 - Once a match has started, `respond` refuses the main menu and the start dialogs with `session_policy`. A run of `respond` no longer starts a new game over a lost one.

@@ -9,6 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+- New games can confirm the default city style through the game's own dialog buttons without taking the mouse. Returning to the main menu prefers Cancel and stops if the dialog does not change.
+- `cli/civ2archive.py` downloads verified, versioned game archives on macOS and Linux and supports offline verification and review. `pack_game` reports the ZIP SHA-256 and downloads support ETag and If-Match.
 - CLI and MCP results for end-turn, found-city, move, goto and close-city now include observed turn changes, action effects and interaction hints. Unconfirmed effects remain unknown. The portable skill explains delayed acknowledgements and refreshing entity indexes after reload.
 
 - `checkpoint` checks that the game is this match before saving: the same civ, leader, human player and difficulty, and a turn no earlier than the one recorded. Otherwise it returns `wrong_game` and writes nothing.

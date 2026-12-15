@@ -286,6 +286,25 @@ std::vector<MenuChoice> BuildMenuChoices(void* dlg, bool* is_list) {
   return choices;
 }
 
+// The city-style pictures have no text rows. Keep the current highlight
+// and dispatch only the two standard buttons, without moving the cursor.
+static bool CityStyleButtons(char* base, std::vector<MenuChoice>& out) {
+  const char* title = *reinterpret_cast<const char**>(base + kDlgTitle);
+  if (ReadGameText(title, 120) != "选择城市风格") return false;
+  const int* layout = reinterpret_cast<const int*>(base + kDlgButtonLayout);
+  if (!((layout[0] == kStdButtonOk && layout[2] == kStdButtonCancel) ||
+        (layout[0] == kStdButtonCancel && layout[2] == kStdButtonOk))) return false;
+  for (int type : {kStdButtonOk, kStdButtonCancel}) {
+    MenuChoice choice;
+    choice.text = type == kStdButtonOk ? "确定" : "取消";
+    choice.answer = Answer::Button;
+    choice.std_type = type;
+    choice.control_id = kButtonIdBase + (layout[0] == type ? 0 : 1);
+    out.push_back(choice);
+  }
+  return true;
+}
+
 // Rows and buttons straight from the dialog object, in screen order, each
 // answered by the handler a click on it would run. Returns false for dialogs
 // that need more than one call to answer (checkboxes, two lists) or show
@@ -298,8 +317,8 @@ bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out) {
   int items = *reinterpret_cast<int*>(base + kDlgNumListItems);
   int std_buttons = *reinterpret_cast<int*>(base + kDlgNumButtonsStd);
   int custom_buttons = *reinterpret_cast<int*>(base + kDlgNumButtons);
-  if (flags & (kDlgCheckboxes | kDlgTwoLists)) return false;
-  if (lines == 0 && items > 1) return false;
+  if ((flags & (kDlgCheckboxes | kDlgTwoLists)) || (lines == 0 && items > 1))
+    return std_buttons == 2 && custom_buttons == 0 && CityStyleButtons(base, out);
   if (lines < 0 || std_buttons < 0 || std_buttons > 3 || custom_buttons < 0 || custom_buttons > 6) return false;
 
   std::vector<MenuChoice> rows;

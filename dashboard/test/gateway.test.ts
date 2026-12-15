@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -338,6 +339,16 @@ console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.strin
   }
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+    const pack = await call("pack_game", { id: "match" });
+    const url = new URL(pack.path, dash.url);
+    const headers = { "If-Match": JSON.stringify(pack.sha256) };
+    const download = await fetch(url, { headers });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get("etag"), headers["If-Match"]);
+    assert.equal(createHash("sha256").update(Buffer.from(await download.arrayBuffer())).digest("hex"), pack.sha256);
+    await writeFile(path.join(dir, "match", "brief.md"), "changed");
+    assert.equal((await fetch(url, { headers })).status, 412);
+    assert.notEqual((await call("pack_game", { id: "match" })).sha256, pack.sha256);
     const { lease } = await call("claim", { client: "player" });
     assert.equal(typeof lease, "string");
     const spec = { tribe: "罗马" };

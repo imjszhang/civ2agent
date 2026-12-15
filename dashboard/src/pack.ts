@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -21,15 +22,10 @@ function crc32(data: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function dosTime(date: Date): { time: number; day: number } {
-  const time = (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2);
-  const day = ((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
-  return { time, day };
-}
-
 /** Zip file bytes. Names are slash-separated and stored as UTF-8. */
 export function zipFiles(files: Entry[]): Buffer {
-  const now = dosTime(new Date());
+  // Fixed DOS epoch (1980-01-01) keeps identical exports byte-stable.
+  const now = { time: 0, day: 33 };
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
@@ -157,10 +153,17 @@ async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
   return out;
 }
 
-export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number }> {
+export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number; sha256: string }> {
   const files = await filesOf(dir, review);
   const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
-  return { zip: zipFiles(files), files: files.length, bytes };
+  // Recheck names and contents before publishing a live directory.
+  const check = await filesOf(dir, review);
+  if (check.length !== files.length || check.some((f, i) =>
+    f.name !== files[i]?.name || !f.data.equals(files[i]!.data))) {
+    throw new Error("对局正在更新，请重试");
+  }
+  const zip = zipFiles(files);
+  return { zip, files: files.length, bytes, sha256: createHash("sha256").update(zip).digest("hex") };
 }
 
 function rooted(files: Entry[]): Entry[] {

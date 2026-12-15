@@ -254,9 +254,13 @@ def to_main_menu(timeout_s=60):
         if dialog and option_with(dialog, "开始新游戏"):
             return dialog
         if dialog:
-            choice = option_with(dialog, "取消", "确定") or next(iter(dialog.get("options") or []), None)
+            # Setup lists put OK first. Accepting it would advance setup again.
+            choice = (option_with(dialog, "取消") or option_with(dialog, "确定")
+                      or next(iter(dialog.get("options") or []), None))
             if choice:
-                choose({"op": "act", "name": "respond", "option": choice["index"]})
+                result = choose({"op": "act", "name": "respond", "option": choice["index"]})
+                if not result.get("ok") or result.get("changed") is False:
+                    return None
                 continue
         time.sleep(0.4)
     return None

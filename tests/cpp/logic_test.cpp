@@ -34,6 +34,27 @@ int main() {
   else
     Expect(game.empty(), "a code page without chinese refuses it");
   Expect(!ToGameText("\xff", game), "invalid utf-8 is refused");
+  if (ToGameText("选择城市风格", game)) {
+    alignas(int) char dialog[0x2F4]{};
+    *reinterpret_cast<const char**>(dialog + kDlgTitle) = game.c_str();
+    *reinterpret_cast<int*>(dialog + kDlgNumListItems) = 4;
+    *reinterpret_cast<int*>(dialog + kDlgNumButtonsStd) = 2;
+    int* layout = reinterpret_cast<int*>(dialog + kDlgButtonLayout);
+    layout[0] = kStdButtonCancel;
+    layout[2] = kStdButtonOk;
+    std::vector<MenuChoice> choices;
+    Expect(BuildNativeChoices(dialog, choices) && choices.size() == 2 &&
+           choices[0].text == "确定" && choices[0].answer == Answer::Button &&
+           choices[0].control_id == kButtonIdBase + 1 &&
+           choices[1].text == "取消" && choices[1].control_id == kButtonIdBase,
+           "city style uses the actual button ids, not picture indices");
+    choices.clear();
+    layout[2] = kStdButtonCancel;
+    Expect(!BuildNativeChoices(dialog, choices) && choices.empty(), "unknown layout falls back");
+    layout[2] = kStdButtonOk;
+    *reinterpret_cast<const char**>(dialog + kDlgTitle) = "Other";
+    Expect(!BuildNativeChoices(dialog, choices) && choices.empty(), "other icon dialogs unchanged");
+  }
   Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
   Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");
   if (g_failed) {

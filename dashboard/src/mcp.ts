@@ -334,7 +334,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     try {
       const archive = await packGame(found.dir, args.review === true);
       return asTool({
-        ok: true, id, files: archive.files, bytes: archive.bytes,
+        ok: true, id, files: archive.files, bytes: archive.bytes, sha256: archive.sha256,
         path: `/pack/${encodeURIComponent(id)}${args.review === true ? "?mode=review" : ""}`,
       });
     } catch (cause) {

@@ -312,7 +312,14 @@ export function createRouter(deps: RouteDeps) {
         try {
           const archive = await packGame(found.dir, url.searchParams.get("mode") === "review");
           const id = path.basename(found.dir);
+          const etag = '"'+archive.sha256+'"';
+          if (req.headers["if-match"] && req.headers["if-match"] !== etag) {
+            sendJson(res, 412, { ok: false, reason: "export changed" });
+            return;
+          }
           res.writeHead(200, {
+            etag,
+            "content-length": archive.zip.length,
             "content-type": "application/zip",
             "content-disposition": `attachment; filename="${id}.zip"`,
             "cache-control": "no-store",

@@ -119,6 +119,8 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 `via` 为 `game` 的对话框，`respond` 在游戏线程里调用对话框处理这次点击的函数，效果和玩家点击一样，不动鼠标，游戏窗口也不用在前台。灰色的行返回 `illegal`。奇观或皇宫静帧也报成这种对话框，选项是「继续」。只要继续的那一页，DLL 点画面正中。改建页（「我们应改进那一部份」）只认宫殿部件。DLL 读每个部件的升级记录，已经升满的不点，点一个还能升级的部件的矩形中心。一次 `respond` 只翻一页。后面如果是普通对话框，选「继续」会被拒绝。最高议会（军事、科技、贸易、外交、态度、取消）也报成这种对话框。`respond` 按按钮文字点；点「取消」关掉。
 
+开局的「选择城市风格」仅显示图标行时，若能识别标准「确定」「取消」按钮，DLL 通过 `via=game` 操作这两个按钮。「确定」保留当前高亮的风格，不提供按图标指定风格的功能。返回主菜单时优先选「取消」，应答失败或界面未变化时停止。
+
 `via` 为 `mouse` 的对话框，控件不接受投递的鼠标消息。DLL 返回屏幕坐标，由 `civ2ctl.py` 把游戏窗口切到前台，用真实鼠标点击，期间不要动鼠标。要点的位置被别的窗口挡住时返回 `window_covered`，不点击。
 
 `respond` 回答后最多等 2 秒，响应里另有 `via`（`game`、`keys`、`mouse` 或 `windows`）、`changed`（对话框是否已关闭或换成了别的，false 表示没生效）和 `dialog`（之后的对话框，没有则为 `null`）。
@@ -346,3 +348,24 @@ npm start
 | pending_action | 遇到 modal_open 且效果仍未知时为本次工具名，其余为 null。不是服务器队列，也不表示可重发 |
 
 取样最多增加两次不含地图的只读 snapshot，不消费 events。取样和动作并非原子操作，字段表示观察结果，不保证因果关系。超时、断线或字段缺失时先核对现场。不要将 null 视作未执行。弹窗可能在动作生效后出现，须结合最新状态处理。上一回合的延迟确认可能返回 ok=true 且 turn_advanced=false，此时不会自动结束新回合。
+
+### 客户端归档
+
+`pack_game` 的 `sha256` 是所选模式下 ZIP 原始字节的 SHA-256 小写十六进制值。
+`GET /pack/<id>` 返回相同格式的强 ETag（带双引号）。可将该 ETag 作为
+`If-Match` 发送，版本变化时返回 HTTP 412。它不保留旧版下载。打包前后两次读取的文件名和字节必须一致，ZIP 时间固定为 1980-01-01。并发变化可能导致导出失败，请在存盘点完成后重试。此检查不提供跨多次游戏操作的事务隔离。
+
+Mac 或 Linux 客户端只需 Python 3.9+ 标准库和支持符号链接的本地文件系统。将
+`GATEWAY` 设为可信网关基础 URL（不带 /mcp），`TOKEN_FILE` 指向本机令牌文件。
+使用受保护的网络连接。无需启动游戏或领取操作权。
+
+```sh
+python3 cli/civ2archive.py sync "$ID" --root "$HOME/civ2-archive" --url "$GATEWAY" --token-file "$TOKEN_FILE"
+python3 cli/civ2archive.py verify "$ID" --root "$HOME/civ2-archive"
+python3 cli/civ2archive.py replay "$ID" --root "$HOME/civ2-archive"
+```
+
+- sync 只读下载完整包。可用 `--sha256` 指定 pack_game 版本。默认按 URL 区分来源，确认多个地址属于同一台设备时可统一指定 `--host-id`。
+- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者输出配置、回合、策略路径和命令计数。旧清单可能没有源包摘要。
+- 每次存盘后同步。要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足远端裁剪。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。
+- 当前版本为 `<root>/games/<id>`，校验后原子切换。保留 `games/.versions` 下的独立版本，备份整个 games 目录，注意磁盘用量。失败不会重放游戏操作。归档含私人文件，请勿提交到 Git。

@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_file_location("civ2session", CLI)
 session = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(session)
 import civ2lib.config as matchconfig
+import civ2lib.dialogs as matchdialogs
 import civ2lib.pipe as matchpipe
 import civ2lib.registry as matchregistry
 import civ2lib.saves as matchsaves
@@ -45,6 +46,23 @@ def run(argv):
     with contextlib.redirect_stdout(out):
         code = session.main(argv)
     return code, json.loads(out.getvalue().splitlines()[0])
+
+
+class ReturnToMenu(unittest.TestCase):
+    def test_setup_cancels_instead_of_confirming_first_button(self):
+        setup = dialog("选择性别", ("男性", "女性"), ("确定", "取消"))
+        menu = dialog("主菜单", ("开始新游戏",))
+        with mock.patch.object(matchdialogs, "current_dialog", side_effect=[setup, menu]), \
+                mock.patch.object(matchdialogs, "choose", return_value={"ok": True, "changed": True}) as choose:
+            self.assertEqual(matchdialogs.to_main_menu(), menu)
+            choose.assert_called_once_with({"op": "act", "name": "respond", "option": 3})
+
+    def test_stuck_dialog_is_not_clicked_repeatedly(self):
+        for result in ({"ok": False}, {"ok": True, "changed": False}):
+            with mock.patch.object(matchdialogs, "current_dialog", side_effect=[dialog("提示")]), \
+                    mock.patch.object(matchdialogs, "choose", return_value=result) as choose:
+                self.assertIsNone(matchdialogs.to_main_menu())
+                choose.assert_called_once()
 
 
 class Spec(unittest.TestCase):

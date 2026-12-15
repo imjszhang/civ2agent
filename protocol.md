@@ -270,16 +270,17 @@ npm start
 
 `GET /events` 通过 SSE 推送现场信息。初始 `snapshot.gateway` 和后续 `gateway` 事件包含操作权来源 `source`（`mcp`、`page` 或无人持有时的 `null`）、持有者名称 `holder`、操作权版本号 `revision` 和执行中的命令 `command`。最近一次操作的来源和名称保存在 `last.source` 和 `last.client`，不会随操作权转移而改变。每次换发或交回租约，版本号都会变化。来源由网关按入口确定。客户端自填的名字和磁盘上的 Agent 分段记录都不能用来判断当前操作权。单独的 `revision` 事件通知浏览器按对局编号刷新存盘与策略。
 
-`GET /play` 的 `holding` 表示浏览器的租约 cookie 是否仍持有页面操作权。`POST /play` 只接受以下四种 `op`。页面上的领取和接管成功时，网关设置新的租约 cookie。也可以在请求体中传 `lease`，优先于 cookie。
+`GET /play` 的 `holding` 表示浏览器的租约 cookie 是否仍持有页面操作权。`POST /play` 只接受以下五种 `op`。页面上的领取和接管成功时，网关设置新的租约 cookie。也可以在请求体中传 `lease`，优先于 cookie。
 
 | `op` | 行为 |
 | --- | --- |
 | `claim` | 无人持有时领取操作权。续领需要原页面租约，同名不能代领。 |
 | `takeover` | 确认接管时发送看到的操作权版本号，例如 `{"op":"takeover","revision":3}`。没有持有者或版本已变化时返回 `changed`，有命令在执行时返回 `busy`。成功时原租约立即失效，网关向页面发放新租约。 |
-| `act` | 持页面租约调用一次 `tool`，参数放在 `args`。仅支持 `respond`、`end-turn`、`checkpoint`、`move`、`produce` 和 `rates`。 |
+| `act` | 持页面租约调用一次 `tool`，参数放在 `args`，可在外层附 `request_id`。仅支持 `respond`、`end-turn`、`checkpoint`、`move`、`produce` 和 `rates`。 |
+| `recover` | 持页面租约核对现场，传入预期的 `id` 和可选 `turn`，语义同下面的 `recover_game`。 |
 | `release` | 交回本页面的租约。成功时清除租约 cookie。 |
 
-接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
+观察页显示写入暂停时，持有人先确认当前局号，再点「核对现场并解除暂停」。核对失败时仍可交回操作权。接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
 
 `GET /rules` 返回 `civ2session.py rules` 的结果。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。保存法则只修改本局文件。MCP 客户端可通过 `read_record` 读取 `part=rule`。
 
@@ -290,6 +291,23 @@ npm start
 3. 暂停或结束时调用 `close_game`，随后用 `release` 交回租约。只移交现场时直接 `release`。MCP 可以用 `lease` 或持有者的 `client` 名称交回 MCP 租约。
 
 网关一次只执行一条变更。执行期间第二条变更、交回和接管都立即返回 `busy`，不会排队。其他调用方领取已有租约时返回 `busy`、`holder` 和 `source`，不返回租约号。页面和 MCP 的租约不能互用，来源或租约号不匹配的写入返回 `illegal`。游戏断线不会转移操作权。没有命令在执行时，租约空闲满 10 分钟后自动失效（`GATE_LEASE_IDLE_MS`）。交回或到期只影响操作权，游戏局的 `.active` 锁仍由 Python 管理。
+
+#### 断线和写入结果核对
+
+MCP 的游戏、存盘和笔记等写入可以附加全局唯一的 `request_id`，由 1 至 96 个 ASCII 字母、数字或 `._:-` 组成。编号会出现在只读回执里，不要包含密钥或私有内容。网关在执行前登记，当前请求及最近 512 个带编号的已结束请求不能重用编号。重复提交会返回 `duplicate_request`，过期租约先返回 `illegal`。领取、释放和核对现场不使用此编号。网关重启、淘汰旧记录或未传编号时无法保证去重。
+
+`read_game` 返回 `revision`、`current_write`、`last_write` 和 `recovery_required`，传入 `request_id` 还返回 `requested_write`。摘要含编号、操作名、来源、状态、ok、错误码和可用的回合变化与动作效果，不包含命令正文或租约。接收响应失败时按编号查询，禁止自动重放。
+
+| 查询结果 | 客户端处理 |
+|---|---|
+| `running` | 等待，只读复查。 |
+| `completed` | 核实 ok、动作效果和实际状态。失败也可能已有副作用。 |
+| `unknown` | 结果不确定。网关暂时拒绝后续操作并返回 `recovery_required`，换租约也不能跳过核对。 |
+| `null` | 没有可用记录，不能据此推断命令未执行。 |
+
+当前持有人调用 `recover_game(lease,id,turn?)` 时网关独占写入通道，读取活动目录及实际游戏状态。已在局内时比对已记录的文明、领袖、玩家、难度及回合下界。传入 turn 时还须等于现场回合。成功返回活动局标记、进程状态、回合、年份、文明、城市、单位、对话框和窗口信息及上一条写入摘要，不消费事件，不执行之前的动作。若活动局未进入地图，检查 dialog 和进程状态。内部 `civ2session.py status --recovery` 只读核对锁与进程。断管后只有系统进程表确认游戏与启动器都已退出，才能按已退出处理。此时若仍有锁，传入对应 id 并省略 turn，核对成功后另行调用 close_game 收尾。无锁且确认已退出时只接受空 id 和省略 turn。对局不符或核对失败保留写入暂停。成功解除暂停后仍需客户端判断原命令效果，未能确认时停下。
+
+交接使用 `get_context(id, compact=true)` 获取当前身份、存盘回合、笔记和策略，省略 brief、guide、rule 三段长文。默认调用仍返回完整内容。另读 `read_record` 的 notes 和指定回合 strategy，再用 dialog、state 核对实际现场。不要沿用旧租约或先前缓存的单位编号。
 
 管理工具：
 

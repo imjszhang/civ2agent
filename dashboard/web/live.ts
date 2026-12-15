@@ -21,6 +21,7 @@ export const useLive = defineStore("live", () => {
     last: null,
     source: null,
     revision: 0,
+    recovery_required: false,
     holder: null,
     since: null,
   });
@@ -44,6 +45,8 @@ export const useLive = defineStore("live", () => {
   const state = computed(() => {
     if (!connected.value) return ready.value ? "连接中断 · 重连中" : "正在连接";
     const { source, command } = gateway.value;
+    if (command === "recover_game") return "正在核对现场";
+    if (gateway.value.recovery_required) return "写入已暂停";
     if (command) return (source === "mcp" ? "MCP" : "手动") + " · " + command;
     if (source) return owner.value;
     if (game.value.dialog) return "等待应答";
@@ -78,7 +81,10 @@ export const useLive = defineStore("live", () => {
     if (pending.value) throw new Error("上一条操作尚未完成");
     pending.value = true;
     try {
-      const result = await api<{ holding: boolean; reason?: string }>("/play", body);
+      const result = await api<{
+        holding: boolean; reason?: string;
+        id?: string; turn?: number | null; running?: boolean; active?: boolean;
+      }>("/play", body);
       ++leaseRequest;
       holding.value = result.holding;
       return result;

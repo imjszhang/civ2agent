@@ -138,7 +138,7 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
     webDir: path.resolve("dist"),
     pipe,
     ctl,
-    session: path.resolve("../cli/civ2session.py"),
+    session: info.title.includes("manual recovery") ? ctl : path.resolve("../cli/civ2session.py"),
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
   });
 });
@@ -392,6 +392,50 @@ test("waiting room has no runner controls and links to the read-only demo", asyn
   await expect(btn(page, "配置实验")).toHaveCount(0);
   await nav(page, "观战");
   await expect(page.locator(".standby")).toContainText("等待对局");
+});
+
+test("manual recovery checks the live game before clearing a write pause and never replays", async ({ page }) => {
+  await fixture(true);
+  const status = path.join(gamesDir, "target");
+  await writeFile(status, "other");
+  await writeFile(path.join(dir, "stub.py"), `import json, os, sys
+root = os.environ['CIV2AGENT_GAMES_DIR']
+if sys.argv[1] == 'status':
+    with open(os.path.join(root, 'target')) as f:
+        print(json.dumps(dict(ok=True, active=True, session=dict(id=f.read(), turn=48),
+                              game=dict(running=True, in_game=True))))
+elif sys.argv[4] == 'state':
+    print(json.dumps(dict(ok=True, in_game=True, turn=48, year=-2000, cities=[], units=[], civ=dict(leader='JS'))))
+else:
+    print(json.dumps(dict(ok=False, error='timeout')))
+`);
+  const posts: Record<string, unknown>[] = [];
+  page.on("request", r => {
+    if (r.url() === dash.url + "/play" && r.method() === "POST") posts.push(r.postDataJSON());
+  });
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  await nav(page, "贸易");
+  await expect(page.locator(".state")).toHaveText("写入已暂停");
+  await expect(page.getByRole("alert")).toHaveText("写入已暂停");
+  await expect(page.locator(".drawer")).toContainText("当前局号　test");
+  await expect(btn(page, "贸易")).toBeDisabled();
+  await expect(btn(page, "结束回合")).toBeDisabled();
+  await nav(page, "交回操作权");
+  await expect(btn(page, "核对现场并解除暂停")).toHaveCount(0);
+  await nav(page, "取得操作权");
+  await nav(page, "核对现场并解除暂停");
+  await expect(page.getByRole("status")).toContainText("与预期不符");
+  await expect(btn(page, "贸易")).toBeDisabled();
+  await writeFile(status, "test");
+  await nav(page, "核对现场并解除暂停");
+  await expect(page.getByRole("status")).toContainText("已核对现场（test · T48）");
+  await expect(btn(page, "贸易")).toBeEnabled();
+  await expect(btn(page, "核对现场并解除暂停")).toHaveCount(0);
+  expect(posts.map(p => p.op)).toEqual(["claim", "act", "release", "claim", "recover", "recover"]);
+  expect(posts.at(-1)).toEqual({ op: "recover", id: "test", turn: 48 });
 });
 
 test("MCP controls play until explicit manual takeover, then must reclaim", async ({ page }) => {

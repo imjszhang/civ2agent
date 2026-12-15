@@ -89,7 +89,7 @@ onBeforeUnmount(() => {
     <div class="mast-end">
       <button
         class="state"
-        :class="{ offline: !live.connected }"
+        :class="{ offline: !live.connected || live.gateway.recovery_required }"
         @click="a.controls = true"
         aria-label="现场状态与操作"
       >

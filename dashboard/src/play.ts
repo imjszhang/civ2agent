@@ -41,6 +41,7 @@ export function actTimeoutMs(args: Record<string, unknown>): number {
 export function callArgs(name: string, args: Record<string, unknown>, connectSeconds: number): string[] {
   const rest = { ...args };
   delete rest.lease;
+  delete rest.request_id;
   return ["--timeout", String(connectSeconds), "call", name, JSON.stringify(rest)];
 }
 

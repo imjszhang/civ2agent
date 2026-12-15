@@ -15,10 +15,14 @@ const note = ref(""),
 const game = computed(() => live.game),
   gate = computed(() => live.gateway);
 const liveView = computed(() => a.atLive && !a.history && !a.comparing && a.page === "map");
-const canAct = computed(
-  () => liveView.value && live.holding && !live.busy && live.connected && game.value.connected && !game.value.busy
-);
 const canTransfer = computed(() => !live.busy && live.connected);
+const canControl = computed(() => liveView.value && live.holding && gate.value.source === "page" && canTransfer.value);
+const canAct = computed(
+  () => canControl.value && !gate.value.recovery_required && game.value.connected && !game.value.busy
+);
+const canRecover = computed(
+  () => canControl.value && gate.value.recovery_required && Boolean(live.session?.id || !live.present)
+);
 const confirming = ref<number>();
 watch(() => gate.value.revision, () => {
   confirming.value = undefined;
@@ -45,11 +49,23 @@ watch(
   { immediate: true }
 );
 async function execute(op: string, tool?: string, args?: Record<string, unknown>) {
+  if (op === "recover" && !canRecover.value) return;
   const revision = confirming.value;
   confirming.value = undefined;
   failed.value = false;
   note.value = "正在执行…";
   try {
+    if (op === "recover") {
+      // Only the current session can be verified, never a selected replay.
+      const id = live.session?.id ?? "";
+      const turn = game.value.connected && game.value.inGame && !game.value.busy ? game.value.turn ?? undefined : undefined;
+      const result = await live.play({ op, id, turn });
+      const scene = !result.active ? "无活动局" :
+        result.turn != null ? `${result.id} · T${result.turn}` :
+        `${result.id} · ${result.running ? "未进入对局" : "游戏已退出"}`;
+      note.value = `已核对现场（${scene}）。请检查上次操作的实际效果，再决定下一步。`;
+      return;
+    }
     const result = await live.play({ op, tool, args, revision });
     note.value = result.reason || (op === "release" ? "操作权已交回" : op === "act" ? "操作完成" : "已取得操作权");
   } catch (e) {
@@ -103,16 +119,27 @@ function respond(text?: string, index?: number) {
           {{ gate.last.command }} · {{ gate.last.ok ? "完成" : gate.last.reason || "失败" }}
         </dd>
       </dl>
+      <section v-if="gate.recovery_required" class="box">
+        <h3 class="bad" role="alert">写入已暂停</h3>
+        <p>上次操作的结果不确定。核对通过后可继续操作，系统不会重发上次命令。</p>
+        <p v-if="live.session?.id">当前局号　{{ live.session.id }}</p>
+        <p v-else-if="live.present">尚未取得活动局号，请等待现场更新。</p>
+        <p v-else>当前未显示活动局，请确认游戏已退出。</p>
+        <button v-if="live.holding && liveView" class="primary wide" :disabled="!canRecover" @click="execute('recover')">
+          核对现场并解除暂停
+        </button>
+        <p v-else-if="!live.holding" class="hint">当前操作权持有人可以核对现场。</p>
+      </section>
       <p role="status" v-if="note" :class="['feedback', { bad: failed }]">{{ note }}</p>
       <template v-if="live.holding">
         <p class="hint">手动操作结束后请交回操作权。MCP 客户端需要重新领取操作权并核对局面。</p>
         <button class="secondary wide" :disabled="!canTransfer" @click="execute('release')">交回操作权</button>
       </template>
-      <button v-if="!liveView && live.present" class="primary wide" @click="a.watchLive()">
+      <button v-if="!liveView && (live.present || gate.recovery_required)" class="primary wide" @click="a.watchLive()">
         进入现场 <Icon name="arrow" />
       </button>
-      <p v-else-if="!live.present" class="hint">请在 MCP 客户端开局或续玩。对局开始后可在现场手动干预。</p>
-      <template v-if="liveView && (live.present || gate.holder)">
+      <p v-else-if="!live.present && !gate.recovery_required" class="hint">请在 MCP 客户端开局或续玩。对局开始后可在现场手动干预。</p>
+      <template v-if="liveView && (live.present || gate.holder || gate.recovery_required)">
         <template v-if="!live.holding">
           <button v-if="!gate.holder" class="primary wide" :disabled="!canTransfer" @click="execute('claim')">
             取得操作权

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "./cli.js";
 import { FILE_TYPES, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
-import { Gate, runMutation } from "./gate.js";
+import { inspectGame } from "./recovery.js";
+import { Gate, runMutation, validRequestId } from "./gate.js";
 import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
 import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
@@ -92,6 +93,16 @@ export function createRouter(deps: RouteDeps) {
       sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") }, extra);
       return;
     }
+    if (body.op === "recover") {
+      const result = await runMutation(gate, "recover_game", lease, "page",
+        () => inspectGame(options, body.id, body.turn, gate.writeStatus().last_write), deps.markWrite);
+      sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
+      return;
+    }
+    if (body.request_id !== undefined && !validRequestId(body.request_id)) {
+      sendJson(res, 400, { ok: false, error: "usage", reason: "request_id 格式错误" });
+      return;
+    }
     const tool = body.tool;
     if (body.op !== "act" || typeof tool !== "string" || !PAGE_TOOLS.has(tool)) {
       sendJson(res, 400, { ok: false, error: "usage", reason: "页面只能回答对话框、结束回合、存盘、移动、改产和设定税率" });
@@ -104,7 +115,7 @@ export function createRouter(deps: RouteDeps) {
         return runSession(options.python, options.session, options.gamesDir, ["checkpoint"], CHECKPOINT_MS, lease);
       }
       return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args), sessionEnv(options.gamesDir, lease));
-    }, deps.markWrite);
+    }, deps.markWrite, body.request_id);
     sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
   }
 

@@ -58,6 +58,39 @@ test("a second mutation is rejected and observe does not spawn", async () => {
   assert.equal((await running).ok, true);
 });
 
+test("request IDs reserve concurrent writes and retain only bounded, sanitized receipts", async () => {
+  const gate = new Gate(60_000);
+  const lease = String(gate.claim("A", "mcp").lease);
+  for (const id of ["", "bad id", "a".repeat(97)])
+    assert.equal(gate.begin("move", lease, "mcp", id).error, "usage");
+  assert.equal(gate.begin("move", lease, "mcp", "m.0").ok, true);
+  assert.equal(gate.begin("move", lease, "mcp", "m.0").error, "duplicate_request");
+  assert.equal(gate.writeStatus("m.0").requested_write?.status, "running");
+  gate.end("move", { ok: false, error: "modal_open", reason: lease, text: "private", turn_before: 7, turn_after: 7,
+    turn_advanced: false, action_applied: true, requires_response: true });
+  assert.deepEqual(gate.writeStatus("m.0").requested_write, {
+    request_id: "m.0", command: "move", source: "mcp", status: "completed", ok: false, error: "modal_open",
+    turn_before: 7, turn_after: 7, turn_advanced: false, action_applied: true, requires_response: true,
+  });
+  for (let i = 1; i <= 512; ++i) {
+    assert.equal(gate.begin("move", lease, "mcp", "m." + i).ok, true);
+    gate.end("move", { ok: true });
+  }
+  assert.equal(gate.writeStatus("m.0").requested_write, null);
+  assert.equal(gate.writeStatus("m.1").requested_write?.ok, true);
+  assert.equal(gate.writeStatus("m.1").last_write?.request_id, "m.512");
+  assert.equal(gate.begin("move", lease, "mcp", "m.1").error, "duplicate_request");
+  const fault = await runMutation(gate, "move", lease, "mcp", async () => { throw Error(lease); });
+  assert.equal(fault.error, "cli_fault");
+  assert.equal(gate.writeStatus().recovery_required, true);
+  assert.equal(JSON.stringify(gate.writeStatus()).includes(lease), false);
+  assert.equal(gate.begin("recover_game", lease, "mcp").ok, true);
+  assert.equal(gate.takeover(gate.view().revision).error, "busy");
+  assert.equal(gate.begin("move", lease, "mcp").error, "busy");
+  gate.end("recover_game", { ok: false, error: "not_connected" });
+  assert.equal(gate.begin("move", lease, "mcp").error, "recovery_required");
+});
+
 test("ongoing writes prevent expiry, and an expired lease cannot be taken over", () => {
   let now = 1_000;
   const gate = new Gate(500, () => now);
@@ -220,10 +253,10 @@ test("play tools omit saves, loads, quits and launch commands", () => {
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
   const tools = mcpTools(fixture);
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names.slice(0, 23), [
+  assert.deepEqual(names.slice(0, 24), [
     "server_info", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
     "list_presets", "read_preset", "write_notes", "write_strategy", "list_saves", "import_save",
-    "claim", "release", "list_games", "game_status", "read_game", "read_record",
+    "claim", "release", "list_games", "game_status", "read_game", "recover_game", "read_record",
     "pack_game", "start_game", "resume_game", "checkpoint", "close_game",
   ]);
   for (const hidden of ["save-game", "load-game", "quit-game", "wait-ready", "skip-intro"]) {
@@ -356,7 +389,7 @@ console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.strin
     assert.deepEqual(start.args, ["new", "--spec", JSON.stringify(spec)]);
     assert.equal(start.received, lease);
     assert.equal((await call("status", {})).received, undefined);
-    const move = await call("move", { lease, unit: 2, x: 4, y: 6 });
+    const move = await call("move", { lease, unit: 2, x: 4, y: 6, request_id: "step-2" });
     assert.equal(move.received, lease);
     assert.deepEqual(move.args.slice(2, 4), ["call", "move"]);
     assert.deepEqual(JSON.parse(move.args[4]), { unit: 2, x: 4, y: 6 });
@@ -370,6 +403,137 @@ console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.strin
     assert.equal((await call("release", { lease })).ok, true);
   } finally {
     await client.close();
+    await dash.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lost reply can be checked from a new MCP transport, and timeouts require fresh inspection after takeover", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ2-mcp-recovery-"));
+  const script = path.join(dir, "fake.mjs");
+  const mode = path.join(dir, "mode");
+  await writeFile(mode, "live");
+  await writeFile(path.join(dir, "civ2library.py"), `let text = "";
+process.stdin.on("data", chunk => { text += chunk; });
+process.stdin.on("end", () => console.log(JSON.stringify({ ok: true, input: JSON.parse(text),
+  brief: "goal", guide: "guide", rule: "rule", notes: "note", strategy: "plan" })));
+`);
+  await writeFile(script, `import { readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const mode = readFileSync(${JSON.stringify(mode)}, "utf8");
+function run() {
+  if (args[0] === "tools") return { ok: true, tools: ${JSON.stringify(fixture)} };
+  if (args[0] === "status") {
+    if (args[1] !== "--recovery") return { ok: false, error: "usage" };
+    if (mode === "changed") return { ok: false, error: "wrong_game" };
+    if (mode === "none" || mode === "unlocked") return { ok: true, active: false, session: null,
+      game: { running: mode === "unlocked", in_game: false, process_exited: mode === "none" } };
+    const offline = mode === "down" || mode === "exited";
+    return { ok: true, active: true, session: { id: "match", turn: 7, identity: { leader: "JS" } },
+      game: { running: !offline, in_game: !offline && mode !== "menu", process_exited: mode === "exited" },
+      recent_turns: ["secret"] };
+  }
+  if (args[3] === "state") return { ok: true, in_game: true, turn: mode === "older" ? 6 : 8, year: -3600,
+    civ: { leader: mode === "other" ? "Other" : "JS" }, cities: [], units: [], tiles: ["secret"],
+    lease: "secret", dialog: { title: "choose" } };
+  if (args[3] === "dialog") return { ok: true, lease: "secret", dialog: { title: "setup" } };
+  if (args[3] === "move" || args[0] === "new" || args[0] === "close" || (args[0] === "checkpoint" && mode === "down"))
+    return { ok: false, error: "timeout", reason: "secret" };
+  return { ok: true };
+}
+console.log(JSON.stringify(run()));
+`);
+  const dash = await startDashboard(options("127.0.0.1", "", script, dir));
+  const first = new Client({ name: "sender", version: "1" });
+  const second = new Client({ name: "reader", version: "1" });
+  async function call(name: string, args: Record<string, unknown> = {}, client = second) {
+    const result = await client.callTool({ name, arguments: args });
+    return JSON.parse((result.content as { text: string }[])[0].text);
+  }
+  try {
+    await first.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+    const { lease } = await call("claim", { client: "player" }, first);
+    const full = await call("get_context", { id: "match" }, first);
+    assert.equal(full.guide, "guide");
+    assert.deepEqual(await call("get_context", { id: "match", compact: true }, first),
+      { ok: true, input: { id: "match" }, compact: true, notes: "note", strategy: "plan" });
+    const input = { id: "match", text: "secret" };
+    const write = { ...input, lease, request_id: "note-1" };
+    assert.deepEqual((await call("write_notes", write, first)).input, input);
+    await first.close();
+    await second.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
+    assert.equal((await call("read_game", { request_id: "?" })).error, "usage");
+    const move = { lease, unit: 2, x: 4, y: 6, request_id: "move-2" };
+    assert.equal((await call("move", move)).error, "timeout");
+    const view = await call("read_game", { request_id: "note-1" });
+    assert.equal(view.requested_write.status, "completed");
+    assert.equal(view.requested_write.ok, true);
+    assert.equal(view.last_write.status, "unknown");
+    assert.equal(view.last_write.ok, null);
+    assert.equal(view.recovery_required, true);
+    assert.equal(JSON.stringify(view).includes(lease), false);
+    assert.equal(JSON.stringify(view).includes("secret"), false);
+    assert.equal((await call("move", move)).error, "duplicate_request");
+    assert.equal((await call("checkpoint", { lease })).error, "recovery_required");
+    const page = await play(dash.url, "", { op: "takeover", revision: view.revision });
+    assert.equal(page.ok, true);
+    assert.equal((await call("write_notes", write)).error, "illegal");
+    assert.equal((await call("recover_game", { lease, id: "match" })).error, "illegal");
+    const cookie = "civ2agent_lease=" + page.lease;
+    assert.equal((await play(dash.url, cookie, { op: "act", tool: "checkpoint" })).ok, false);
+    assert.equal((await play(dash.url, cookie, { op: "release" })).ok, true);
+    const { lease: next } = await call("claim", { client: "player" });
+    assert.notEqual(lease, next);
+    assert.equal((await call("recover_game", { lease, id: "match" })).error, "illegal");
+    const recover = { lease: next, id: "match" };
+    assert.equal((await call("recover_game", { ...recover, id: "other" })).error, "wrong_game");
+    assert.equal((await call("recover_game", { ...recover, turn: 7 })).error, "wrong_game");
+    for (const scenario of ["other", "older", "down", "changed"]) {
+      await writeFile(mode, scenario);
+      assert.equal((await call("recover_game", recover)).ok, false);
+      assert.equal((await call("read_game")).recovery_required, true);
+    }
+    await writeFile(mode, "live");
+    const result = await call("recover_game", { ...recover, turn: 8 });
+    assert.equal(result.ok, true);
+    assert.equal(result.recovery_required, false);
+    assert.equal(result.state.civ.leader, "JS");
+    assert.equal(result.dialog.title, "choose");
+    assert.equal(result.last_write.status, "unknown");
+    assert.equal(JSON.stringify(result).includes("secret"), false);
+    assert.equal((await call("move", { ...move, lease: next })).error, "duplicate_request");
+    assert.equal((await call("checkpoint", { lease: next })).ok, true);
+    assert.equal((await call("write_notes", { ...write, lease: next })).error, "duplicate_request");
+    for (const command of ["checkpoint", "start_game"]) {
+      await writeFile(mode, "down");
+      assert.equal((await call(command, { lease: next, spec: {} })).error, "timeout");
+      assert.equal((await call("recover_game", recover)).error, "not_connected");
+      assert.equal((await call("read_game")).recovery_required, true);
+      await writeFile(mode, "exited");
+      assert.equal((await call("recover_game", { ...recover, turn: 8 })).ok, false);
+      const exited = await call("recover_game", recover);
+      assert.equal(exited.active, true);
+      assert.equal(exited.running, false);
+      assert.equal(exited.last_write.command, command);
+      assert.equal(exited.last_write.status, "unknown");
+      assert.equal(exited.recovery_required, false);
+    }
+    await writeFile(mode, "menu");
+    const menu = await call("recover_game", recover);
+    assert.equal(menu.dialog.title, "setup");
+    assert.equal(menu.state, null);
+    assert.equal(JSON.stringify(menu).includes("secret"), false);
+    assert.equal((await call("close_game", { lease: next })).error, "timeout");
+    await writeFile(mode, "unlocked");
+    assert.equal((await call("recover_game", { lease: next, id: "" })).error, "not_connected");
+    assert.equal((await call("read_game")).recovery_required, true);
+    await writeFile(mode, "none");
+    assert.equal((await call("recover_game", recover)).error, "wrong_game");
+    assert.equal((await call("recover_game", { lease: next, id: "" })).active, false);
+    assert.equal((await call("read_game")).recovery_required, false);
+  } finally {
+    await first.close();
+    await second.close();
     await dash.close();
     await rm(dir, { recursive: true, force: true });
   }

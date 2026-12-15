@@ -8,7 +8,8 @@ import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sd
 import * as z from "zod/v4";
 import type { CliResult } from "./cli.js";
 import { runCli } from "./cli.js";
-import { Gate, runMutation, whenIdle } from "./gate.js";
+import { inspectGame } from "./recovery.js";
+import { Gate, runMutation, validRequestId, whenIdle } from "./gate.js";
 import type { CtlTool, SchemaProp } from "./play.js";
 import { actTimeoutMs, callArgs, needsLease, toolDescription, visiblePlayTools } from "./play.js";
 import { packGame } from "./pack.js";
@@ -126,10 +127,16 @@ export function shapeFrom(schema: { properties?: Record<string, SchemaProp>; req
 
 export function inputShape(tool: CtlTool): Record<string, z.ZodType> {
   const shape = shapeFrom(tool.input_schema);
-  if (needsLease(tool)) shape.lease = z.string().describe("claim 返回的租约");
+  if (needsLease(tool)) {
+    shape.lease = z.string().describe("claim 返回的租约");
+    shape.request_id = z.string().describe(REQUEST_PROP.description).optional();
+  }
   return shape;
 }
 
+const REQUEST_PROP = {
+  type: "string", description: "全局唯一操作编号（1–96 位字母、数字或 . _ : -）。网关进程内保留最近 512 个编号。超时后用 read_game 查询，勿重发。",
+};
 const LEASE_PROP: SchemaProp = { type: "string", description: "claim 返回的租约" };
 
 export type McpToolDoc = {
@@ -145,6 +152,7 @@ export type McpToolDoc = {
 };
 
 function toolDoc(name: string, description: string, lease: boolean, properties: Record<string, SchemaProp>, required: string[]): McpToolDoc {
+  if (lease && name !== "recover_game") properties = { ...properties, request_id: REQUEST_PROP };
   return { name, description, lease, input_schema: { type: "object", properties, required } };
 }
 
@@ -153,7 +161,7 @@ export function sessionTools(): McpToolDoc[] {
   return [
     toolDoc("server_info", "发现网关能力和版本。", false, {}, []),
     toolDoc("get_context", "读取对局目标、最近存盘状态、攻略、法则、策略与笔记。实时局面另读 state。", false,
-      { id: { type: "string" } }, ["id"]),
+      { id: { type: "string" }, compact: { type: "boolean", description: "接续用精简版，省去 brief、guide、rule 长文，保留策略与笔记。" } }, ["id"]),
     ...["guides", "rules", "presets"].flatMap(kind => [
       toolDoc("list_" + kind, "列出资料库 " + kind, false, {}, []),
       toolDoc("read_" + kind.slice(0, -1), "按名称读取 " + kind, false, { name: { type: "string" } }, ["name"]),
@@ -174,7 +182,12 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("game_status", "一局的状态。不给 id 时是进行中的那局。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
     }, []),
-    toolDoc("read_game", "读取网关缓存的局面和操作权来源，不连游戏管道。source 为 page 时请等用户交回操作权。", false, {}, []),
+    toolDoc("read_game", "读取网关缓存和操作权，可查请求结果。查无记录不能证明未执行。source 为 page 时请等用户交回操作权。", false,
+      { request_id: REQUEST_PROP }, []),
+    toolDoc("recover_game", "持当前租约只读核对现场，成功后解除写入暂停。核对结果再决定下一步，勿重放原命令。", true, {
+      lease: LEASE_PROP, id: { type: "string", description: "预期当前局的 id，仅确认无活动局时用空字符串" },
+      turn: { type: "integer", description: "预期的现场回合" },
+    }, ["lease", "id"]),
     toolDoc("read_record", "读取一局目录里的复盘材料，不连游戏，也不需要租约。part 默认 index。存档只列名字，不读 .SAV。log 是命令摘要，每次最多 100 行。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
       part: {
@@ -256,8 +269,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
   const session = (args: string[], ms: number, lease?: string) =>
     runSession(deps.python, deps.session, deps.gamesDir, args, ms, lease);
 
-  const mutate = (command: string, lease: string, run: (owned: string) => Promise<CliResult>) =>
-    runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity);
+  const mutate = (command: string, args: Record<string, unknown>, run: (owned: string) => Promise<CliResult>) => {
+    const lease = leaseOf(args);
+    return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id));
+  };
 
   const documented = new Map(sessionTools().map(tool => [tool.name, tool]));
   const on = (name: string, handler: (args: Record<string, unknown>, extra: Extra) => Promise<ReturnType<typeof asTool>>) => {
@@ -270,17 +285,23 @@ export function createMcpServer(deps: McpDeps): McpServer {
   };
 
   on("server_info", async () => asTool({ ok: true, protocol: 4, tools: mcpTools(deps.playTools).map(t => t.name) }));
-  on("get_context", async args => asTool(await library(deps, "get_context", { id: args.id })));
+  on("get_context", async args => {
+    const result = await library(deps, "get_context", { id: args.id });
+    if (args.compact !== true || result.ok !== true) return asTool(result);
+    // Keep handoff evidence readable even when the client clips long guides.
+    const { brief, guide, rule, ...context } = result;
+    return asTool({ ...context, compact: true });
+  });
   for (const kind of ["guides", "rules", "presets"]) {
     on("list_" + kind, async () => asTool(await library(deps, "list", { kind })));
     on("read_" + kind.slice(0, -1), async args => asTool(await library(deps, "read", { kind, name: args.name })));
   }
   for (const op of ["write_notes", "write_strategy"]) {
-    on(op, async ({ lease, ...args }) => asTool(await mutate(op, text(lease), () => library(deps, op, args))));
+    on(op, async args => asTool(await mutate(op, args, () => library(deps, op, { id: args.id, text: args.text }))));
   }
   on("list_saves", async args => asTool(await library(deps, "saves", { id: args.id })));
-  on("import_save", async ({ lease, ...args }) =>
-    asTool(await mutate("import_save", text(lease), () => library(deps, "import_save", args))));
+  on("import_save", async args =>
+    asTool(await mutate("import_save", args, () => library(deps, "import_save", { id: args.id, data: args.data }))));
 
   on("claim", async args => {
     const client = text(args.client);
@@ -313,10 +334,17 @@ export function createMcpServer(deps: McpDeps): McpServer {
     );
   });
 
-  on("read_game", async () => {
-    const { holder, source } = deps.gate.view();
-    return asTool({ ...gameBrief(deps.readSnapshot(), deps.gate.activity()), holder, source });
+  on("read_game", async args => {
+    const requestId = optText(args.request_id);
+    if (requestId !== undefined && !validRequestId(requestId))
+      return asTool({ ok: false, error: "usage", reason: "request_id 格式错误" });
+    const { holder, source, revision } = deps.gate.view();
+    return asTool({ ...gameBrief(deps.readSnapshot(), deps.gate.activity()), holder, source, revision,
+      ...deps.gate.writeStatus(requestId) });
   });
+
+  on("recover_game", async args => asTool(await mutate("recover_game", args,
+    () => inspectGame(deps, args.id, args.turn, deps.gate.writeStatus().last_write))));
 
   on("read_record", async args => asTool(await readRecord(deps.gamesDir, {
     id: text(args.id),
@@ -348,7 +376,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       const found = resolveGameDir(deps.gamesDir, id);
       if (found.ok !== true) return asTool(found);
     }
-    const result = await mutate("start_game", text(args.lease), async lease => {
+    const result = await mutate("start_game", args, async lease => {
       await notify(extra, "正在开局");
       const argv = startArgs(recordValue(args.spec), optText(args.title), optText(args.request), id);
       if (args.guide) argv.push("--guide", text(args.guide));
@@ -361,12 +389,12 @@ export function createMcpServer(deps: McpDeps): McpServer {
   on("resume_game", async args => {
     const found = openGame(deps.gamesDir, text(args.id));
     if (found.ok !== true) return asTool(found);
-    return asTool(await mutate("resume_game", text(args.lease), lease => session(["resume", found.dir], SESSION_MS, lease)));
+    return asTool(await mutate("resume_game", args, lease => session(["resume", found.dir], SESSION_MS, lease)));
   });
 
-  on("checkpoint", async args => asTool(await mutate("checkpoint", text(args.lease), lease => session(["checkpoint"], CHECKPOINT_MS, lease))));
+  on("checkpoint", async args => asTool(await mutate("checkpoint", args, lease => session(["checkpoint"], CHECKPOINT_MS, lease))));
 
-  on("close_game", async args => asTool(await mutate("close_game", text(args.lease), lease => session(
+  on("close_game", async args => asTool(await mutate("close_game", args, lease => session(
     closeArgs(args.status === "ended" ? "ended" : "paused", args.keep_running === true), SESSION_MS, lease,
   ))));
 
@@ -388,7 +416,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       }
       const timeout = tool.kind === "act" ? actTimeoutMs(args) : 8000;
       const connect = tool.kind === "act" ? 10 : 2;
-      return asTool(await mutate(tool.name, leaseOf(args), lease => runCli(deps.python, deps.ctl, callArgs(tool.name, args, connect), timeout, env(lease))));
+      return asTool(await mutate(tool.name, args, lease => runCli(deps.python, deps.ctl, callArgs(tool.name, args, connect), timeout, env(lease))));
     });
   }
 

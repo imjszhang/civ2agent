@@ -267,14 +267,31 @@ def to_main_menu(timeout_s=60):
 
 
 def game_pids():
-    """Process ids of the running civ2.exe, or None when tasklist cannot run."""
+    """Return [] only for a valid process snapshot with no game or pending launch."""
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq civ2.exe", "/FO", "CSV", "/NH"],
-                             capture_output=True, text=True, errors="replace", timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
+        # A filtered tasklist prints a localized message when there is no match.
+        # Use the unfiltered CSV so an error/empty answer never means "exited".
+        result = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                                capture_output=True, text=True, errors="replace", timeout=5)
+        if result.returncode or result.stderr.strip():
+            return None
+        pids = []
+        saw_tasklist = False
+        for row in csv.reader(result.stdout.splitlines(), strict=True):
+            if not row:
+                continue
+            if len(row) != 5 or not row[1].isdecimal():
+                return None
+            name = row[0].lower()
+            if name == "civ2agent-launch.exe":
+                return None  # It can still create a new game after the snapshot.
+            if name == "tasklist.exe":
+                saw_tasklist = True
+            if name == "civ2.exe":
+                pids.append(int(row[1]))
+        return pids if saw_tasklist else None
+    except (OSError, subprocess.SubprocessError, csv.Error):
         return None
-    return [int(row[1]) for row in csv.reader(out.splitlines())
-            if len(row) > 1 and row[0].lower() == "civ2.exe" and row[1].isdigit()]
 
 
 def game_pid():
@@ -285,7 +302,7 @@ def game_pid():
 
 def game_running():
     pids = game_pids()
-    return None if pids is None else bool(pids)
+    return None if pids is None or len(pids) > 1 else bool(pids)
 
 
 def quit_game(exit_program=False, connect_s=10.0):
@@ -313,6 +330,6 @@ def quit_game(exit_program=False, connect_s=10.0):
     deadline = time.time() + 30
     while game_running() and time.time() < deadline:
         time.sleep(0.5)
-    if game_running():
-        return fail("timeout", "按了取消，游戏还没有退出")
+    if game_running() is not False:
+        return fail("timeout", "按了取消，仍未确认游戏已退出")
     return {"ok": True, "at_menu": False, "exited": True}

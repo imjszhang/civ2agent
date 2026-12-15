@@ -8,6 +8,7 @@ export type GateView = {
   holder: string | null;
   source: GateSource | null;
   revision: number;
+  recovery_required: boolean;
   command: string | null;
   since: string | null;
   last: GateLast | null;
@@ -18,8 +19,33 @@ const LABELS: Record<string, string> = {
   resume_game: "续玩",
   checkpoint: "存盘",
   close_game: "收尾",
+  recover_game: "核对局面",
 };
 
+export function validRequestId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,96}$/.test(value);
+}
+
+const HISTORY_SIZE = 512;
+const UNCERTAIN = new Set(["timeout", "not_connected", "cli_fault", "game_fault"]);
+
+/** Only protocol fields, never the command body, holder, lease, or free-form CLI output. */
+function receipt(requestId: string | undefined, command: string, source: GateSource, result?: CliResult) {
+  const error = typeof result?.error === "string" && /^[a-z_]{1,48}$/.test(result.error) ? result.error : null;
+  const unknown = result && result.ok !== true && (!error || UNCERTAIN.has(error));
+  const flag = (value: unknown) => typeof value === "boolean" ? value : null;
+  return {
+    request_id: requestId ?? null, command, source,
+    status: !result ? "running" : unknown ? "unknown" : "completed",
+    ok: unknown ? null : flag(result?.ok), error,
+    turn_before: Number.isSafeInteger(result?.turn_before) ? result?.turn_before : null,
+    turn_after: Number.isSafeInteger(result?.turn_after) ? result?.turn_after : null,
+    turn_advanced: flag(result?.turn_advanced), action_applied: flag(result?.action_applied),
+    requires_response: flag(result?.requires_response),
+  };
+}
+
+type Receipt = ReturnType<typeof receipt>;
 type Holder = { lease: string; source: GateSource; client: string; since: string; touched: number };
 type Current = { command: string; client: string; since: string };
 
@@ -33,6 +59,10 @@ export class Gate {
   private holder: Holder | null = null;
   private current: Current | null = null;
   private last: GateLast | null = null;
+  private currentWrite: Receipt | null = null;
+  private lastWrite: Receipt | null = null;
+  private recoveryRequired = false;
+  private readonly history = new Map<string, Receipt>();
   // A confirmation left open across a server restart must not match a new first holder.
   private revision = randomInt(1, 2 ** 48);
 
@@ -86,6 +116,7 @@ export class Gate {
       holder: this.holder?.client ?? null,
       source: this.holder?.source ?? null,
       revision: this.revision,
+      recovery_required: this.recoveryRequired,
       command: this.current?.command ?? null,
       since: this.current?.since ?? null,
       last: this.last,
@@ -144,10 +175,31 @@ export class Gate {
     return this.release(this.holder.lease, "mcp");
   }
 
-  /** Take the write lock. The caller must `end` it, including when the command fails. */
-  begin(command: string, lease: string, source: GateSource): CliResult {
+  writeStatus(requestId?: string) {
+    return {
+      recovery_required: this.recoveryRequired,
+      current_write: this.currentWrite,
+      last_write: this.lastWrite,
+      ...(requestId === undefined ? {} : {
+        requested_write: this.currentWrite?.request_id === requestId ? this.currentWrite : this.history.get(requestId) ?? null,
+      }),
+    };
+  }
+
+  /** Reserve a request before yielding, including across different MCP transports. */
+  begin(command: string, lease: string, source: GateSource, requestId?: string): CliResult {
     if (!this.owns(lease, source) || !this.holder) return { ok: false, error: "illegal", reason: "没有这张租约，先 claim" };
+    if (requestId !== undefined) {
+      if (!validRequestId(requestId)) return { ok: false, error: "usage", reason: "request_id 格式错误" };
+      if (this.currentWrite?.request_id === requestId || this.history.has(requestId))
+        return { ok: false, error: "duplicate_request", reason: "请求已受理，请用 read_game 核对结果，勿重发" };
+    }
     if (this.current) return { ok: false, error: "busy", reason: busyReason(this.current) };
+    if (command !== "recover_game") {
+      if (this.recoveryRequired)
+        return { ok: false, error: "recovery_required", reason: "上次操作结果不确定，先用 recover_game 核对现场" };
+      this.currentWrite = receipt(requestId, command, source);
+    }
     this.holder.touched = this.now();
     this.current = { command, client: this.holder.client, since: this.stamp() };
     return { ok: true };
@@ -157,6 +209,18 @@ export class Gate {
     this.current = null;
     if (!this.holder) return;
     this.holder.touched = this.now();
+    if (command === "recover_game") {
+      if (result.ok === true) this.recoveryRequired = false;
+      return;
+    }
+    const requestId = this.currentWrite?.request_id ?? undefined;
+    this.currentWrite = null;
+    this.lastWrite = receipt(requestId, command, this.holder.source, result);
+    if (this.lastWrite.status === "unknown") this.recoveryRequired = true;
+    if (requestId) {
+      this.history.set(requestId, this.lastWrite);
+      if (this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value!);
+    }
     const reason = String(result.reason ?? (result.ok === true ? "完成" : result.error ?? ""));
     this.last = { command, source: this.holder.source, client: this.holder.client, ok: result.ok === true, reason };
   }
@@ -170,8 +234,9 @@ export async function runMutation(
   source: GateSource,
   run: () => Promise<CliResult>,
   onActivity?: () => void,
+  requestId?: string,
 ): Promise<CliResult> {
-  const begun = gate.begin(command, lease, source);
+  const begun = gate.begin(command, lease, source, requestId);
   if (begun.ok !== true) return begun;
   onActivity?.();
   let result: CliResult;

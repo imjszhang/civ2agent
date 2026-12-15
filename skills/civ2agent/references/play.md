@@ -18,3 +18,11 @@ end-turn、move、goto、found-city 和 close-city 的新回执提供 turn_befor
 
 - end-turn 可能只确认上一轮已完成，ok=true 且 turn_advanced=false 不计新回合。若 turn_ended=false 且弹窗已处理，先取最新回合。到达目标立即停止推进。仅在确认仍需推进、画面正常且没有未决操作时继续。
 - modal_open 可能发生在动作生效之后。先查看实际对话框或城市、税率窗口，再按屏幕处理。requires_response 提示检查交互，不授权自动点击。pending_action 只提示需要核对的动作，不是可重发队列。建城后查城市位置，移动后查单位和移动力，关闭城市后核对 city_window。遇到超时先核对现场，不自动重试。
+
+## 断线、超时和接管
+
+网关支持 request_id 时，每个带此参数的写操作使用新的唯一编号，例如本会话 client 附加递增序号。只用字母、数字、点、下划线、冒号或连字符，共 1 至 96 位。不要放入凭据。回包丢失、超时或 duplicate_request 时停止写入，调用 read_game(request_id) 查 requested_write。running 等待，completed 核对 ok、动作回执与现场，unknown 或查不到时保留不确定结论。网关仅在本次进程保留最近 512 个编号。任何情况都不要自动重发或换编号重放。
+
+重连先看 read_game 和 game_status()。用户接管时旧租约立即失效，等用户交回并授权再以本会话身份 claim。持有效租约时调用 recover_game(id,lease)，已知现场回合可附 turn。若 recovery_required=true，必须先通过这一步才能继续写入。核实当前局、回合、年份、文明、城市、单位和窗口，未决弹窗先查 dialog。仅在已确认无活动局且需要核实空闲时用空 id。完成核对不会执行之前的命令，不能确定效果时停止并报告。
+
+接续仍在运行的对局时，先以 get_context(id,compact=true) 核实精简交接内容，另读完整 get_context(id) 取得目标、攻略和法则。核对 read_record(part="notes") 与上一份 read_record(part="strategy",turn=...)，再查 dialog 和最新 state。确认交接信息与现场一致后再决策。交接时保留现场，写下当前回合、已执行的操作和下一步，release 后用 read_game 核对操作权。

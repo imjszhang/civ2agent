@@ -9,6 +9,9 @@ This number is not the DLL/CLI protocol. That contract is protocol 4.
 
 ## [Unreleased]
 
+- MCP clients can check write receipts by request ID after reconnecting. The gateway rejects duplicate IDs in its bounded in-memory history and pauses writes after an uncertain outcome until the lease holder verifies the live game with `recover_game`. The observation page offers the same check and disables game actions while paused. A disconnected pipe alone no longer counts as proof of process exit during recovery or cleanup.
+- `get_context(compact=true)` keeps game identity, strategy and notes together without lengthy reference material for clients with response limits.
+
 - New games can confirm the default city style through the game's own dialog buttons without taking the mouse. Returning to the main menu prefers Cancel and stops if the dialog does not change.
 - `cli/civ2archive.py` downloads verified, versioned game archives on macOS and Linux and supports offline verification and review. `pack_game` reports the ZIP SHA-256 and downloads support ETag and If-Match.
 - CLI and MCP results for end-turn, found-city, move, goto and close-city now include observed turn changes, action effects and interaction hints. Unconfirmed effects remain unknown. The portable skill explains delayed acknowledgements and refreshing entity indexes after reload.

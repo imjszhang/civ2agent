@@ -29,7 +29,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 产品版本是 **0.3.1**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
 
-DLL 与命令行目前使用 **协议 5**。升级时一起更新启动器、DLL、命令行和观察页。
+DLL 与命令行目前使用 **协议 6**。升级时一起更新启动器、DLL、命令行和观察页。
 
 ## 目录
 
@@ -40,6 +40,7 @@ DLL 与命令行目前使用 **协议 5**。升级时一起更新启动器、DLL
 | `cli/civ2lib/` | 上面两个脚本共用的代码：配置、管道、对话框、命令表、存档。 |
 | `dll/` | 注入游戏的 `civ2agent.dll`。 |
 | `launch/main.cpp` | `civ2agent-launch.exe` 在独立桌面启动 Civ2UIA，核实进程路径和桌面后注入。 |
+| `desktop/` | `civ2agent-desktop.exe` 负责本机确认、桌面切换和独立的返回看护进程。 |
 | `protocol.md` | 命令说明：参数、局面、对话框、错误码。 |
 | `protocol/schema.json` | 协议的 op 和字段名清单，测试拿它核对 DLL、命令行和观察页。 |
 | `skills/civ2agent/` | 可独立安装的游戏技能。 |
@@ -64,7 +65,7 @@ DLL 与命令行目前使用 **协议 5**。升级时一起更新启动器、DLL
 { "game": "D:\\Games\\Civilization II" }
 ```
 
-`civ2session.py` 把决定好的目录传给启动器的 `--game`。单独运行启动器、又不写 `--game` 时，只看环境变量 `CIV2AGENT_GAME`。它不读 `.env`，不读 `game.json`，也不向上找 `civ2.exe`。`python cli\civ2ctl.py config` 打印命令行解析出的安装目录，以及各局目录。
+`civ2session.py` 通过 `--background-game` 把安装目录传给启动器。当前启动器也接受 `--game`。省略这两个参数时，启动器只看环境变量 `CIV2AGENT_GAME`。它不读 `.env`，不读 `game.json`，也不向上找 `civ2.exe`。`python cli\civ2ctl.py config` 打印命令行解析出的安装目录，以及各局目录。
 
 ## 编译
 
@@ -75,12 +76,13 @@ cmake -S . -B build -A Win32
 cmake --build build --config Release
 ```
 
-产物都在 `build/bin/`：
+Win32 构建将以下运行文件放在 `build/bin/`。
 
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
+- `civ2agent-desktop.exe`（启用前后台切换时使用）
 
-`build/` 不进 git。升级前先暂停存盘并关闭旧局，重新编译 Win32 产物和观察页，重启网关后再启动游戏。协议 5 不连接旧管道，混用版本可能返回 `not_connected` 或 `protocol_mismatch`。
+`build/` 不进 git。升级前先暂停存盘并关闭旧局，重新编译 Win32 产物和观察页，重启网关后再启动游戏。协议 6 不连接旧管道，混用版本可能返回 `not_connected` 或 `protocol_mismatch`。
 
 ## 启动游戏
 
@@ -90,7 +92,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-管道 `\\.\pipe\civ2agent-v5` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol: 5` 和 `background: true`。专用桌面用于隔离输入，本机管道依然没有身份校验。
+管道 `\\.\pipe\civ2agent-v6` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol: 6` 和 `background: true`。专用桌面用于隔离输入，本机管道依然没有身份校验。
 
 ## 自己操作
 
@@ -200,6 +202,16 @@ npm start
 
 「复盘」里的文明档案列出各局。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个包。不含开局前替用户备份的文件。已经存在的局和正在进行的局不会被覆盖。
 
+### 在 Windows 本机查看游戏
+
+前后台切换是默认关闭的实验功能，尚待有人在场的实机验收。升级到协议 6，确认 `build/bin/civ2agent-desktop.exe` 和网关位于同一台电脑。设置 `CIV2AGENT_DESKTOP=1`，在已登录的 Windows 会话中重启网关。整个桌面会改变，先结束打字或拖动。
+
+1. 打开当前对局的「观战 → 操作台」，点「请求切到游戏桌面」。本机确认窗有效 30 秒。请求期间有新操作或操作权变化，重新发起请求。普通观战、接管操作权和 MCP 都不会触发切换。
+2. 在本机同意后，自动操作暂停。可在游戏里查看或手动操作，点「返回原桌面」或按 `Ctrl+Alt+F11` 回来。此操作不会重启游戏。浏览器不显示 Windows 桌面画面。
+3. 回来后先核对变化。只有事先勾选允许接续、正常返回且可见局面未变，才可跳过第二次确认。看到「待核对」后，下一位操作者须重新领权并核对现场，再决定下一步。不要复用旧指令。
+
+锁屏、热键冲突、游戏最小化或操作结果未决时，切换可能被拒绝。如果 Windows 无法启动独立于宿主终端的看护进程，助手也会拒绝进入。异常返回或网关重启后，在原 Windows 会话请求本机复核。手动存读档或换局不支持自动接续。确认进程已退出后，按[恢复流程](protocol.md#人工切换游戏桌面)处理，保留备份和活动锁。
+
 ### 在 MCP 客户端自动玩
 
 1. 连接游戏主机的 `/mcp`，用唯一的 `client` 名称调用 `claim`，保存返回的 `lease`。业务写入都要带上它和全局唯一的 `request_id`。
@@ -248,4 +260,5 @@ ctest --test-dir build -C Release
 | `DASHBOARD_HOST` | 监听地址。默认 `127.0.0.1`。 |
 | `DASHBOARD_PORT` | 默认 `4732`。 |
 | `DASHBOARD_TOKEN` | 监听地址不是回环时必须设置。 |
+| `CIV2AGENT_DESKTOP` | 设为 `1` 开启游戏桌面切换请求。默认关闭，须本机确认。 |
 | `GATE_LEASE_IDLE_MS` | 网关保留空闲租约的毫秒数，默认 600000。 |

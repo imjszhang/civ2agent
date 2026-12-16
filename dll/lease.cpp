@@ -30,9 +30,12 @@ LeaseDecision LeaseTable::Hold(const std::string& id, const std::string& client,
   std::lock_guard<std::mutex> lock(g_mu);
   Expire(now);
   if (id.empty()) return Illegal("lease 需要租约号");
+  if (retired_.count(id) || (registered_only_ && client.empty() && !held_))
+    return Illegal("人工接管后需要网关重新领取操作权");
   // A lease adopted from a bare write has no owner to answer for it; a named
   // hold (the gateway) takes over instead of being locked out by a stale id.
   if (held_ && held_->id != id && !(held_->client.empty() && !client.empty())) return Busy(held_->client);
+  seen_.insert(id);
   if (!held_ || held_->id != id) {
     storage_ = Held{id, client, IdleOf(idle_ms), now};
     held_ = &storage_;
@@ -60,7 +63,9 @@ LeaseDecision LeaseTable::Check(const std::string& id, bool is_write, std::int64
     return Ok();
   }
   if (!held_) {
+    if (registered_only_) return Illegal("人工接管后需要网关重新领取操作权");
     if (!id.empty()) {
+      seen_.insert(id);
       storage_ = Held{id, "", IdleOf(0), now};
       held_ = &storage_;
     }
@@ -71,6 +76,14 @@ LeaseDecision LeaseTable::Check(const std::string& id, bool is_write, std::int64
     return Ok();
   }
   return Busy(held_->client);
+}
+
+void LeaseTable::Retire() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  registered_only_ = true;
+  held_ = nullptr;
+  retired_.insert(seen_.begin(), seen_.end());
+  seen_.clear();
 }
 
 LeaseView LeaseTable::View(std::int64_t now) {

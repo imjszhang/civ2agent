@@ -9,6 +9,8 @@ import { readActive } from "./follow.js";
 import { EMPTY } from "./game.js";
 import { createGameFollower } from "./follow-game.js";
 import { createSessionFollower } from "./follow-session.js";
+import { Desktop } from "./desktop.js";
+import { desktopHost, type DesktopHost } from "./desktop-host.js";
 import { Gate } from "./gate.js";
 import { DEFAULT_PIPE } from "./pipe.js";
 import { listenLines } from "./lan.js";
@@ -34,6 +36,8 @@ export type DashboardOptions = {
   idleMs: number;
   /** Named pipe of the injected DLL. Tests pass a pipe that is not the game. */
   pipe?: string;
+  /** Local companion only. No HTTP option can enable this. */
+  desktop?: string | DesktopHost;
   /** For isolated fixtures with no injected DLL. Never set by optionsFromEnv. */
   skipLeaseSync?: boolean;
 };
@@ -124,7 +128,14 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     onActivity: markWrite,
   };
   const mcp = createMcpHandler(deps, options.token);
+  const host = typeof options.desktop === "string" ? desktopHost(options, pipePath, options.desktop) : options.desktop;
+  const desktop = new Desktop(gate, options.gamesDir, host, () => {
+    game.markWrite("desktop");
+    publish();
+  }, lease.syncLease);
+  publish();
   const route = createRouter({
+    desktop,
     options, playTools, gate, mcp, snapshot, clients, send, publish, markWrite,
   });
   const server = createServer((req, res) => {
@@ -160,6 +171,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     url: `http://${pageHost}:${bound}`,
     async close() {
       stopped = true;
+      desktop.close();
       const held = gate.leaseId();
       if (held) lease.queueRelease(held);
       if (lease.hasPending()) await lease.syncLease().catch(() => undefined);
@@ -185,6 +197,8 @@ function optionsFromEnv(): DashboardOptions {
     session: path.join(AGENT, "cli", "civ2session.py"),
     gamesDir: process.env.CIV2AGENT_GAMES_DIR || path.join(dataHome(), "games"),
     webDir: path.join(DASHBOARD, "dist"),
+    desktop: process.platform === "win32" && process.env.CIV2AGENT_DESKTOP === "1"
+      ? path.join(AGENT, "build", "bin", "civ2agent-desktop.exe") : undefined,
     idleMs: Number(process.env.GATE_LEASE_IDLE_MS || 600_000),
   };
 }

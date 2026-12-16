@@ -187,7 +187,7 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("list_saves", "列出原生存档。", false, { id: { type: "string" } }, ["id"]),
     toolDoc("import_save", "导入用户提供的 base64 SAV 为独立新局，不启动游戏。", true,
       { id: { type: "string" }, data: { type: "string" }, lease: LEASE_PROP }, ["id", "data", "lease"]),
-    toolDoc("claim", "领取这台机器上的游戏租约。变更工具都要带返回的 lease。请使用唯一的 client 名字。续领须带原租约。别人持有时返回 busy。观察页手动接管后，请暂停操作，等对方交回后重新 claim 并核对局面。", false, {
+    toolDoc("claim", "领取这台机器上的游戏租约。变更工具都要带返回的 lease。请使用唯一的 client 名字。续领须带原租约。别人持有时返回 busy。观察页手动接管后，请暂停操作，等对方交回后重新 claim 并核对局面。desktop_paused 时停止操作。desktop.phase 为 recheck 时，重新 claim 后先 recover_game。", false, {
       lease: LEASE_PROP,
       client: { type: "string", description: "调用方的唯一名称，最多 80 个字符，显示在观察页上" },
     }, ["client"]),
@@ -197,7 +197,7 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("game_status", "一局的状态。不给 id 时是进行中的那局。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
     }, []),
-    toolDoc("read_game", "读取网关缓存和操作权，可查请求结果。查无记录不能证明未执行。source 为 page 时请等用户交回操作权。", false,
+    toolDoc("read_game", "读取网关缓存和操作权，可查请求结果。查无记录不能证明未执行。source 为 page 时请等用户交回操作权。desktop 表示本机人工接管进度。recheck 时重新领权并用 recover_game 核对，丢弃先前计划。", false,
       { request_id: REQUEST_PROP }, []),
     toolDoc("recover_game", "持当前租约只读核对现场，检查 recovery_required 判断能否继续。核对结果再决定下一步，勿重放原命令。", true, {
       lease: LEASE_PROP, id: { type: "string", description: "预期当前局的 id，仅确认无活动局时用空字符串" },

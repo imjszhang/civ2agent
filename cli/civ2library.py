@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from civ2lib.config import AGENT_ROOT, data_home, games_dir
+from civ2lib.desktop import writer_guard
 from civ2lib.registry import load_guides, load_rules
 from civ2lib.setup_flow import check_spec
 from civ2lib.store import load, now, require_active, save, SessionError
@@ -161,6 +162,11 @@ def migrate():
 
 
 def execute(op, a):
+    with writer_guard(op in ("write_notes", "write_strategy", "import_save", "put", "migrate")):
+        return _execute(op, a)
+
+
+def _execute(op, a):
     if op == "migrate":
         return migrate()
     if op in ("list", "read", "put", "history"):

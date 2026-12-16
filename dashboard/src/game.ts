@@ -2,7 +2,7 @@ import { pipeRequest } from "./pipe.js";
 import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief, ForeignUnitBrief, GameView, TileBrief, UnitBrief } from "./types.js";
 
 /** The protocol this page speaks. The DLL's kProtocolVersion must match. */
-export const GAME_PROTOCOL = 5;
+export const GAME_PROTOCOL = 6;
 
 const TILES_MS = 5000;
 
@@ -74,6 +74,7 @@ export async function readGame(
   cursor: ReadCursor,
   afterWrite: boolean,
   now = Date.now(),
+  manual = false,
 ): Promise<ReadResult> {
   const ask = (payload: Record<string, unknown>, timeoutMs: number) =>
     pipeRequest(payload, { path: pipe, timeoutMs, connectMs: 2000 });
@@ -93,8 +94,8 @@ export async function readGame(
     if (!reply.ok || reply.response.ok !== true || typeof reply.response.protocol !== "number") return null;
     helloBody = reply.response;
     if (helloBody.protocol === GAME_PROTOCOL && helloBody.background !== true) {
-      protocolReason = "游戏桌面隔离待确认";
-      next = { tilesAt: 0, protocol: null };
+      protocolReason = manual && helloBody.desktop_paused === true ? "Windows 人工操作中" : "游戏桌面隔离待确认";
+      next = { ...next, protocol: null };
     } else if (next.protocol === null && typeof helloBody.protocol === "number") {
       next = { ...next, protocol: helloBody.protocol };
       if (helloBody.protocol !== GAME_PROTOCOL) {
@@ -123,6 +124,12 @@ export async function readGame(
     };
   }
 
+  const checkDesktop = (row: Record<string, unknown>) => {
+    if (row.background !== false && row.desktop_paused !== true) return;
+    protocolReason = row.desktop_paused === true ? (manual ? "Windows 人工操作中" : "桌面交还待核验") : "游戏桌面隔离待确认";
+    next = { ...next, protocol: null };
+  };
+  checkDesktop(body);
   const inGame = body.in_game === true;
   const turn = typeof body.turn === "number" ? body.turn : null;
   const changed = processChanged || !previous || previous.turn !== turn || previous.inGame !== inGame;
@@ -142,6 +149,7 @@ export async function readGame(
         cursor: { tilesAt: 0, protocol: null }, settled: false, dllLease: null };
     }
     const complete = full.response;
+    checkDesktop(complete);
     tiles = complete.in_game === true ? asList<TileBrief>(complete.tiles) : [];
     next = { ...next, tilesAt: now };
     return { view: fromBody(complete, tiles, protocolReason !== "", protocolReason),

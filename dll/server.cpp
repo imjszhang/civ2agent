@@ -1,4 +1,5 @@
 #include "background.h"
+#include "desktop.h"
 #include "flow.h"
 #include "game.h"
 #include "jsonutil.h"
@@ -36,6 +37,8 @@ struct Job {
   std::string lease;
   std::string client;
   std::string action;
+  std::string switch_id, created;
+  civ2::WriteTicket writer;
   int idle_ms = 0;
   int timeout_ms = 8000;
   std::string response;
@@ -100,7 +103,14 @@ bool HandlesDialogs(const std::string& name) {
 // subsequent minimize is harmless. Never change the desktop or re-minimize
 // an already restored window to hide a focus change.
 LRESULT CALLBACK KeepMinimized(int code, WPARAM target, LPARAM info) {
-  if (code == HCBT_MINMAX) {
+  if (civ2::desktopPaused && code == HCBT_CREATEWND) {
+    // The common save/open dialog can appear and disappear between polls.
+    // Treat a standard dialog we cannot classify as a possible file change.
+    wchar_t cls[64]{};
+    if (!GetClassNameW(reinterpret_cast<HWND>(target), cls, _countof(cls)) || !wcscmp(cls, L"#32770"))
+      civ2::desktopUnsafe = true;
+  }
+  if (!civ2::desktopPaused && code == HCBT_MINMAX) {
     const HWND window = reinterpret_cast<HWND>(target);
     const int command = LOWORD(info);
     if (IsIconic(window) && GetMenu(window) && command != SW_HIDE && command != SW_MINIMIZE &&
@@ -114,6 +124,7 @@ bool GuardGameThread() {
   if (!civ2::BackgroundDesktop()) return false;
   static thread_local HHOOK guard = nullptr;
   if (!guard) guard = SetWindowsHookExW(WH_CBT, KeepMinimized, nullptr, GetCurrentThreadId());
+  civ2::desktopGuardReady = guard != nullptr;
   return guard != nullptr;
 }
 
@@ -124,6 +135,10 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
   }
   if (job->op == "snapshot") {
     FinishJob(job, WithId(job->id, GameSnapshotJson(job->tiles)));
+    return;
+  }
+  if (job->writer.admitted && civ2::desktopPaused) {
+    FinishJob(job, WithId(job->id, ErrJson("desktop_paused", "人工接管期间暂停操作")));
     return;
   }
   if (job->op == "events") {
@@ -461,6 +476,8 @@ class Parser {
       else if (key == "lease") job.lease = v;
       else if (key == "client") job.client = v;
       else if (key == "action") job.action = v;
+      else if (key == "switch_id") job.switch_id = v;
+      else if (key == "created") job.created = v;
       else if (key == "name") job.act.name = v;
       else if (key == "order") job.act.order = v;
       else if (key == "text") job.act.text = v;
@@ -530,6 +547,54 @@ class Parser {
   }
 };
 
+// Local coordinator only. No operation here can bring a desktop forward.
+// The transaction identifier is NOT returned by status, logs or snapshots.
+std::string DesktopControl(const Job& job, std::int64_t tick) {
+  using namespace civ2;
+  static std::string pending;
+  const auto pid = GetCurrentProcessId();
+  FILETIME birth{}, end{}, kernel{}, user{};
+  DWORD session = 0;
+  const auto name = DesktopName(GetThreadDesktop(GetCurrentThreadId()));
+  if (pid != static_cast<DWORD>(job.expected_pid) || !ProcessIdToSessionId(pid, &session) ||
+      !GetProcessTimes(GetCurrentProcess(), &birth, &end, &kernel, &user) ||
+      name.rfind(kDesktopPrefix, 0) != 0 || name.find_first_not_of(L"0123456789-", wcslen(kDesktopPrefix)) != std::wstring::npos)
+    return ErrJson("wrong_game", "无法核对游戏进程与专用桌面");
+  const auto created = std::to_string((static_cast<ULONGLONG>(birth.dwHighDateTime) << 32) | birth.dwLowDateTime);
+  const bool background = BackgroundDesktop();
+  const bool busy = desktopWriters != 0 || !desktopGuardReady || SysDialogUnready() || !SysDialogJson().empty();
+  if (job.action != "inspect") {
+    if (job.created != created || job.switch_id.size() != 32 ||
+        job.switch_id.find_first_not_of("0123456789abcdef") != std::string::npos)
+      return ErrJson("wrong_game", "游戏实例或切换编号不符");
+    if (!background || busy) return ErrJson("busy", "游戏正在操作或桌面隔离待核对");
+    if (job.action == "freeze" && pending.empty()) {
+      pending = job.switch_id;
+      desktopUnsafe = false;
+      desktopPaused = true;
+      TheLease().Retire();
+    } else if (job.action == "resume" && pending == job.switch_id && !desktopUnsafe &&
+               !job.client.empty() && !job.lease.empty()) {
+      if (!TheLease().Hold(job.lease, job.client, job.idle_ms, tick).ok)
+        return ErrJson("illegal", "需要新租约");
+      desktopPaused = false;
+      pending.clear();
+    } else {
+      return ErrJson("desktop_paused", "切换状态或接续条件已变化");
+    }
+  }
+  std::string ascii;
+  for (auto ch : name) ascii.push_back(static_cast<char>(ch));
+  return std::string("{\"ok\":true,\"game_pid\":") + std::to_string(pid) +
+         ",\"created\":" + JsonString(created) + ",\"session\":" + std::to_string(session) +
+         ",\"desktop\":" + JsonString(ascii) +
+         ",\"background\":" + (background ? "true" : "false") +
+         ",\"busy\":" + (busy ? "true" : "false") +
+         ",\"paused\":" + (desktopPaused ? "true" : "false") +
+         ",\"matches\":" + (!pending.empty() && pending == job.switch_id ? "true" : "false") +
+         ",\"unsafe\":" + (desktopUnsafe ? "true" : "false") + "}";
+}
+
 void ServeLoop() {
   for (;;) {
     // Local clients only. There is no authentication: any local process can
@@ -579,6 +644,16 @@ void ServeLoop() {
           WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &wrote, nullptr);
         };
         const auto tick = static_cast<std::int64_t>(GetTickCount64());
+        if (job->op == "desktop") {
+          reply_now(DesktopControl(*job, tick));
+          continue;
+        }
+        const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro" || job->op == "events";
+        if (civ2::desktopPaused && (write || job->op == "lease")) {
+          reply_now("{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_paused\","
+                    "\"reason\":\"人工接管或返回核验中，请重新领取操作权并核对现场\"}");
+          continue;
+        }
         if (job->op == "lease") {
           LeaseDecision decision = job->action == "hold" ? TheLease().Hold(job->lease, job->client, job->idle_ms, tick)
                                    : job->action == "release" ? TheLease().Release(job->lease, tick)
@@ -593,7 +668,6 @@ void ServeLoop() {
           reply_now(body);
           continue;
         }
-        const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro";
         if (write) {
           if (!civ2::BackgroundDesktop()) {
             reply_now("{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_unverified\","
@@ -604,6 +678,7 @@ void ServeLoop() {
             reply_now(ErrJson("wrong_game", "游戏进程已变化，请重新核对"));
             continue;
           }
+          job->writer.Start();
           LeaseDecision decision = TheLease().Check(job->lease, true, tick);
           if (!decision.ok) {
             std::string body = std::string("{\"ok\":false,\"error\":\"busy\",\"reason\":") + JsonString(decision.reason) +

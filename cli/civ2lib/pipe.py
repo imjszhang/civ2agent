@@ -7,8 +7,8 @@ from pathlib import Path
 
 from civ2lib.config import active_session
 
-PIPE = r"\\.\pipe\civ2agent-v5"
-PROTOCOL = 5
+PIPE = r"\\.\pipe\civ2agent-v6"
+PROTOCOL = 6
 
 EXIT_OK = 0
 EXIT_REFUSED = 1

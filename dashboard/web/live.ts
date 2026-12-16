@@ -64,6 +64,7 @@ export const useLive = defineStore("live", () => {
   const owner = computed(() => {
     if (!connected.value) return "连接中断，待确认";
     const { source, holder } = gateway.value;
+    if (gateway.value.desktop?.phase === "foreground") return "Windows 本机";
     if (source === "mcp") return "MCP 客户端 · " + holder;
     if (source === "page") return holding.value ? "手动 · 本浏览器" : "手动 · 其他浏览器";
     return "无人持有";
@@ -72,6 +73,8 @@ export const useLive = defineStore("live", () => {
     if (!connected.value) return ready.value ? "连接中断 · 重连中" : "正在连接";
     const { source, command } = gateway.value;
     if (command === "recover_game") return "正在核对现场";
+    if (gateway.value.desktop?.phase === "foreground") return "Windows 人工操作中";
+    if (gateway.value.desktop?.phase === "recheck") return "已返回 · 待核对";
     if (gateway.value.recovery_required) return "写入已暂停";
     if (command) return (source === "mcp" ? "MCP" : "手动") + " · " + command;
     if (source) return owner.value;

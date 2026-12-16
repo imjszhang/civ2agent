@@ -13,6 +13,7 @@ import { zipFiles } from "../src/pack";
 
 let dir: string, gamesDir: string, dash: RunningDashboard, board: ReturnType<typeof snapshot> | undefined;
 let server: net.Server;
+let answerDesktop: (answer: string) => void;
 const errors: string[] = [];
 const btn = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const nav = (page: Page, name: string) => btn(page, name).click();
@@ -122,15 +123,19 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
   );
   const pipe = process.platform === "win32" ? "\\\\.\\pipe\\atlas-" + randomUUID() : "/tmp/" + randomUUID();
   board = undefined;
+  let paused = false;
+  const handoff = info.title.includes("desktop handoff");
+  const inspection = () => ({ ok:true, game_pid, session:1, desktop:"Civ2Agent-7-8", created:"22",
+    background:true, paused, matches:paused, busy:false, unsafe:false });
   server = net.createServer((socket) => {
     socket.once("data", (data) => {
       const request = JSON.parse(String(data));
       const body =
         request.op === "snapshot"
           ? board
-            ? { ...board, tiles: request.tiles ? board.tiles : undefined }
+            ? { ...board, tiles: request.tiles ? board.tiles : undefined, desktop_paused:paused }
             : { ok: true, in_game: false }
-          : { ok: true, protocol: 5, background: true };
+          : { ok: true, protocol: 6, background: true };
       socket.end(JSON.stringify(body) + "\n");
     });
   });
@@ -140,11 +145,43 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
     port: 0,
     token: info.title.includes("login") ? "test-token" : "",
     idleMs: 60000,
+    desktop: handoff || info.title.includes("desktop consent") ? {
+      async active() { return { ...expected, game_pid }; },
+      async inspect() { return inspection(); },
+      async control(_, action) {
+        expect(handoff).toBe(true);
+        paused = action === "freeze";
+        return inspection();
+      },
+      async board() {
+        expect(paused).toBe(true);
+        return { ...board, human:1, difficulty:5, foreign_units:[], background:true, desktop_paused:paused,
+          city_window:null, tax_window:null };
+      },
+      async exited() { return false; },
+      open() {
+        let signal = "home 0-2-0021";
+        let pending: ((answer: string) => void) | undefined;
+        return {
+          async next() {
+            if (signal) { const line = signal; signal = ""; return line; }
+            return new Promise<string>(resolve => { pending = answerDesktop = resolve; });
+          },
+          send(line) {
+            if (handoff && line === "arm") signal = "ready";
+            else if (handoff && line === "enter") signal = "entered";
+            else if (handoff && line.startsWith("review ")) expect(line).toBe("review 2");
+            else expect(line).toBe("prompt");
+          },
+          stop() { pending?.("cancel"); },
+        };
+      },
+    } : undefined,
     gamesDir,
     webDir: path.resolve("dist"),
     pipe,
     ctl,
-    session: /manual recovery|close_game/.test(info.title) ? ctl : path.resolve("../cli/civ2session.py"),
+    session: handoff || /manual recovery|close_game/.test(info.title) ? ctl : path.resolve("../cli/civ2session.py"),
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
   });
 });
@@ -256,7 +293,10 @@ test("controls block old desktop input and use indices for equal list labels", a
   const post = page.waitForRequest(req => req.method() === "POST" && req.url() === dash.url + "/play" &&
     req.postDataJSON().tool === "respond");
   await nav(page, "列表 2 · 相同");
-  expect((await post).postDataJSON().args).toEqual({ dialog_id, option: 2 });
+  const request = await post;
+  expect(request.postDataJSON().args).toEqual({ dialog_id, option: 2 });
+  // The action receipt is written after dispatch. Wait for it before tearing down the game.
+  expect(await (await request.response())?.json()).toMatchObject({ ok: true });
 });
 
 test("live stream, recap, strategy edits, rule versions and leased commands", async ({ page }) => {
@@ -781,4 +821,67 @@ test("library snapshots edits, copies and round-trips a native save", async ({ p
   const file = page.waitForEvent("download");
   await nav(page, "下载 import.SAV");
   expect(await readFile(await (await file).path(), "utf8")).toBe("sav");
+});
+
+test("desktop consent is a local question, with no browser approval or takeover", async ({ page }) => {
+  await fixture(true);
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  const post = page.waitForRequest(req => req.method() === "POST" && req.url() === dash.url + "/play" &&
+    req.postDataJSON().op === "request_desktop");
+  await nav(page, "请求切到游戏桌面");
+  const body = (await post).postDataJSON();
+  expect(body).toEqual({ op:"request_desktop", ...expected, revision:expect.any(Number) });
+  await expect(page.locator(".drawer")).toContainText("等待 Windows 本机确认");
+  await expect(btn(page, "请求切到游戏桌面")).toHaveCount(0);
+  await expect(btn(page, "交回操作权")).toBeEnabled();
+  answerDesktop("cancel");
+  await expect(btn(page, "请求切到游戏桌面")).toBeEnabled();
+  await expect(btn(page, "交回操作权")).toBeEnabled();
+  await expect(page.locator(".drawer")).not.toContainText("实时预览");
+});
+
+test("desktop handoff survives browser reload and requires review, a new claim and live readback", async ({ page }) => {
+  await fixture(true);
+  Object.assign(board!.civ, { leader: "JS", gold: 40 });
+  await writeFile(path.join(dir, "stub.py"), `import json, sys
+if sys.argv[1] == 'status':
+    print(json.dumps(dict(ok=True, active=True, session=dict(id='test', instance_id="${instance_id}", game_pid=${game_pid},
+          identity=dict(leader="JS"), turn=48), game=dict(running=True, in_game=True))))
+elif sys.argv[4] == 'state':
+    print(json.dumps(dict(ok=True, in_game=True, turn=48, game_pid=${game_pid}, year=-2000,
+          cities=[], units=[], civ=dict(leader="JS", gold=42))))
+else:
+    print(json.dumps(dict(ok=False, error='illegal')))
+`);
+  await page.goto(dash.url);
+  await expect(page.locator(".watermark")).toContainText("现场");
+  await nav(page, "操作台");
+  await nav(page, "取得操作权");
+  await nav(page, "请求切到游戏桌面");
+  const drawer = page.locator(".drawer");
+  await expect(drawer).toContainText("等待 Windows 本机确认");
+  answerDesktop("auto");
+  await expect(drawer).toContainText("Windows 人工操作中");
+  await expect(btn(page, "取得操作权")).toBeDisabled();
+  await page.reload();
+  await expect(page.locator(".state")).toHaveText("Windows 人工操作中");
+  await nav(page, "操作台");
+  await expect(btn(page, "取得操作权")).toBeDisabled();
+  await drawer.getByText("单步操作", { exact:true }).click();
+  await expect(btn(page, "结束回合")).toBeDisabled();
+  Object.assign(board!.civ, { gold: 42 });
+  answerDesktop("returned");
+  await expect(drawer).toContainText("需核对　文明");
+  await expect(drawer).not.toContainText("毫秒");
+  await expect(btn(page, "取得操作权")).toBeDisabled();
+  answerDesktop("approve");
+  await expect(page.locator(".state")).toHaveText("已返回 · 待核对");
+  await nav(page, "取得操作权");
+  await expect(btn(page, "结束回合")).toBeDisabled();
+  await nav(page, "核对现场并解除暂停");
+  await expect(drawer).toContainText("核验通过，已恢复后台操作");
+  await expect(btn(page, "结束回合")).toBeEnabled();
 });

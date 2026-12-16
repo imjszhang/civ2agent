@@ -56,6 +56,16 @@ int main() {
   Expect(!table.Check("stale", true, 20200).ok, "the stale lease is now refused");
   Expect(table.Check("fresh", true, 20300).ok, "the new holder can write");
 
+  table.Retire();
+  Expect(!table.View(21000).held, "freezing retires the lease");
+  Expect(!table.Hold("fresh", "gateway", 1000, 21100).ok, "delayed hold refused");
+  Expect(!table.Hold("aaa", "甲", 1000, 21200).ok, "previous lease stays retired");
+  Expect(!table.Check("", true, 21300).ok && !table.Check("fresh", true, 21400).ok, "no implicit adoption");
+  Expect(!table.Hold("new", "", 1000, 21500).ok, "bare hold cannot resume");
+  Expect(table.Hold("new", "gateway", 1000, 21600).ok, "fresh registered lease");
+  Expect(table.Check("new", true, 21700).ok, "fresh holder can write");
+  Expect(!table.Check("fresh", true, 23000).ok, "expiry does not restore implicit adoption");
+
   if (g_failed) {
     std::cerr << g_failed << " failed\n";
     return 1;

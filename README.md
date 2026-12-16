@@ -16,7 +16,7 @@ Every call prints one JSON object on one line, always with `"ok"`. The full comm
 
 ## Requirements
 
-- A signed-in Windows session. The launcher creates a separate Win32 desktop for Civ2UIA, Civ2 and their dialogs. Use the dashboard or CLI to follow the game. The game window stays off the input desktop.
+- A signed-in Windows session. The launcher creates a separate Win32 desktop for Civ2UIA, Civ2 and their dialogs. Use the dashboard or CLI to follow the game. The game window stays off the input desktop during automation.
 - *Civilization II* MGE **5.4.0f**, the Chinese interface this tree was written against. Dialog and menu text the agent answers is Chinese (`确定`, `王国`, and so on). `civ2.exe` must be one of the builds the DLL allow-lists; any other hash returns `version_mismatch` and commands fail. The game itself still runs.
 - [Civ2UIA](https://github.com/FoxAhead/Civ2-UI-Additions) in the game directory: `Civ2UIALauncher.exe` and `Civ2UIA.dll`. In `Civ2UIALauncher.ini`, leave `bUnitsLimit` at 0. If it is on, commands return `unsupported_limits`.
 - Python 3 on `PATH` (or `CIV2AGENT_PYTHON`).
@@ -29,7 +29,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
-The DLL and CLI use **protocol 5**. Update the launcher, DLL, CLI and dashboard together.
+The DLL and CLI use **protocol 6**. Update the launcher, DLL, CLI and dashboard together.
 
 ## Layout
 
@@ -40,6 +40,7 @@ The DLL and CLI use **protocol 5**. Update the launcher, DLL, CLI and dashboard 
 | `cli/civ2lib/` | Code shared by the two scripts above: config, pipe, dialogs, command table, saves. |
 | `dll/` | `civ2agent.dll`, injected into the game. |
 | `launch/main.cpp` | `civ2agent-launch.exe` starts Civ2UIA on a private desktop and verifies the game path and desktop before injection. |
+| `desktop/` | `civ2agent-desktop.exe` handles local consent, desktop switching and the independent return watchdog. |
 | `protocol.md` | Command reference: arguments, the state object, dialogs, errors. |
 | `protocol/schema.json` | Op and field names of the protocol. Tests check the DLL, the CLI and the dashboard against it. |
 | `skills/civ2agent/` | Portable agent skill. |
@@ -64,7 +65,7 @@ If none of these yields a directory with `civ2.exe`, startup stops and says so.
 { "game": "D:\\Games\\Civilization II" }
 ```
 
-`civ2session.py` passes the chosen directory to the launcher as `--game`. Running the launcher by itself, with no `--game`, uses only the `CIV2AGENT_GAME` environment variable. It does not read `.env` or `game.json`, and it does not search upward for `civ2.exe`. `python cli\civ2ctl.py config` prints the directory the command line resolved, and the directory where matches are stored.
+`civ2session.py` passes the chosen directory to the launcher as `--background-game`. The current launcher also accepts `--game`. Without either option the launcher uses only the `CIV2AGENT_GAME` environment variable. It does not read `.env` or `game.json`, and it does not search upward for `civ2.exe`. `python cli\civ2ctl.py config` prints the directory the command line resolved, and the directory where matches are stored.
 
 ## Build
 
@@ -75,12 +76,13 @@ cmake -S . -B build -A Win32
 cmake --build build --config Release
 ```
 
-Outputs, both under `build/bin/`:
+The Win32 build puts the following runtime files in `build/bin/`.
 
 - `civ2agent.dll`
 - `civ2agent-launch.exe`
+- `civ2agent-desktop.exe` for optional desktop switching
 
-`build/` is ignored by git. Finish or pause and close any existing game before upgrading. Rebuild the Win32 binaries and the dashboard, restart the gateway, then launch a new game process. Version 5 does not use the old pipe. A mixed installation can report `not_connected` or `protocol_mismatch`.
+`build/` is ignored by git. Finish or pause and close any existing game before upgrading. Rebuild the Win32 binaries and the dashboard, restart the gateway, then launch a new game process. Version 6 does not use the old pipe. A mixed installation can report `not_connected` or `protocol_mismatch`.
 
 ## Start the game
 
@@ -90,7 +92,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-The launcher reuses a ready `\\.\pipe\civ2agent-v5` endpoint. If another game or launcher is already running, it refuses to attach. Check for `protocol: 5` and `background: true` in `status`. This separation protects desktop input. The local pipe still has no authentication.
+The launcher reuses a ready `\\.\pipe\civ2agent-v6` endpoint. If another game or launcher is already running, it refuses to attach. Check for `protocol: 6` and `background: true` in `status`. This separation protects desktop input. The local pipe still has no authentication.
 
 ## Drive a game by hand
 
@@ -196,6 +198,16 @@ With a token configured, send `Authorization: Bearer <token>` on MCP requests. I
 
 The page lists past games under 复盘. `GET /pack/<id>` downloads that game's zip, and `POST /pack` uploads one in the same shape. The user's pre-game backup is left out. An existing game, and the game in progress, are not overwritten.
 
+### Visiting the game desktop on Windows
+
+This experimental feature is off by default and still needs attended testing. Install protocol 6 with `build/bin/civ2agent-desktop.exe`, set `CIV2AGENT_DESKTOP=1` and restart the gateway in the signed-in Windows session. The entire input desktop will change. Finish typing or dragging first.
+
+1. In the live dashboard, open 观战 → 操作台 → 请求切到游戏桌面. A Windows user has 30 seconds to approve. Play can continue until approval. A new operation or a change of control invalidates the request. Watching, taking over the lease and using MCP never switch desktops.
+2. After local approval, automation pauses. Inspect or play the game directly. Click 返回原桌面 or press `Ctrl+Alt+F11` to return without restarting Civ2. The browser does not stream the screen.
+3. Review the changes on Windows. Only an explicit opt-in, an ordinary return and an unchanged visible position can skip this second confirmation. At `recheck`, obtain a new lease, inspect the live position and make a fresh decision.
+
+Locked sessions, an unavailable hotkey, a minimized game or an unresolved operation may prevent entry. The helper also refuses entry if Windows cannot start a watchdog independent of the host terminal's job. After an interruption, request another local review in the original Windows session. Manual saves, loads and game replacements do not support automatic continuation. For an exited process, preserve the backup and active lock until [recovery](protocol.md#人工切换游戏桌面).
+
 ### Automate a game with an MCP client
 
 1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` and a globally unique `request_id` in each game or record mutation.
@@ -244,4 +256,5 @@ From `dashboard/`, use `npx playwright install chromium` then `npm run test:ui` 
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |
 | `DASHBOARD_TOKEN` | Required when the bind is not loopback. |
+| `CIV2AGENT_DESKTOP` | Set to `1` to enable requests to visit the game desktop. Off by default. Requires local confirmation. |
 | `GATE_LEASE_IDLE_MS` | How long the gateway keeps an idle lease, in milliseconds. Default 600000. |

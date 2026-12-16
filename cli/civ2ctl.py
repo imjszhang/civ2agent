@@ -25,6 +25,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from civ2lib.desktop import writer_guard
+from civ2lib.store import SessionError
 from civ2lib.commands import (
     BY_NAME, COMMANDS, UsageError, build_parser, call_args, emit, keep_fields, local_config,
     manifest, quote_trap, renamed_hint, replay, run,
@@ -44,14 +46,18 @@ def main(argv):
         if args.cmd == "tools":
             return emit(manifest())
         if args.cmd == "replay":
-            return replay(args.file, record, timeout or 10.0)
+            with writer_guard():
+                return replay(args.file, record, timeout or 10.0)
         if args.cmd == "call":
             command, args = call_args(args.tool, args.arguments)
         else:
             command = BY_NAME[args.cmd]
         name = command.name
-        req, response = run(command, args, timeout or command.connect_s)
+        with writer_guard(command.kind == "act" or name in ("skip-intro", "events")):
+            req, response = run(command, args, timeout or command.connect_s)
         return emit(response, record, req, name)
+    except SessionError as exc:
+        return emit(exc.response)
     except UsageError as exc:
         return emit(fail("usage", str(exc)))
     except Exception as exc:  # report, never a bare traceback

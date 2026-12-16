@@ -8,7 +8,8 @@
 - 当前 shell 是 PowerShell。不要用 `call`，不要在命令行里写 JSON。PowerShell 会吃掉双引号，并把以 `{` 开头的参数当成哈希表。命令因此失败时，不要改引号、不要用 `--%`、here-string 或临时文件重试。改用旗标，例如 `civ2ctl.py state --only civ,cities,units,foreign_units,foreign_cities,diplomacy`、`civ2ctl.py dialog`、`civ2ctl.py move --unit 3 --x 10 --y 12`、`civ2ctl.py respond --text 字母`、`civ2ctl.py produce --city 0 --item 战士`、`civ2ctl.py rates --tax 4 --science 6`。
 - 不要读档、不要离开游戏（`load-game`、`quit-game` 在游戏局进行中会被拒绝），需要暂停或退出时使用 civ2session.py close。
 - 开局之后，游戏一旦离开这一局（回到主菜单、出现开局对话框），`respond` 会被拒绝。不要在主菜单开新游戏或读档。`checkpoint` 返回 `game_over` 时这局已经结束：在 `notes.md` 写下结局和教训，然后停下。
-- 协议 5 在独立桌面运行。只通过游戏接口操作，不要接管 Windows 桌面。每次 `respond` 前重读 `dialog_id`。同名行用 `option` 区分。`via=unsupported` 时停止，结果未知时先核对现场，不要重发。
+- 协议 6 在独立桌面运行。只通过游戏接口操作，不要接管 Windows 桌面。每次 `respond` 前重读 `dialog_id`。同名行用 `option` 区分。`via=unsupported` 时停止，结果未知时先核对现场，不要重发。
+- 遇到 `desktop_paused` 或 `status.desktop_paused=true` 时停止自动操作，保留回执。仅当 `read_game.desktop.phase=recheck` 且用户允许接续时，丢弃旧计划和租约，重新 `claim`，按当前局号和实例调用 `recover_game`。核实 `recovery_required=false`、进程和回合后再重新规划。切勿自行请求或确认切换。
 - 你的工作目录就是这局的 `agent/`。笔记写在 `notes.md`，这一回合的打法写在 `strategy.md`。这两个文件留在这个目录里，不要写到目录外面。`rule.md` 由人维护，你不要改它。上一份留在这一局的 `rules/` 里。
 
 ## 开始

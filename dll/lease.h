@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 
 // Who may change the game. Time is passed in so the rules can be tested
 // without a clock. The pipe thread is the only caller in the DLL.
@@ -28,6 +29,7 @@ class LeaseTable {
   // A write with no current holder adopts id when id is set. A read never blocks.
   // A matching write refreshes the idle timer.
   LeaseDecision Check(const std::string& id, bool is_write, std::int64_t now);
+  void Retire();
   LeaseView View(std::int64_t now);
 
  private:
@@ -41,6 +43,9 @@ class LeaseTable {
   void Expire(std::int64_t now);
   static int IdleOf(int idle_ms);
 
+  // Never adopt a delayed write or old hold after human control.
+  bool registered_only_ = false;
+  std::unordered_set<std::string> seen_, retired_;
   Held* held_ = nullptr;
   Held storage_;
 };

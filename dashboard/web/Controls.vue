@@ -16,7 +16,13 @@ const note = ref(""),
 const game = computed(() => live.game),
   gate = computed(() => live.gateway);
 const liveView = computed(() => a.atLive && !a.history && !a.comparing && a.page === "map");
-const canTransfer = computed(() => !live.busy && live.connected);
+const desktop = computed(() => gate.value.desktop);
+const paused = computed(() => desktop.value && !["background", "requested"].includes(desktop.value.phase));
+const canTransfer = computed(() => !live.busy && live.connected && (!paused.value || desktop.value?.phase === "recheck"));
+const canRequest = computed(() => liveView.value && live.connected && !live.busy && !live.pendingReceipt &&
+  live.session?.instance_id && (desktop.value?.phase === "blocked" ||
+    (desktop.value?.phase === "background" && !gate.value.recovery_required &&
+      game.value.inGame && game.value.fresh && !game.value.busy && game.value.instance_id === live.session.instance_id)));
 const canControl = computed(() => liveView.value && live.holding && gate.value.source === "page" && canTransfer.value);
 const identified = computed(() => canControl.value && !live.pendingReceipt &&
   game.value.fresh && game.value.connected && !game.value.busy &&
@@ -33,6 +39,7 @@ const canRecover = computed(
   () => canControl.value && gate.value.recovery_required && !live.pendingReceipt && Boolean(live.session?.instance_id || !live.present)
 );
 const confirming = ref<number>();
+watch(() => desktop.value?.phase, () => { note.value = ""; });
 watch(() => gate.value.revision, () => {
   confirming.value = undefined;
   note.value = "";
@@ -93,6 +100,13 @@ async function execute(op: string, tool?: string, args?: Record<string, unknown>
   note.value = "正在执行…";
   receiptId.value = "";
   try {
+    if (op === "request_desktop") {
+      if (!canRequest.value) return;
+      const result = await live.play({ op, revision: gate.value.revision, id: live.session?.id,
+        instance_id: live.session?.instance_id });
+      note.value = result.reason || "请在 Windows 本机确认";
+      return;
+    }
     if (op === "recover") {
       // Only the current session can be verified, never a selected replay.
       const id = live.session?.id ?? "";
@@ -170,6 +184,24 @@ function respond(text?: string, index?: number) {
           {{ gate.last.command }} · {{ describeOutcome(gate.last) }}
         </dd>
       </dl>
+      <section v-if="desktop && live.session" class="box">
+        <h3>Windows 游戏桌面</h3>
+        <p role="status">{{ desktop.reason }}</p>
+        <p v-if="desktop.visit && desktop.visit.instance_id === live.session.instance_id" class="hint">
+          切入 {{ desktop.visit.enter_ms }} 毫秒
+          <template v-if="desktop.visit.via === 'forced'"> · 异常返回，需本机复核</template>
+          <template v-else-if="desktop.visit.return_ms != null">
+            · {{ desktop.visit.via === "hotkey" ? "热键" : "按钮" }}返回 {{ desktop.visit.return_ms }} 毫秒
+          </template>
+        </p>
+        <p v-if="desktop.changes?.length" class="hint">需核对　{{ desktop.changes.join("、") }}</p>
+        <template v-if="desktop.phase === 'background' || desktop.phase === 'blocked'">
+          <p class="hint">只向游戏主机发出请求。本机确认后才会切换整个桌面并暂停自动操作。</p>
+          <button class="secondary wide" :disabled="!canRequest" @click="execute('request_desktop')">
+            {{ desktop.phase === "blocked" ? "请求本机复核" : "请求切到游戏桌面" }}
+          </button>
+        </template>
+      </section>
       <section v-if="live.pendingReceipt && !live.pending" class="box">
         <p>上次操作的回包尚未确认，请勿重复操作。</p>
         <p class="hint">操作编号　{{ live.pendingReceipt }}</p>
@@ -177,7 +209,8 @@ function respond(text?: string, index?: number) {
       </section>
       <section v-if="gate.recovery_required || (live.pendingReceipt && !live.pending)" class="box">
         <h3 class="bad" role="alert">写入已暂停</h3>
-        <p>请先确认上次操作的实际效果。核对现场不会重发命令。</p>
+        <p v-if="paused">切回后须重新取得操作权并核对现场。旧指令不会重放。</p>
+        <p v-else>请先确认上次操作的实际效果。核对现场不会重发命令。</p>
         <p v-if="live.session?.id">当前局号　{{ live.session.id }}</p>
         <p v-else-if="live.present">尚未取得活动局号，请等待现场更新。</p>
         <p v-else>当前未显示活动局，请确认游戏已退出。</p>

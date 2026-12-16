@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from civ2lib.config import active_session, games_dir
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
+from civ2lib.desktop import writer_guard
 from civ2lib.pipe import exit_code, fail, transact
 from civ2lib.registry import (
     GUIDE_REGISTRY, PLAYBOOK, chosen_guide, chosen_rule, identity, identity_of, guide_record, load_guides, load_rules,
@@ -707,8 +708,12 @@ def execute(argv):
     args = folder = None
     try:
         args = build_parser().parse_args(argv)
-        folder = log_folder(args)
-        response = args.run(args)
+        writing = args.cmd not in ("list", "status", "guides", "rules", "rule")
+        if args.cmd == "rule":
+            writing = bool(args.file or args.use or args.text == "-")
+        with writer_guard(writing):
+            folder = log_folder(args)
+            response = args.run(args)
     except SessionError as exc:
         response = exc.response
     except Exception as exc:  # report, never a bare traceback

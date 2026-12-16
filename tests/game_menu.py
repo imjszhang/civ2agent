@@ -38,8 +38,8 @@ MF_BYPOSITION, MF_GRAYED, MF_DISABLED, WM_COMMAND = 0x400, 0x1, 0x2, 0x0111
 def game_pid():
     cli = Path(__file__).resolve().parents[1] / "cli/civ2ctl.py"
     status = json.loads(subprocess.check_output([sys.executable, str(cli), "status"], timeout=15))
-    if not status["ok"] or status.get("background") is not True or status.get("protocol") != 5:
-        raise SystemExit("expected the private v5 game desktop")
+    if not status["ok"] or status.get("background") is not True or status.get("protocol") != 6:
+        raise SystemExit("expected the private v6 game desktop")
     return status["game_pid"]
 
 

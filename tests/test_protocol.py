@@ -42,11 +42,19 @@ class Schema(unittest.TestCase):
         self.assertEqual(write, {name for name, op in SCHEMA["ops"].items() if op["write"]})
 
     def test_response_fields_are_written_by_the_dll(self):
-        missing = [name for op in ("hello", "menu") for name in SCHEMA["responses"][op] if not quoted(name)]
+        missing = [name for op in ("hello", "menu", "desktop") for name in SCHEMA["responses"][op] if not quoted(name)]
         snap = SCHEMA["responses"]["snapshot"]
         for section, names in snap.items():
             missing += [f"{section}.{name}" for name in names if not quoted(name)]
         self.assertEqual(missing, [])
+
+    def test_desktop_control_stays_internal_and_omits_the_pause_key(self):
+        self.assertNotIn("desktop", {c.name for c in civ2ctl.COMMANDS})
+        self.assertIn("switch_id", SCHEMA["ops"]["desktop"]["fields"])
+        self.assertNotIn("switch_id", SCHEMA["responses"]["desktop"])
+        self.assertNotIn("lease", SCHEMA["responses"]["desktop"])
+        for fields in (SCHEMA["responses"]["hello"], SCHEMA["responses"]["snapshot"]["top"]):
+            self.assertTrue({"background", "desktop_paused", "game_pid"} <= set(fields))
 
     def test_commands_speak_this_schema(self):
         allowed = set(SCHEMA["common"])

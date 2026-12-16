@@ -484,6 +484,8 @@ def replay(path, record, connect_s):
                 continue
             item = json.loads(raw)
             req = item.get("request", item)
+            if req.get("op") in ("lease", "desktop") or "lease" in req or "switch_id" in req:
+                return emit(fail("illegal", "不能回放操作权或桌面控制命令", dispatched=False))
             if req.get("op") == "act" and req.get("name") == "respond":
                 if not req.get("dialog_id"):
                     response = receipts.blocked("respond", fail("stale_dialog", "回放缺少原窗口编号，未执行操作"))

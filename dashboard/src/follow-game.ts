@@ -65,7 +65,8 @@ export function createGameFollower(
         showGame({ ...snapshot.game, busy: true, running: null, fresh: false, reason: "读取超时，现场待确认" });
       }, 2000);
       try {
-        const read = await readGame(pipePath, snapshot.game.connected ? snapshot.game : null, cursor, afterWrite);
+        const read = await readGame(pipePath, snapshot.game.connected ? snapshot.game : null, cursor, afterWrite, Date.now(),
+          gate.view().desktop?.phase === "foreground");
         if (!valid()) return;
         const same = await sameSession();
         if (!valid()) return;

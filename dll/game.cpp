@@ -1,4 +1,5 @@
 #include "background.h"
+#include "desktop.h"
 #include "flow.h"
 #include "game.h"
 #include "internal.h"
@@ -210,6 +211,7 @@ bool g_gate_cached = false;
 
 std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, const std::string& tax) {
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
+                     ",\"desktop_paused\":" + (civ2::desktopPaused ? "true" : "false") +
                      ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
                      ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +
                      ",\"exe_hash\":" + JsonString(g.exe_hash) +
@@ -251,6 +253,7 @@ std::string GameHelloJson() {
 void GameCacheGate() {
   static DWORD last = 0;
   DWORD now = GetTickCount();
+  if (civ2::desktopPaused && !MatchLive()) civ2::desktopUnsafe = true;
   if (g_gate_cached && now - last < 250) return;
   last = now;
   Gate g = GameGate();
@@ -423,7 +426,8 @@ std::string GameSnapshotJson(bool tiles) {
   out += ",\"notice\":" + NoticeJson();
   out += ",\"dialog\":" + dialog;
   out += GameWindowFields(dialog, city, tax);
-  out += ",\"lease\":" + LeaseJson();
+  out += std::string(",\"desktop_paused\":") + (civ2::desktopPaused ? "true" : "false") +
+         ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") + ",\"lease\":" + LeaseJson();
   RefreshShadow();
   return OkJson(out);
 }

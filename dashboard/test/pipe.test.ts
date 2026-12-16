@@ -52,7 +52,7 @@ async function fakePipe(handler: (req: Req, index: number) => Record<string, unk
   };
 }
 
-function hello(protocol = 5): Record<string, unknown> {
+function hello(protocol = 6): Record<string, unknown> {
   return { ok: true, protocol, background: true, in_game: true, dialog_open: false, city_window: null, tax_window: null };
 }
 
@@ -92,7 +92,7 @@ test("the same turn reuses the map", async () => {
     const first = await readGame(dll.name, null, fresh, false, now);
     assert.equal(first.view.turn, 4);
     assert.deepEqual(first.view.tiles, [tile(1)]);
-    assert.equal(first.cursor.protocol, 5);
+    assert.equal(first.cursor.protocol, 6);
     assert.equal(first.dllLease, false);
     const again = await readGame(dll.name, first.view, first.cursor, false, now + 1000);
     assert.deepEqual(again.view.tiles, [tile(1)]);
@@ -223,6 +223,25 @@ test("an unverified game desktop keeps controls busy until a new hello verifies 
   } finally {
     await dll.close();
   }
+});
+
+test("a late full snapshot can pause the view, and a manual visit keeps the normal map interval", async () => {
+  let active = false;
+  const dll = await fakePipe(req => {
+    if (req.op === "hello") return { ...hello(), background:!active, desktop_paused:active };
+    if (req.tiles) active = true;
+    return { ...snap(5, [tile(1)]), background:!active, desktop_paused:active };
+  });
+  try {
+    const first = await readGame(dll.name, null, fresh, true, 1000);
+    assert.equal(first.view.busy,true);
+    assert.match(first.view.reason,/待核验/);
+    assert.equal(first.cursor.protocol,null);
+    const second = await readGame(dll.name, first.view, first.cursor, false, 2000, true);
+    assert.match(second.view.reason,/人工操作/);
+    assert.equal(second.view.fresh,false);
+    assert.equal(dll.seen.filter(r => r.tiles === true).length,1);
+  } finally { await dll.close(); }
 });
 
 test("a rejected launch after exit cannot leave an absent game busy forever", async () => {

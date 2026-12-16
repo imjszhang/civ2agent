@@ -1,4 +1,5 @@
 import { library, libraryOps } from "./library.js";
+import type { Desktop } from "./desktop.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -24,6 +25,7 @@ export type RouteDeps = {
   options: DashboardOptions;
   playTools: CtlTool[];
   gate: Gate;
+  desktop: Desktop;
   mcp: { handle: (req: IncomingMessage, res: ServerResponse) => Promise<void> };
   snapshot: Snapshot;
   clients: Set<ServerResponse>;
@@ -73,6 +75,11 @@ export function createRouter(deps: RouteDeps) {
       return;
     }
     const lease = (typeof body.lease === "string" && body.lease) || cookieValue(header(req, "cookie"), LEASE_COOKIE);
+    if (body.op === "request_desktop") {
+      const result = await deps.desktop.request(body);
+      sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
+      return;
+    }
     if (body.op === "claim" || body.op === "takeover") {
       if (body.op === "takeover" && !Number.isSafeInteger(body.revision)) {
         sendJson(res, 400, { ok: false, error: "usage", reason: "接管需要当前操作权的版本号" });
@@ -119,6 +126,14 @@ export function createRouter(deps: RouteDeps) {
       return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args), sessionEnv(options.gamesDir, lease, body));
     }, deps.markWrite, body.request_id, { ...body, dialog_id: args.dialog_id });
     sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
+  }
+
+  async function sideWrite(res: ServerResponse, operation: () => Promise<void>) {
+    if (!gate.beginSideWrite()) {
+      sendJson(res, 409, { ok: false, error: "desktop_paused", reason: "人工接管或核验中，写入暂停", dispatched: false });
+      return;
+    }
+    try { await operation(); } finally { gate.endSideWrite(); }
   }
 
   let writingRule = false;
@@ -291,8 +306,12 @@ export function createRouter(deps: RouteDeps) {
         try {
           const { op, ...args } = JSON.parse((await readBytes(req, 24 * 1024 * 1024)).toString("utf8"));
           if (!libraryOps.includes(op)) throw new Error("无效资料操作");
-          const result = await library(options, op, args);
-          sendJson(res, result.ok ? 200 : 400, result);
+          const call = async () => {
+            const result = await library(options, op, args);
+            sendJson(res, result.ok ? 200 : 400, result);
+          };
+          if (op === "import_save" || op === "put") await sideWrite(res, call);
+          else await call();
         } catch (e) {
           sendJson(res, 400, { ok: false, reason: String(e) });
         }
@@ -353,9 +372,11 @@ export function createRouter(deps: RouteDeps) {
         }
         try {
           const body = await readBytes(req, PACK_LIMIT);
-          const active = await readActive(options.gamesDir);
-          const result = await unpackGame(options.gamesDir, body, active?.id ?? null);
-          sendJson(res, result.ok === true ? 200 : 400, result);
+          await sideWrite(res, async () => {
+            const active = await readActive(options.gamesDir);
+            const result = await unpackGame(options.gamesDir, body, active?.id ?? null);
+            sendJson(res, result.ok === true ? 200 : 400, result);
+          });
         } catch (cause) {
           sendJson(res, 400, { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "包读不了" });
         }
@@ -371,7 +392,11 @@ export function createRouter(deps: RouteDeps) {
     },
     {
       test: url => url.pathname === "/rule",
-      run: async (req, res, url) => { if (!deny(req, res, false)) await handleGameRule(req, res, url); },
+      run: async (req, res, url) => {
+        if (deny(req, res, false)) return;
+        if (req.method === "POST") await sideWrite(res, () => handleGameRule(req, res, url));
+        else await handleGameRule(req, res, url);
+      },
     },
   ];
 

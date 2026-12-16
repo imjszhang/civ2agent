@@ -6,7 +6,18 @@ import type { CliResult } from "./cli.js";
 export type GateSource = "mcp" | "page";
 export type GateLast = { command: string; source: GateSource; client: string; ok: boolean; reason: string; effect: string | null; acknowledgement: boolean | null; requires_response: boolean | null };
 
+export type DesktopView = {
+  phase: "background" | "requested" | "freezing" | "foreground" | "checking" | "review" | "blocked" | "recheck";
+  reason: string;
+  changes?: string[];
+  expires?: number;
+  visit?: { id: string; instance_id: string; game_pid: number; enter_ms: number;
+    via?: "button" | "hotkey" | "forced"; return_ms?: number };
+};
+type Readback = (result: CliResult, lease: string, client: string) => Promise<void>;
+
 export type GateView = {
+  desktop?: DesktopView;
   holder: string | null;
   source: GateSource | null;
   revision: number;
@@ -82,7 +93,13 @@ export class Gate {
   private readonly journal?: Journal<Receipt>;
   private broken = false;
   private readonly pending = new Set<Receipt>();
-  private get recoveryRequired() { return this.broken || this.pending.size > 0; }
+  private desktop?: DesktopView;
+  private readback?: Readback;
+  private sideWrites = 0;
+  get desktopPaused() {
+    return !!this.desktop && !["background", "requested"].includes(this.desktop.phase);
+  }
+  private get recoveryRequired() { return this.broken || this.pending.size > 0 || this.desktopPaused; }
   private get pendingDialog() { return [...this.pending].some(w => w.requires_response === true); }
   private readonly history = new Map<string, Receipt>();
   // A confirmation left open across a server restart must not match a new first holder.
@@ -114,6 +131,45 @@ export class Gate {
         }
       } catch { this.broken = true; }
     }
+  }
+
+  // A pending local question has no control rights and does not stop play.
+  // Check the same generation synchronously with revocation, before any await.
+  canSwitch(epoch: string): boolean {
+    return epoch === this.epoch() && !this.current && !this.sideWrites && !this.broken && !this.pending.size;
+  }
+
+  desktopState(view: DesktopView, readback?: Readback) {
+    this.desktop = view;
+    this.readback = readback;
+  }
+
+  freeze(epoch: string): boolean {
+    if (!this.canSwitch(epoch)) return false;
+    this.desktopState({ phase: "freezing", reason: "正在暂停自动操作并核对游戏桌面" });
+    this.changeHolder(null);
+    return true;
+  }
+
+  // Non-play imports and rule edits are not lease commands, but still must
+  // exclude desktop transitions until the worker has finished.
+  beginSideWrite(): boolean {
+    if (this.desktopPaused) return false;
+    this.sideWrites++;
+    this.writes++;
+    return true;
+  }
+  endSideWrite() { this.sideWrites--; }
+
+  private paused(): CliResult {
+    return { ok: false, error: "desktop_paused", reason: this.desktop?.reason, desktop: this.desktop,
+      admitted: false, dispatched: false, recovery_required: true };
+  }
+
+  async afterReadback(result: CliResult) {
+    if (!this.desktopPaused || result.ok !== true) return;
+    if (!this.readback || !this.holder || this.current?.command !== "recover_game") throw Error("现场仍暂停");
+    await this.readback(result, this.holder.lease, this.holder.client);
   }
 
   async ready(command: string, lease: string): Promise<boolean> {
@@ -170,6 +226,7 @@ export class Gate {
   view(): GateView {
     this.expire();
     return {
+      ...(this.desktop && { desktop: this.desktop }),
       holder: this.holder?.client ?? null,
       source: this.holder?.source ?? null,
       revision: this.revision,
@@ -190,11 +247,12 @@ export class Gate {
     const since = this.stamp();
     const lease = randomUUID();
     this.changeHolder({ lease, client, source, since, touched: this.now() });
-    return { ok: true, lease, client, since };
+    return { ok: true, lease, client, since, ...(this.desktopPaused && { desktop: this.desktop, recovery_required: true }) };
   }
 
   claim(client: string, source: GateSource, lease?: string): CliResult {
     this.expire();
+    if (this.desktopPaused && !this.readback) return this.paused();
     const name = client.trim();
     if (!name) return { ok: false, error: "usage", reason: "claim 需要调用方的名字" };
     if (name.length > 80) return { ok: false, error: "usage", reason: "调用方的名字不能超过 80 个字符" };
@@ -211,6 +269,7 @@ export class Gate {
 
   /** Only transfer the exact idle lease the page saw before requesting takeover. */
   takeover(expected: number): CliResult {
+    if (this.desktopPaused) return this.paused();
     this.expire();
     if (!this.holder || expected !== this.revision)
       return { ok: false, error: "changed", reason: "操作权已变化，请重新确认持有者" };
@@ -227,6 +286,7 @@ export class Gate {
 
   writeStatus(requestId?: string) {
     return {
+      ...(this.desktop && { desktop: this.desktop }),
       recovery_required: this.recoveryRequired, pending_dialog: this.pendingDialog,
       unresolved: [...this.pending], journal_error: this.broken,
       current_write: this.currentWrite,
@@ -239,6 +299,7 @@ export class Gate {
 
   /** Reserve a request before yielding, including across different MCP transports. */
   begin(command: string, lease: string, source: GateSource, requestId?: string, args: CliResult = {}): CliResult {
+    if (this.desktopPaused && (command !== "recover_game" || !this.readback)) return this.paused();
     if (!this.owns(lease, source) || !this.holder) return { ok: false, error: "illegal", reason: "没有这张租约，先 claim" };
     if (command !== "recover_game") {
       if ((this.journal || requestId !== undefined) && !validRequestId(requestId))
@@ -357,7 +418,7 @@ export async function runMutation(
 ): Promise<CliResult> {
   const begun = gate.begin(command, lease, source, requestId, args);
   if (begun.ok !== true) {
-    if (begun.error === "recovery_required" && validRequestId(requestId)) {
+    if ((begun.error === "recovery_required" || begun.error === "desktop_paused") && validRequestId(requestId)) {
       // Rejection precedes reservation. Preserve the caller's correlation fields
       // without turning this attempt into a second operation or exposing the body.
       return { ...begun, admitted:false, dispatched:false, request_id:requestId,
@@ -372,7 +433,16 @@ export async function runMutation(
       result = { ok: false, error: "lease_unsynced", reason: "未确认游戏端操作权，未派发", dispatched: false, effect: "blocked" };
     } else if (!gate.dispatch()) {
       result = { ...journalError, dispatched: false, effect: "blocked" };
-    } else result = await run();
+    } else {
+      result = await run();
+      if (command === "recover_game") {
+        try { await gate.afterReadback(result); }
+        catch {
+          result = { ok: false, error: "desktop_paused", reason: gate.view().desktop?.reason,
+            desktop: gate.view().desktop, dispatched: false, recovery_required: true };
+        }
+      }
+    }
   } catch (cause) {
     result = { ok: false, error: "cli_fault", reason: cause instanceof Error ? cause.message : "命令失败" };
   }

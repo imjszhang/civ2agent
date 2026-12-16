@@ -4,12 +4,14 @@ Product versions follow Semantic Versioning. During 0.x, an incompatible change
 increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub
 Release of the same name.
 
-This number is not the DLL/CLI protocol. That contract is protocol 5.
+This number is not the DLL/CLI protocol. That contract is protocol 6.
 `cli/civ2ctl.py` and the injected DLL change together.
 
 ## [Unreleased]
 
-- The launcher runs Civ2UIA and Civ2 on a separate Win32 desktop. The DLL rejects writes if isolation cannot be verified. Upgrade the launcher, DLL, CLI and dashboard together. The v5 pipe is separate from older versions. Attaching to a manually started game is no longer supported.
+- Add an opt-in Windows desktop visit with local approval, a return button, Ctrl+Alt+F11 and an independent watchdog. During a visit the gateway, CLI and DLL pause game writes. Resuming requires a new lease and a live readback. The experimental feature is disabled by default until attended verification.
+
+- The launcher runs Civ2UIA and Civ2 on a separate Win32 desktop. The DLL rejects writes if isolation cannot be verified. Upgrade the launcher, DLL, CLI and dashboard together. The v6 pipe is separate from older versions. Attaching to a manually started game is no longer supported.
 - Wonder films, palace upgrades, council choices, checkboxes, icon rows and two-list dialogs now use game controls without taking over the desktop. Read the refreshed selection or scene before the next response. Replay stops on a failed write.
 
 - MCP clients can check write receipts by request ID after reconnecting. The gateway rejects duplicate IDs in its bounded in-memory history and pauses writes after an uncertain outcome until the lease holder verifies the live game with `recover_game`. The observation page offers the same check and disables game actions while paused. A disconnected pipe alone no longer counts as proof of process exit during recovery or cleanup.

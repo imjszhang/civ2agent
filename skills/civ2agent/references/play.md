@@ -4,7 +4,8 @@
 
 ## 后台应答
 
-确认协议 5，游戏连接后检查 status 的 background=true。只在 via 为 game 或 windows 时应答。遇到 unsupported、desktop_unverified 或未知控件时暂停并报告。不要切到前台或用外部桌面工具补点。
+确认协议 6，游戏连接后检查 status 的 background=true。只在 via 为 game 或 windows 时应答。遇到 unsupported、desktop_unverified 或未知控件时暂停并报告。不要切到前台或用外部桌面工具补点。
+遇到 `desktop_paused` 或 `status.desktop_paused=true` 时停止自动操作，保留回执。仅当 `read_game.desktop.phase=recheck` 且用户允许接续时，丢弃旧计划和租约，重新 `claim`，按当前局号和实例调用 `recover_game`。核实 `recovery_required=false`、进程和回合后再重新规划。切勿自行请求或确认切换。
 
 复选框核对 checked，图标和双列表核对 selected。按 option 传行的 index，同名项先看 list。选择与确认分开，每步重新读 dialog_id。皇宫看 scene、palace_part 和 palace，奇观看 window，议会看 selected。一次只答一页。后读失败或效果未知先检查回执和最新局面，不能自动重发。
 

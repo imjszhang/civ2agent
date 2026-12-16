@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-constexpr int kProtocolVersion = 5;
+constexpr int kProtocolVersion = 6;
 
 // One act request. Strings are UTF-8 from the pipe; -1 means not given.
 struct ActArgs {

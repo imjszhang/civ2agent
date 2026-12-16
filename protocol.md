@@ -1,8 +1,8 @@
 # civ2agent 命令行接口
 
-2026-12-16 更新，管道协议 5。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
+2026-12-16 更新，管道协议 6。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
 
-agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent-v5` 和它通信。agent 只调用命令行或 MCP，不读进程内存，也不直接连管道。
+agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent-v6` 和它通信。agent 只调用命令行或 MCP，不读进程内存，也不直接连管道。
 
 ## 三条规则
 
@@ -38,7 +38,21 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_turn` 传入 `expected_pid` 和适用的 `expected_turn`。DLL 在派发前核对 PID，进入游戏线程时再核对回合和指定的窗口。窗口已经变化会拒绝执行。恢复核查用 `state` 和 `dialog`，不要调用会清空队列的 `events`。
 
-本机旧脚本仍可省略这些旗标。省略时无法保证读到的是原局、原实例或原回合。受保护请求缺少必要证据时会拒绝。协议 5 不回退到旧管道。升级前先存盘关闭旧游戏，同步重建启动器、DLL、命令行和观察页并重启网关。
+本机旧脚本仍可省略这些旗标。省略时无法保证读到的是原局、原实例或原回合。受保护请求缺少必要证据时会拒绝。协议 6 不回退到旧管道。升级前先存盘关闭旧游戏，同步重建启动器、DLL、命令行和观察页并重启网关。
+
+## 人工切换游戏桌面
+
+协议 6 的 `status` 和局面快照报告 `background`、`desktop_paused`。前者只表示游戏和当前输入桌面分离。后者为真时，即使已回到原桌面也不能操作游戏。正常自动操作要求 `background=true` 且 `desktop_paused=false`。网关另外检查持久暂停记录、活动局和操作权。
+
+- 默认关闭。只在已登录的 Windows 会话设置 `CIV2AGENT_DESKTOP=1` 并重启网关。观察页的 `POST /play` 只接受 `op=request_desktop`、`id`、`instance_id`、`revision` 四个参数。成功仅表示已受理本机请求。请求绑定对局、游戏进程及创建时间、登录会话和当前操作权。弹窗在 Windows 本机有效 30 秒，过期、并发、操作权变化、已有写入或未决结果时不会切换。`takeover` 仅转交操作权。MCP 和 CLI 没有切换或批准接口。
+- 网关在确认后撤销旧租约，写入 `games/.desktop.json`。CLI 在可能改变对局的整个命令期间持有 `.desktop.writers` 共享句柄。本机助手排除在途写入，核实返回按钮、`Ctrl+Alt+F11` 和独立看护已经就绪。DLL 暂停后只允许核查。可在游戏桌面手动查看或操作，用按钮或热键返回。锁屏、会话断开或输入桌面不明时不切换，保留返回句柄等待核验。
+- 看护必须能独立于宿主终端的 Windows 作业对象运行。宿主限制创建独立进程、无法确认看护身份或心跳丢失时，助手拒绝进入或请求安全返回。不要修改宿主作业策略来强行切换。
+- `read_game.desktop.phase` 的正常顺序为 `background → requested → freezing → foreground → checking → review → recheck → background`。只有本机事先勾选、正常返回且可见局面未变时可以跳过 `review`。变化提示按回合、文明、城市、单位、地图与外交、弹窗和其他状态分组。手动打开文件窗口、存读档、换局或无法读取完整局面时不自动接续。
+- 本机助手确认输入桌面后，`read_game.desktop.visit` 提供最近一次的 `id`、`instance_id`、`game_pid` 和 `enter_ms`。按钮或热键返回后增加 `via=button|hotkey` 和 `return_ms`。两次计时分别从本机确认和返回操作开始，到本机核实输入桌面为止。异常返回标为 `via=forced`，不提供人工返回耗时。记录只保存在网关内存，下一次请求可能覆盖它。无记录表示缺少证据，不能按零耗时计。
+- `freezing` 起，动作、`events`、存档、会话命令、策略和笔记写入均被拒绝。`desktop_paused` 和 `dispatched=false` 表示未派发。`blocked` 时只能在原 Windows 会话重新请求本机复核。重启、确认超时、异常返回或丢失响应都不能代替交还确认。保留暂停文件和 `.active`，切勿手工删锁。
+- `recheck` 时只允许重新 `claim` 后核对现场。用当前 `id`、`instance_id`、新 `lease` 调用 `recover_game`，已确认回合时可传 `turn`。检查 `ok`、`active`、`running`、`in_game`、`recovery_required` 及实际局面，重新决定下一步。若本机已明确确认进程退出，则不传 `turn`，待核实 `active=true` 且 `running=false` 后另行调用 `recover_exited` 恢复备份并解锁。切换本身不会重放任何旧计划。
+
+`desktop` 是本机网关与 DLL 之间的内部管道操作。`inspect` 只读核对，`freeze` 使旧租约失效，`resume` 必须匹配同一暂停编号和新租约。它不调用桌面切换 API。启动器、DLL、网关和 CLI 应成套升级。本机管道没有身份验证，仅适用于受信任的 Windows 主机。不要把它转发到网络。
 
 ## 命令
 
@@ -174,6 +188,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `stale_dialog` 表示指定的窗口已变化，未向新窗口发送应答。
 - `unconfirmed` 表示已收到应答，但后置证据不足，禁止自动重发。
 - `no_dialog`：没有可回答的对话框
+- `desktop_paused` 表示人工接管或返回核验尚未结束，参照[人工切换游戏桌面](#人工切换游戏桌面)处理。
 - `desktop_unverified` 表示无法确认游戏专用桌面与输入桌面分离，或无法安装游戏线程的最小化保护，未派发。
 - `session_policy`：游戏局进行中，这件事由 `civ2session.py` 负责（读档、离开游戏、存到别处）；或这局已经开始，游戏却在主菜单或开局对话框上，`respond` 拒绝回答
 - `wrong_game` 表示预期局号、运行实例、进程、回合或对局身份与现场不符，禁止继续操作。

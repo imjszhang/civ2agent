@@ -49,7 +49,7 @@ def main():
         )
         response = json.loads(run.stdout)
         print("protocol", response.get("protocol"), "background", response.get("background"))
-        if not response.get("ok") or response.get("protocol") != 5 or response.get("background") is not True:
+        if not response.get("ok") or response.get("protocol") != 6 or response.get("background") is not True:
             return 1
         if not already and not response.get("in_game"):
             owned = response.get("game_pid")

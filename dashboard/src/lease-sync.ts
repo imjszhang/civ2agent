@@ -17,13 +17,13 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
   async function syncOnce() {
     for (const lease of [...unreleased]) {
       const result = await leaseRequest({ op: "lease", action: "release", lease });
-      if (!result.ok || (result.response.ok !== true && result.response.error !== "illegal")) return;
+      if (!result.ok || (result.response.ok !== true && !["illegal", "desktop_paused"].includes(String(result.response.error)))) return;
       // "illegal" on release means this lease has already gone. Hold must still succeed.
       unreleased.delete(lease);
     }
     const lease = gate().leaseId();
     const client = gate().holderName();
-    if (stopped() || !lease || !client || syncedLease === lease) return;
+    if (stopped() || gate().desktopPaused || !lease || !client || syncedLease === lease) return;
     const result = await leaseRequest({ op: "lease", action: "hold", lease, client, idle_ms: idleMs });
     if (result.ok && result.response.ok === true && gate().leaseId() === lease) syncedLease = lease;
   }
@@ -68,7 +68,7 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
     hasPending() { return unreleased.size > 0; },
     needsSync() {
       const lease = gate().leaseId();
-      return unreleased.size > 0 || Boolean(lease && syncedLease !== lease);
+      return unreleased.size > 0 || Boolean(!gate().desktopPaused && lease && syncedLease !== lease);
     },
   };
 }

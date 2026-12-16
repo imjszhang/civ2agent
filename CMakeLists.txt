@@ -73,3 +73,17 @@ target_include_directories(logic_test PRIVATE dll)
 target_compile_options(logic_test PRIVATE /W3 /EHa /utf-8)
 target_link_libraries(logic_test PRIVATE advapi32 user32 kernel32)
 add_test(NAME logic COMMAND logic_test)
+
+# Only this interactive program may change the input desktop. It is never
+# linked into the game or invoked from the ordinary launch/play paths.
+add_executable(civ2agent-desktop WIN32 desktop/main.cpp)
+target_compile_definitions(civ2agent-desktop PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(civ2agent-desktop PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(civ2agent-desktop PRIVATE user32 advapi32 wtsapi32 gdi32)
+
+add_executable(desktop_test tests/cpp/desktop_test.cpp)
+target_include_directories(desktop_test PRIVATE desktop)
+target_compile_definitions(desktop_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(desktop_test PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(desktop_test PRIVATE user32 advapi32 wtsapi32 gdi32)
+add_test(NAME desktop_controls COMMAND desktop_test)

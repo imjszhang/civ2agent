@@ -7,7 +7,7 @@ namespace civ2 {
 
 // An older server can still click the desktop even when it reports via=game.
 // Give the new interface its own pipe. Never negotiate down on a write.
-inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\civ2agent-v5";
+inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\civ2agent-v6";
 inline constexpr wchar_t kDesktopPrefix[] = L"Civ2Agent-";
 
 inline std::wstring DesktopName(HDESK desktop) {
@@ -17,7 +17,7 @@ inline std::wstring DesktopName(HDESK desktop) {
   return name;
 }
 
-// A private game desktop is never made the input desktop. In particular, a
+// Automation must stop when a human is using the game desktop. A
 // manually started game on Default is not a valid automation target.
 inline bool BackgroundDesktop() {
   const auto name = DesktopName(GetThreadDesktop(GetCurrentThreadId()));

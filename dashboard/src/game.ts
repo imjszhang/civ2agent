@@ -5,6 +5,7 @@ import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief
 export const GAME_PROTOCOL = 6;
 
 const TILES_MS = 5000;
+export const VIEW_DEADLINE_MS = 2000;
 
 export const EMPTY: GameView = {
   fresh: false, running: null, process_id: null, dialog_id: null, id: null, instance_id: null,
@@ -76,10 +77,11 @@ export async function readGame(
   now = Date.now(),
   manual = false,
 ): Promise<ReadResult> {
-  const ask = (payload: Record<string, unknown>, timeoutMs: number) =>
-    pipeRequest(payload, { path: pipe, timeoutMs, connectMs: 2000 });
+  const ask = (payload: Record<string, unknown>, timeoutMs: number, connectMs = VIEW_DEADLINE_MS) =>
+    pipeRequest(payload, { path: pipe, timeoutMs, connectMs });
 
-  const snap = await ask({ op: "snapshot", tiles: false }, 12000);
+  // Even an absent pipe requires a session check before the view deadline.
+  const snap = await ask({ op: "snapshot", tiles: false }, 12000, VIEW_DEADLINE_MS - 500);
   if (!snap.ok && snap.absent) return { view: { ...EMPTY }, cursor, settled: true, dllLease: null };
   if (!snap.ok) return held(previous, snap.reason, cursor);
 

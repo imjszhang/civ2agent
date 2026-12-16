@@ -27,14 +27,15 @@ const RETRY_MS = 100;
  * One request, one connection. The DLL accepts a single client, so holding
  * the socket would block civ2ctl. The DLL closes its one pipe instance before
  * creating the next, so ENOENT between two clients is retried until connectMs;
- * only then does it mean the game is not running. Any other connect failure
- * means another client holds the pipe.
+ * an absent pipe alone cannot establish that the game exited. Other connect
+ * failures are treated as busy.
  */
 export function pipeRequest(payload: Record<string, unknown>, options: PipeRequestOptions = {}): Promise<PipeResult> {
   const path = options.path ?? DEFAULT_PIPE;
   const connectMs = options.connectMs ?? 2000;
   const timeoutMs = options.timeoutMs ?? 8000;
   const started = Date.now();
+  const canRetry = () => Date.now() - started + RETRY_MS < connectMs;
   return new Promise(resolve => {
     let settled = false;
     let opened = false;
@@ -90,17 +91,20 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
         take();
       });
       socket.on("error", (err: NodeJS.ErrnoException) => {
-        if (err.code !== "ENOENT") {
+        if (opened || err.code !== "ENOENT") {
           finish({ ok: false, error: "busy", reason: "管道正被占用" });
           return;
         }
         missing = true;
-        if (Date.now() - started + RETRY_MS >= connectMs) {
+        if (!canRetry()) {
           finish(absent);
           return;
         }
         retryTimer = setTimeout(() => {
           if (settled) return;
+          // A delayed timer can run in the same tick as the deadline. Do not
+          // clear the last ENOENT for a connection that has no time to finish.
+          if (!canRetry()) return finish(absent);
           socket.destroy();
           socket = new net.Socket();
           connect();

@@ -1,5 +1,5 @@
 import type { CliResult } from "./cli.js";
-import { EMPTY, readGame, type ReadCursor } from "./game.js";
+import { EMPTY, readGame, VIEW_DEADLINE_MS, type ReadCursor } from "./game.js";
 import type { Gate } from "./gate.js";
 import type { GameView, Snapshot } from "./types.js";
 
@@ -63,7 +63,7 @@ export function createGameFollower(
         expired = true;
         dirtyTiles = true;
         showGame({ ...snapshot.game, busy: true, running: null, fresh: false, reason: "读取超时，现场待确认" });
-      }, 2000);
+      }, VIEW_DEADLINE_MS);
       try {
         const read = await readGame(pipePath, snapshot.game.connected ? snapshot.game : null, cursor, afterWrite, Date.now(),
           gate.view().desktop?.phase === "foreground");

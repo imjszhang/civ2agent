@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -83,6 +84,21 @@ test("a pipe reply drops the id and a missing pipe is not connected", async () =
   } finally {
     await dll.close();
   }
+});
+
+test("a delayed retry cannot turn an absent pipe into a busy connection at the deadline", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const connect = t.mock.method(net.Socket.prototype, "connect");
+  const pending = pipeRequest({ op: "hello" }, { path: pipeName(), connectMs: 500, timeoutMs: 2000 });
+  const first = connect.mock.calls[0].this as net.Socket;
+  const [error] = await once(first, "error");
+  assert.equal(error.code, "ENOENT");
+  // The event loop wakes up with both the retry and the connect deadline due.
+  t.mock.timers.tick(500);
+  const result = await pending;
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.absent, true);
+  assert.equal(connect.mock.callCount(), 1);
 });
 
 test("the same turn reuses the map", async () => {
@@ -249,7 +265,11 @@ test("a rejected launch after exit cannot leave an absent game busy forever", as
   const gate = new Gate(60000);
   const snapshot = { game: { ...EMPTY }, session: null } as Snapshot;
   const follower = createGameFollower(name, snapshot, gate, view => { snapshot.game = view; },
-    createLeaseSync(name, 60000, () => gate, () => false), async () => true);
+    createLeaseSync(name, 60000, () => gate, () => false), async () => {
+      // Leave time to reread the active session from disk after the pipe probe.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return true;
+    });
   follower.markWrite("close_game", { ok: true, exited: true, unlocked: true });
   await follower.followGame();
   assert.equal(snapshot.game.running, false);

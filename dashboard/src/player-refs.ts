@@ -5,8 +5,18 @@ type Kind = "unit" | "city";
 type Entry = { slot:number; serial:number; ref:number };
 const isRow = (x: unknown): x is Row => !!x && typeof x==="object" && !Array.isArray(x);
 export class PlayerRefs {
-  private next = 1;
-  private instance = "";
+  private next: number;
+  private limit: number;
+  constructor(generation = 0, private instance = "") {
+    // Never recycle the previous segment's references, even on the same DLL.
+    this.next = generation * 2 ** 24 + 1;
+    this.limit = this.next + 2 ** 24;
+    if (!Number.isSafeInteger(this.limit)) throw Error("引用空间耗尽");
+  }
+  reset(instance: string) {
+    this.entries.city.clear(); this.entries.unit.clear();
+    this.instance = instance;
+  }
   private entries = {unit:new Map<number,Entry>(), city:new Map<number,Entry>()};
   input(_name:string, args:Row): Row | null {
     const result={...args};
@@ -27,6 +37,7 @@ export class PlayerRefs {
       const slot=item.index as number, serial=item.id as number;
       if (slot<0 || serial<=0 || fresh.has(slot)) throw new Error("无效对象引用");
       const previous=this.entries[kind].get(slot);
+      if (this.next >= this.limit) throw Error("引用空间耗尽");
       fresh.set(slot,previous?.serial===serial ? previous : {slot,serial,ref:this.next++});
     }
     this.entries[kind]=fresh;
@@ -34,8 +45,7 @@ export class PlayerRefs {
   output(name:string, body:Row): Row {
     if (body.ok && (name==="start_game" || name==="resume_game") && typeof body.instance_id==="string"
         && body.instance_id!==this.instance) {
-      this.entries.city.clear(); this.entries.unit.clear();
-      this.instance=body.instance_id;
+      this.reset(body.instance_id);
     }
     const ref=(kind:Kind,x:unknown)=>this.entries[kind].get(x as number)?.ref ?? null;
     const render=(r:Row): Row => {

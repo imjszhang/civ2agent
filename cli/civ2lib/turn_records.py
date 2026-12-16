@@ -3,9 +3,9 @@ import json
 import os
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
-from civ2lib import receipts, record_check, saves
+from civ2lib import receipts, record_check
 from civ2lib.board import without_lease
 from civ2lib.pipe import fail
 from civ2lib.store import SessionError, now, require_active
@@ -33,7 +33,7 @@ def _encode(row):
 
 
 @contextmanager
-def locked(path, session, *, closing=False):
+def reserve(path, session, *, closing=False):
     # The web Gate serializes MCP and page writes. A simultaneous direct CLI
     # process must not dispatch in the gap between our intent and result.
     with (path.parent / ".turn-writer").open("a+b") as handle:
@@ -50,6 +50,12 @@ def locked(path, session, *, closing=False):
         active, current = require_active(session["id"], session["instance_id"])
         if active != path or (not closing and current.get("status") != "active"):
             raise SessionError("wrong_game", "对局已变化", dispatched=False)
+        yield current
+
+
+@contextmanager
+def locked(path, session, *, closing=False):
+    with reserve(path, session, closing=closing) as current:
         yield Records(path, current)
 
 
@@ -119,14 +125,33 @@ class Records:
                      (turn is None or r["turn"] == turn)), None)
 
 
-def finish(path, session, result):
+def position(path, session, turn):
+    return check_position(Records(path.resolve(), session).rows, session, turn)
+
+
+def check_position(rows, session, turn):
+    """Verify that this save covers a real prefix of this game's decisions."""
+    if any(row["turn"] > turn or (type(row.get("turn_after")) is int and row["turn_after"] > turn)
+           for row in rows):
+        raise SessionError("wrong_game", "决策记录已超过当前回合，拒绝回退")
+    seq = session.get("saved_seq", 0)
+    if (type(seq) is not int or not 0 <= seq <= len(rows)
+            or session.get("saved_hash", "") != (rows[seq-1]["hash"] if seq else "")):
+        raise SessionError("game_fault", "上次保存时的决策记录无法核对")
+    changed = any(row["kind"] == "result" and row.get("dispatched") is True and row["turn"] == turn
+                  for row in rows[seq:])
+    head = dict(seq=len(rows), hash=rows[-1]["hash"] if rows else "")
+    return head, changed, record_check.unresolved(rows)
+
+
+def finish(path, session, result, *, reserved=False):
     """Publish any interrupted append before releasing the lock. Never infer a result."""
     if session.get("turn_records") != 1:
         return
     try:
-        with locked(path, session, closing=True) as log:
+        with (nullcontext(Records(path, session)) if reserved else locked(path, session, closing=True)) as log:
             result["record_seq"] = len(log.rows)
-            pending = sum(r["kind"] == "intent" for r in log.rows) - sum(r["kind"] == "result" for r in log.rows)
+            pending = len(record_check.unresolved(log.rows))
             if pending:
                 result.update(record_error="result_unverified", pending_records=pending)
     except (SessionError, ValueError, KeyError, TypeError, OSError):
@@ -147,6 +172,9 @@ def write_plan(path, session, args):
     if "reason" in args:
         fields["reason"] = _phrase(args["reason"])
     with locked(path, session) as log:
+        _, _, pending = check_position(log.rows, log.session, turn)
+        if pending:
+            raise SessionError("record_error", "存在待核实操作，暂停接收计划", dispatched=False)
         if turn != log.session.get("saved_turn") or turn != log.session.get("turn"):
             raise SessionError("wrong_game", "请核实当前回合及存档", dispatched=False)
         old = log.latest("plan", turn)
@@ -229,8 +257,36 @@ def _evidence(log, source, turn, rid, result):
                         observed_turn=after, effect="unknown")
 
 
+def pending_window(rows, pending, instance):
+    """Follow only proven, same-instance responses from a pending action to the current popup."""
+    if not pending or not all(r.get("requires_response") and r["instance_id"] == instance for r in pending):
+        return None
+    start = pending[-1]
+    window = start.get("dialog_id")
+    intent = None
+    for row in rows[start["seq"]:]:
+        if row["instance_id"] != instance or not window:
+            return None
+        if row["kind"] == "intent":
+            if intent or row["command"] not in ("respond", "close-city", "rates", "produce"):
+                return None
+            if row.get("args", {}).get("dialog_id") != window:
+                return None
+            intent = row["request_id"]
+        elif row["kind"] == "result":
+            if (row["request_id"] != intent or row.get("dispatched") is not True
+                    or row.get("action_applied") is not True or not row.get("requires_response")):
+                return None
+            window = row.get("dialog_id")
+            intent = None
+        elif row["kind"] != "arrival":
+            return None
+    return None if intent else window
+
+
 def act(name, req, dispatch, transact):
     """Entry for an already admitted action, inside the desktop writer guard."""
+    from civ2lib import saves
     try:
         path, session = require_active(os.environ.get("CIV2_EXPECTED_ID"), os.environ.get("CIV2_EXPECTED_INSTANCE"))
     except SessionError as exc:
@@ -248,6 +304,12 @@ def act(name, req, dispatch, transact):
                 return receipts.blocked(name, bad)
             turn = before["turn"]
             session = log.session
+            _, _, pending = check_position(log.rows, session, turn)
+            if pending and not (name in ("respond", "close-city", "rates", "produce")
+                                and (before.get("dialog") or before.get("city_window") or before.get("tax_window"))
+                                and before.get("dialog_id") and pending_window(
+                                    log.rows, pending, session["instance_id"]) == before["dialog_id"]):
+                raise SessionError("record_error", "存在待核实操作，停止派发", dispatched=False)
             if session.get("saved_turn") != turn and (
                     before.get("dialog") or before.get("city_window") or before.get("tax_window")):
                 full = receipts.send(transact, {"op":"snapshot"}, 5)

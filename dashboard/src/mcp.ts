@@ -1,4 +1,5 @@
 import { PlayerScope, playerTools, validatePlayerToken } from "./player.js";
+import { PlayerLifecycle } from "./player-lifecycle.js";
 import { GAME_PROTOCOL } from "./game.js";
 import { library } from "./library.js";
 import { timingSafeEqual, randomUUID } from "node:crypto";
@@ -177,6 +178,19 @@ function toolDoc(name: string, description: string, lease: boolean, properties: 
 export function sessionTools(): McpToolDoc[] {
   return [
     toolDoc("server_info", "发现网关能力和版本。", false, {}, []),
+    toolDoc("lifecycle_control", "仅管理端。status 查看任务；grant 给新任务或已绑定的指定局授予一段新的玩家权限；stop 停止推进；revoke 注销本段。除 status 外均需新的 request_id。", false, {
+      op: { type: "string", enum: ["status", "grant", "stop", "revoke"] },
+      task_id: { type: "string", description: "可信客户端持久保存的任务编号" },
+      id: { type: "string", description: "已绑定对局再次 grant 时必填，首次 grant 不传" },
+      request_id: REQUEST_PROP,
+      token_sha256: { type: "string", description: "grant 时仅传随机玩家令牌的 SHA-256 小写十六进制摘要" },
+      ttl_seconds: { type: "integer", description: "本段授权期限，默认 2700 秒" },
+      turn_limit: { type: "integer", description: "从此回合起仅允许核对与收尾" },
+      action_turn_limit: { type: "integer", description: "从此回合起不可结束回合" },
+      rotate: { type: "boolean", description: "stop 时为 true 表示交接，不退出游戏" },
+      protect: { type: "boolean", description: "grant 时为 true 仅允许核实本局、保全笔记、暂停退出" },
+      generation: { type: "integer", description: "stop/revoke 时核对授权代次，拒绝迟到的旧段请求" },
+    }, ["op", "task_id"]),
     toolDoc("get_context", "读取对局目标、最近存盘状态、攻略、法则、策略与笔记。实时局面另读 state。", false,
       { id: { type: "string" }, compact: { type: "boolean", description: "接续用精简版，省去 brief、guide、rule 长文，保留策略与笔记。" } }, ["id"]),
     ...["guides", "rules", "presets"].flatMap(kind => [
@@ -294,7 +308,7 @@ function leaseOf(args: Record<string, unknown>): string {
   return typeof args.lease === "string" ? args.lease : "";
 }
 
-export function createMcpServer(deps: McpDeps, player?: PlayerScope): McpServer {
+export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?: PlayerLifecycle): McpServer {
   const mcp = new McpServer({ name: "civ2agent", version: "1" });
   const env = (lease?: string) => sessionEnv(deps.gamesDir, lease);
   const session = (args: string[], ms: number, lease?: string, request_id?: unknown) =>
@@ -302,7 +316,8 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope): McpServer 
 
   const mutate = (command: string, args: Record<string, unknown>, run: (owned: string) => Promise<CliResult>) => {
     const lease = leaseOf(args);
-    return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id), args);
+    return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id), args,
+      player?.needsLiveLease(command));
   };
 
   const docs = mcpTools(deps.playTools);
@@ -319,6 +334,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope): McpServer 
   };
 
   on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, tools: [...documented.keys()], ...(player && { access: "player", player_view: 1 }) }));
+  on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });
   on("get_context", async args => {
     const result = await library(deps, "get_context", { id: args.id });
     if (args.compact !== true || result.ok !== true) return result;
@@ -460,7 +476,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope): McpServer 
   return mcp;
 }
 
-type Session = { transport: StreamableHTTPServerTransport; seen: number; player: boolean };
+type Session = { transport: StreamableHTTPServerTransport; seen: number; player?: PlayerScope };
 
 /** A client that leaves without DELETE keeps its session; these bound how many stay. */
 export const MCP_SESSION_LIMIT = 32;
@@ -505,7 +521,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 /** Streamable HTTP at /mcp. One MCP session per client; the game lease is separate. */
 export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandlerLimits = {}) {
   validatePlayerToken(token, limits.playerToken);
-  const scope = limits.playerToken ? new PlayerScope(deps) : undefined;
+  const lifecycle = new PlayerLifecycle(deps, token, limits.playerToken, limits.now);
+  const credential = (auth?: string) => auth?.startsWith("Bearer ") ? auth.slice(7) : "";
+  // Even a stale or unknown player token must never inherit an admin cookie.
+  const isPlayerBearer = (auth?: string) => !!auth && !bearerOk(auth, token);
   const sessions = new Map<string, Session>();
   const maxSessions = limits.maxSessions ?? MCP_SESSION_LIMIT;
   const idleMs = limits.idleMs ?? MCP_SESSION_IDLE_MS;
@@ -530,7 +549,7 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const auth = header(req, "authorization");
-    const player = !!limits.playerToken && bearerOk(auth, limits.playerToken);
+    const player = lifecycle.authenticate(credential(auth));
     if (!player && !bearerOk(auth, token)) {
       res.writeHead(401, {
         "content-type": "application/json; charset=utf-8",
@@ -570,7 +589,7 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
         onsessioninitialized: id => { sessions.set(id, { transport, seen: now(), player }); },
       });
       transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
-      const mcp = createMcpServer(deps, player ? scope : undefined);
+      const mcp = createMcpServer(deps, player, lifecycle);
       await mcp.connect(transport);
       await transport.handleRequest(req, res, body);
       if (!transport.sessionId) await transport.close();
@@ -584,5 +603,5 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
     sessions.clear();
   }
 
-  return { handle, close, sessionCount: () => sessions.size };
+  return { handle, close, sessionCount: () => sessions.size, isPlayerBearer };
 }

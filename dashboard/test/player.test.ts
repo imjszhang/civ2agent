@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { mkdtemp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -65,7 +66,7 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
     assert.equal(info.player_view, 1);
     assert.deepEqual((await player.client.listTools()).tools.map(item => item.name).sort(), info.tools.sort());
     const all = (await owner.call("server_info")).tools;
-    for (const name of ["import_save", "pack_game", "events", "recover_exited", "checkpoint"]) {
+    for (const name of ["lifecycle_control", "import_save", "pack_game", "events", "recover_exited", "checkpoint"]) {
       assert.ok(all.includes(name));
       assert.ok(!info.tools.includes(name));
       assert.equal((await player.client.callTool({ name, arguments: {} })).isError, true);
@@ -98,6 +99,52 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
   } finally {
     await owner.client.close();
     await player.client.close();
+  }
+});
+
+test("admin grants need no static player token and cannot share transports across generations", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ-segment-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { ...opts(dir), playerToken: undefined };
+  await writeFile(options.ctl, 'console.log(JSON.stringify({ok:true,tools:[{ name:"events", kind:"observe", description:"events", input_schema:{} }]}))');
+  const server = await startDashboard(options);
+  t.after(() => server.close());
+  const owner = await connect(server.url, admin);
+  const control = (op: string, token?: string) => owner.call("lifecycle_control", {
+    op, task_id: "match", request_id: randomUUID(),
+    ...(token && { token_sha256: createHash("sha256").update(token).digest("hex") }),
+  });
+  const head = async (token: string) => fetch(server.url + "/mcp", {
+    method: "HEAD", headers: { authorization: "Bearer " + token },
+  });
+  assert.equal((await control("status")).status, "absent");
+  assert.equal((await control("grant", admin)).ok, false);
+  const [one, two] = [randomUUID(), randomUUID()];
+  assert.equal((await control("grant", one)).granted, true);
+  assert.equal((await head(one)).headers.get("x-civ2-access"), "player");
+  const first = await connect(server.url, one);
+  const sid = first.transport.sessionId!;
+  try {
+    assert.equal((await first.call("server_info")).tools.includes("lifecycle_control"), false);
+    assert.equal((await control("revoke")).granted, false);
+    assert.equal((await head(one)).status, 401);
+    assert.equal((await control("grant", one)).ok, false);
+    assert.equal((await control("grant", two)).granted, true);
+    assert.equal((await head(two)).status, 204);
+    const oldConnection = await fetch(server.url + "/mcp", {
+      method: "DELETE", headers: { authorization: "Bearer " + two, "mcp-session-id": sid },
+    });
+    assert.equal(oldConnection.status, 404);
+    for (const token of [one, two, randomUUID()]) {
+      const page = await fetch(server.url + "/tools", {
+        headers: { authorization: "Bearer " + token, cookie: "civ2agent=" + admin },
+      });
+      assert.equal(page.status, 403);
+    }
+    assert.doesNotMatch(await readFile(path.join(dir, ".player-lifecycle.json"), "utf8"), new RegExp(one + "|" + two));
+  } finally {
+    await owner.client.close();
+    await first.client.close();
   }
 });
 

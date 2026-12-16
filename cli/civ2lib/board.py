@@ -10,6 +10,32 @@ def without_lease(value):
     return value
 
 
+def continuation_state(state):
+    """Compare the player board through Civ2's compacting of deleted slots.
+
+    Tables are emitted in slot order. Bind each own entity and all references
+    to its ordinal in that order. Recycled IDs are never interaction handles.
+    The notice is a transient UI message, preserved in the raw pause snapshot.
+    """
+    board = {k: v for k, v in state.items() if k not in ("game_pid", "lease", "background", "notice")}
+    slots = {}
+    for table in ("cities", "units"):
+        rows = state[table]
+        slots[table] = {row["index"]: i for i, row in enumerate(rows)}
+        if (len(slots[table]) != len(rows) or list(slots[table]) != sorted(slots[table])
+                or len({row["id"] for row in rows}) != len(rows)
+                or any(index < 0 for index in slots[table])):
+            raise ValueError("invalid player slots")
+        board[table] = [{k: v for k, v in row.items() if k not in ("index", "id")} for row in rows]
+    for unit in board["units"]:
+        if unit.get("home") is not None:
+            unit["home"] = slots["cities"][unit["home"]]
+    # move_unit is the movement-point divisor, not a reference to an entity.
+    if state["active_unit"] != -1:
+        board["active_unit"] = slots["units"][state["active_unit"]]
+    return board
+
+
 # A marker on the envelope cannot vouch for an arbitrary object nested under
 # e.g. a city name. Keep the wire contract closed at every level. A version
 # bump must explicitly opt new fields in before they can enter a replay.

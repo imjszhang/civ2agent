@@ -93,6 +93,7 @@ def unpack(raw):
                     "brief.md",
                     "saves",
                     "snapshots",
+                    "pauses",
                     "agent",
                     "runs",
                 )
@@ -154,6 +155,59 @@ def snapshot(files, turn):
     return board
 
 
+def pause_snapshot(files, name):
+    require(re.fullmatch(r"pauses/[0-9a-f]{32}\.json\.gz", name), "invalid pause path")
+    with gzip.GzipFile(fileobj=io.BytesIO(files[name])) as stream:
+        data = stream.read(16 * 1024**2 + 1)
+        require(len(data) <= 16 * 1024**2, "pause too large")
+    board = json.loads(data, object_pairs_hook=record_check.archive_object)
+    require(complete_snapshot(board), "incomplete pause")
+    return board
+
+
+def _check_pauses(files, session, decisions):
+    receipts = session.get("save_receipts", {})
+    snapshots = {}
+    for path in files:
+        if path.startswith("saves/P"):
+            name, data = path[6:], files[path]
+            require(re.fullmatch(r"P\d{4}(?:-[0-9a-f]{8})?\.SAV", name)
+                    and 1 <= int(name[1:5]) <= session["turn"] and data
+                    and receipts.get(name) == dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()),
+                    "unverified historical pause")
+        if path.startswith("pauses/"):
+            snapshots[path] = pause_snapshot(files, path)["turn"]
+            require(1 <= snapshots[path] <= session["turn"], "future pause")
+    require(all("saves/" + name in files for name in receipts if name.startswith("P")), "missing pause save")
+    if "lifecycle" not in session and "pause" not in session:
+        return
+    require(type(session.get("lifecycle")) is int and session["lifecycle"] == 1, "unknown lifecycle")
+    rows = record_check.ordered_rows(files, session["id"])
+    if "saved_seq" in session or "saved_hash" in session:
+        saved = session.get("saved_seq")
+        require(type(saved) is int and 0 <= saved <= len(rows)
+                and session.get("saved_hash") == (rows[saved-1]["hash"] if saved else ""),
+                "wrong save decision")
+    point = session.get("pause")
+    if "pause" not in session and session["status"] != "paused":
+        return  # First run, before the first verified pause.
+    require(isinstance(point, dict), "missing pause receipt")
+    seq, turn, name = point["seq"], point["turn"], point["snapshot"]
+    require(type(seq) is int and 0 <= seq <= decisions["seq"] and type(turn) is int
+            and point["save"] in receipts and point["save"][1:5] == f"{turn:04}"
+            and snapshots.get(name) == turn and hashlib.sha256(files[name]).hexdigest() == point["sha256"],
+            "wrong pause evidence")
+    anchor = rows[seq-1]["hash"] if seq else ""
+    require(point["hash"] == anchor, "wrong pause decision")
+    if session["status"] == "paused":
+        require(point["save"] == session["latest_save"] and turn == session["turn"]
+                and point["instance_id"] == session["instance_id"]
+                and seq == decisions["seq"] and not record_check.unresolved(rows), "stale pause")
+        if "saved_seq" in session:
+            require(not any(row["kind"] == "result" and row.get("dispatched") and row["turn"] == turn
+                            for row in rows[session["saved_seq"]:]), "unsaved actions")
+
+
 def inspect(files, gid, title):
     return _inspect(files, gid, title)[0]
 
@@ -213,6 +267,8 @@ def _inspect(files, gid, title):
         elif "player_view" in board:
             require(player_snapshot(board), "invalid player snapshot")
     decisions = record_check.validate(files, gid)
+    if recorded:
+        _check_pauses(files, session, decisions)
     require(recorded or not decisions["seq"], "unversioned decisions")
     decisions["format"] = "v1" if recorded else "legacy"
     return session, decisions
@@ -247,7 +303,7 @@ def sync(
         for n, b in old.items():
             if re.fullmatch(r"saves/[TP][0-9]+(?:-[0-9a-f]{8})?\.SAV", n):
                 require(files.setdefault(n, b) == b, "historical save conflict")
-            elif n.startswith("snapshots/"):
+            elif n.startswith(("snapshots/", "pauses/")):
                 require(files.setdefault(n, b) == b, "historical snapshot conflict")
             elif n.startswith(record_check.PREFIX) and n.endswith(".jsonl"):
                 # A consistent new chain alone cannot rule out replacement of a
@@ -256,6 +312,8 @@ def sync(
         s, decisions = _inspect(files, gid, title)
         if prev and prev["decisions"]["format"] == "v1":
             require(decisions["format"] == "v1", "decision format downgrade")
+            if "lifecycle" in json.loads(old["session.json"]):
+                require(s.get("lifecycle") == 1, "lifecycle downgrade")
         require(s["turn"] >= minimum, "behind checkpoint")
         if validate:
             validate(s, files)

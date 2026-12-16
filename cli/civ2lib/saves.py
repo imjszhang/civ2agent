@@ -7,7 +7,8 @@ import hashlib
 import struct
 import uuid
 
-from civ2lib.board import complete_snapshot
+from civ2lib import turn_records
+from civ2lib.board import complete_snapshot, continuation_state, without_lease
 from civ2lib.dialogs import current_dialog, game_pid, load_game, save_game
 from civ2lib.pipe import transact
 from civ2lib.registry import IDENTITY_KEYS, identity_of, same_identity
@@ -59,10 +60,66 @@ def latest_file(path, session):
 
 def progress(state):
     # Ignore only transient entity IDs that the game regenerates on reload.
-    board = {k: state.get(k) for k in ("turn", "year", "human", "difficulty", "civ", "diplomacy", "tiles")}
+    board = {k: state.get(k) for k in ("turn", "year", "human", "difficulty", "civ", "diplomacy", "tiles",
+                                       "active_unit", "move_unit")}
     for k in ("cities", "units", "foreign_cities", "foreign_units"):
         board[k] = [{key: value for key, value in row.items() if key != "id"} for row in state.get(k, [])]
     return hashlib.sha256(json.dumps(board, sort_keys=True).encode()).hexdigest()
+
+
+def save_pause(path, session, state, head):
+    """Keep pause evidence separate from the immutable first board of the turn."""
+    path = path.resolve()
+    folder = path / "pauses"
+    folder.mkdir(exist_ok=True)
+    if folder.resolve() != folder:
+        raise SessionError("game_fault", "暂停目录不符")
+    target = folder / (uuid.uuid4().hex + ".json.gz")
+    data = gzip.compress(json.dumps(without_lease(state), ensure_ascii=False, separators=(",", ":")).encode(),
+                         compresslevel=3)
+    with target.open("xb") as stream:
+        stream.write(data)
+    if target.read_bytes() != data:
+        raise SessionError("game_fault", "暂停现场写入后核对失败")
+    return dict(save=session["latest_save"], turn=state["turn"], instance_id=session["instance_id"], **head,
+                snapshot=target.relative_to(path).as_posix(), sha256=hashlib.sha256(data).hexdigest())
+
+
+def paused_board(path, session):
+    """Check the exact native file, last decision and player evidence before starting a new instance."""
+    latest = latest_file(path, session)
+    if "pause" not in session and session.get("lifecycle") != 1:
+        return None  # Legacy games and imports lack a pause receipt.
+    pause = session.get("pause")
+    turn = session.get("saved_turn")
+    try:
+        if (not isinstance(pause, dict) or pause["save"] != latest.name or pause["turn"] != turn
+                or pause["instance_id"] != session["instance_id"] or turn != session["turn"]
+                or session.get("turn_records") != 1 or "saved_seq" not in session or "saved_hash" not in session
+                or not session.get("saves") or session["saves"][-1] != latest.name
+                or not session.get("save_receipts", {}).get(latest.name)
+                or not re.fullmatch(r"pauses/[a-f0-9]{32}\.json\.gz", pause["snapshot"])):
+            raise ValueError("wrong pause receipt")
+        _check_history(path, session, turn)
+        original = f"T{turn:04d}.SAV"
+        validate_native(path / "saves" / original, turn, session["save_receipts"][original])
+        head, changed, pending = turn_records.position(path, session, turn)
+        if pending or changed or head != {"seq": pause["seq"], "hash": pause["hash"]}:
+            raise ValueError("wrong decision position")
+        target = path.resolve() / pause["snapshot"]
+        if target.resolve() != target or not target.is_file():
+            raise ValueError("invalid pause snapshot path")
+        data = target.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pause["sha256"]:
+            raise ValueError("pause snapshot changed")
+        state = json.loads(gzip.decompress(data))
+        if (not complete_snapshot(state) or state["turn"] != turn or state != without_lease(state)
+                or progress(state) != session["saved_progress"]):
+            raise ValueError("wrong pause board")
+        check_same_game(session, state)
+        return continuation_state(state)
+    except (OSError, KeyError, TypeError, EOFError, ValueError) as exc:
+        raise SessionError("game_fault", "暂停现场、最新档与决策位置无法核实，未尝试其他文件") from exc
 
 
 def mge_layout(file):
@@ -155,22 +212,40 @@ def ended_error(session):
 
 
 def note_game_over(path, session, status):
-    """A started match whose own game process left it (the main menu after the
-    civilization is destroyed) is over, and is marked ended. A restarted game
-    is not: its process differs, and resume reads the match back. Returns the
-    end record, or None."""
-    if not status.get("ok") or status.get("in_game") is not False or not started(session):
+    """A menu, process exit, or a message about another civ does not establish an outcome."""
+    if not status.get("ok") or not started(session):
         return None
     if session.get("status") == "ended":
         return session.get("end")
     pid = session.get("game_pid")
-    if not pid or game_pid() != pid:
+    if not pid or status.get("game_pid") != pid or game_pid() != pid:
         return None
-    end = {"time": now(), "turn": session.get("turn"), "year": session.get("year"),
-           "reason": "游戏离开了这一局，回到了主菜单（多半是文明已被消灭）"}
-    session.update(status="ended", end=end, updated=now())
-    save(path, session)
-    return end
+    dialog = (current_dialog() or {}) if status.get("dialog_open") else {}
+    title = (dialog.get("title") or "").strip().casefold()
+    text = (dialog.get("text") or "").strip()
+    outcome = None
+    if title in ("游戏结束", "game over", "胜利", "victory", "失败", "defeat"):
+        if re.fullmatch(r"(?:(?:你|您)(?:已|已经)?(?:取得了胜利|赢得了胜利|赢得了游戏|获得了胜利|获胜了)|you (?:have )?won(?: the game)?)[！!。.]*", text, re.I):
+            outcome = "victory"
+        elif re.fullmatch(r"(?:(?:你|您)(?:的文明已被消灭|被击败了|战败了|输掉了游戏)|you (?:have (?:been defeated|lost)|lost)(?: the game)?)[！!。.]*", text, re.I):
+            outcome = "defeat"
+    if outcome:
+        if status.get("in_game"):
+            state = transact({"op": "snapshot"}, connect_s=5)
+            if not state or not state.get("ok") or state.get("game_pid") != pid or not state.get("in_game"):
+                return None
+            check_same_game(session, state)
+            if state.get("dialog_id") != dialog.get("dialog_id"):
+                return None
+        end = {"time": now(), "turn": session.get("turn"), "year": session.get("year"),
+               "reason": text, "title": dialog["title"], "outcome": outcome}
+        session.update(status="ended", end=end, outcome=outcome, updated=now())
+        save(path, session)
+        return end
+    if status.get("in_game") is False and session["status"] == "active":
+        session.update(status="interrupted", progress_gap=True, interruption="menu", updated=now())
+        save(path, session)
+    return None
 
 
 def check_same_game(session, state):
@@ -196,7 +271,7 @@ def save_snapshot(path, state):
     compressed = plain.with_suffix(".json.gz")
     if plain.exists() or compressed.exists():
         return
-    board = {k: v for k, v in state.items() if k != "lease"}
+    board = without_lease(state)
     if turn == 1 or turn % SNAPSHOT_EVERY == 0:
         write_json(plain, board)
     else:
@@ -298,18 +373,19 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
     """Save this turn into saves/ through the game's menu, one line in
     turns.jsonl, a visible snapshot every turn. The first time, the save is also
     loaded back: the game then writes its own autosaves into saves/ too.
-    Refused when the game holds another match or an earlier turn; a match its
-    own game process left is marked ended."""
+    Refused when the game holds another match or an earlier turn."""
     if path is None:
         path, session = require_active()
     if session.get("status") == "ended":
         raise ended_error(session)
+    if session.get("status") != "active":
+        raise SessionError("wrong_game", "对局进度待核实，不能存盘")
     status = transact({"op": "hello"}, connect_s=5)
     if not status.get("ok"):
         raise SessionError(status.get("error", "not_connected"), status.get("reason", "连不上游戏"), status=status)
+    if (not status.get("in_game") or status.get("dialog_open")) and note_game_over(path, session, status):
+        raise ended_error(session)
     if not status.get("in_game"):
-        if note_game_over(path, session, status):
-            raise ended_error(session)
         raise SessionError("not_in_game", "游戏不在对局中", status=status)
     if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
         raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
@@ -322,8 +398,12 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         require_active(session["id"], session["instance_id"])
 
     guard()
+    head, changed = None, False
     if session.get("turn_records") == 1:
         _check_history(path, session, turn)
+        head, changed, pending = turn_records.position(path, session, turn)
+        if pending:
+            raise SessionError("record_error", "操作结果未核实，保留现场", pending_records=len(pending))
     result = {"ok": True, "turn": turn, "year": state.get("year"), "strategy": archive_strategy(path),
               "id": session["id"], "instance_id": session["instance_id"], "game_pid": pid}
     if not session.get("redirected"):
@@ -361,14 +441,18 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         receipts[target.name] = validate_native(target, turn, receipts.get(target.name))
         if turn == session.get("turn") and session.get("latest_save"):
             target = latest_file(path, session)
-        if pause and session.get("saved_progress") != stamp:
+        if pause and (changed or session.get("saved_progress") != stamp):
             target = path / "saves" / f"P{turn:04d}.SAV"
-            if target.exists():
+            if target.exists() or target.name in receipts:
                 target = target.with_name(f"P{turn:04d}-{uuid.uuid4().hex[:8]}.SAV")
+                if target.exists() or target.name in receipts:
+                    raise SessionError("game_fault", "暂停档同名冲突，未覆盖")
     if not target.exists():
         receipts[target.name] = write_save(target, turn, guard, session.get("save_layout"))
         session.setdefault("saves", []).append(target.name)
         session["saved_progress"] = stamp
+        if head is not None:
+            session.update(saved_seq=head["seq"], saved_hash=head["hash"])
         result["saved"] = target.name
     guard()
     turns = path / "turns.jsonl"
@@ -380,6 +464,10 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         receipts.pop(name, None)
     session.update(turn=turn, year=state.get("year"), saved_turn=turn, saved_year=state.get("year"),
                    latest_save=target.name, updated=now())
+    if pause and head is not None:
+        session["pause"] = save_pause(path, session, state, head)
+        session["lifecycle"] = 1
+        result.update(record_seq=head["seq"], pause_verified=True)
     result.update(latest_save=target.name, verified=True)
     save(path, session)
     return result

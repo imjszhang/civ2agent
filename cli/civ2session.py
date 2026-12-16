@@ -35,7 +35,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from civ2lib.board import without_lease
+from civ2lib.board import complete_snapshot, continuation_state, without_lease
 from civ2lib import turn_records
 from civ2lib.config import active_session, games_dir
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
@@ -46,7 +46,9 @@ from civ2lib.registry import (
     place_guide, place_rules, read_spec, rule_record, rule_state, same_identity, use_rule, write_brief,
     write_rule_text,
 )
-from civ2lib.saves import archive_strategy, auto_checkpoint, check_same_game, checkpoint, latest_file, note_game_over, prune
+from civ2lib.saves import (
+    archive_strategy, auto_checkpoint, check_same_game, checkpoint, latest_file, note_game_over, paused_board, prune,
+)
 from civ2lib.preservation import backup, reconcile, verify_backup
 from civ2lib.screen import (
     NOTES_SEED, city_names, diplomacy_text, government_text, live_screen, rate_text,
@@ -79,7 +81,7 @@ def cmd_new(args):
     session = {"id": sid, "title": title, "created": now(), "updated": now(), "status": "setup",
                "request": args.request, "spec": spec, "setup": [], "identity": None, "prefix": None,
                "redirected": False, "saves": [], "turn": None, "year": None, "latest_save": None,
-               "segments": 0, "exe_hash": None, "guide": guide, "rule": rule, "turn_records": 1}
+               "segments": 0, "exe_hash": None, "guide": guide, "rule": rule, "turn_records": 1, "lifecycle": 1}
     save(path, session)
     write_brief(path, session)
     place_guide(path / "agent", session)
@@ -252,6 +254,8 @@ def cmd_resume(args):
     if session["status"] == "ended":
         reason = (session.get("end") or {}).get("reason")
         raise SessionError("illegal", "这局已经结束" + (f"：{reason}" if reason else ""))
+    if session.get("progress_gap") or session["status"] not in ("active", "paused"):
+        raise SessionError("illegal", "对局进度待核实，不能自动接续", progress_gap=True)
     active = live_lock()
     if active and Path(active["dir"]).resolve() != path:
         raise SessionError("illegal", f"游戏局 {active.get('id')} 还在进行，先 close")
@@ -259,13 +263,16 @@ def cmd_resume(args):
     attached = bool(status.get("ok") and status.get("in_game"))
     if attached and (not active or not session.get("identity") or not same_game(session)):
         raise SessionError("illegal", "无法确认当前游戏归属，先保存并离开那一局")
+    expected_board = None
     if active:
         locked_session(active, path)
-        if not attached:
+        if not attached or session["status"] != "active":
             raise SessionError("illegal", "仍有活动锁，先核实并收尾，不能直接重载")
         bind_process(session, status)
     else:
-        latest_file(path, session)
+        if session.get("turn_records") == 1 and session["status"] != "paused":
+            raise SessionError("illegal", "活动局缺少对应的锁，不能回退到存档")
+        expected_board = paused_board(path, session)
         if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
             raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
     if args.guide:
@@ -278,7 +285,7 @@ def cmd_resume(args):
         session = load(path)
     files = None if active else begin_instance(path, session)
     with report_active_on_error(path, session):
-        session.update(status="active", updated=now())
+        session.update(status="resuming" if expected_board is not None else "active", updated=now())
         save(path, session)
         loaded = None
         if not attached:
@@ -303,12 +310,31 @@ def cmd_resume(args):
         check_same_game(session, state)
         if loaded and session.get("turn") is not None and session["turn"] != turn:
             raise SessionError("wrong_game", "重载回合与存档不符")
+        if session.get("turn_records") == 1:
+            head, _, pending = turn_records.position(path, session, turn)
+            if pending:
+                raise SessionError("record_error", "操作未核实，禁止重新接手", pending_records=len(pending))
+        if expected_board is not None:
+            latest_file(path, session)
+            try:
+                matches = (complete_snapshot(state) and continuation_state(state) == expected_board
+                           and head == {k: session["pause"][k] for k in ("seq", "hash")})
+            except (ValueError, KeyError, TypeError):
+                matches = False
+            if not matches:
+                raise SessionError("wrong_game", "重读局面与暂停时不一致，保留现场，停止派发", pause_verified=False)
+            session.update(status="active", updated=now())
+            save(path, session)
         if attached and session.get("latest_save"):
             session.setdefault("saved_turn", session.get("turn"))
             session.setdefault("saved_year", session.get("year"))
         result = {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
                   "game_pid": session["game_pid"], "instance_id": session["instance_id"],
                   "player_view": state.get("player_view"), "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
+        if session.get("turn_records") == 1:
+            result["record_seq"] = head["seq"]
+        if expected_board is not None:
+            result.update(pause_verified=True, latest_save=session["latest_save"])
         receipt = auto_checkpoint(path, session, state)
         if receipt:
             # Until a blocked turn is saved, leave the durable turn pointing
@@ -324,6 +350,9 @@ def cmd_checkpoint(args):
     path, session = require_active(args.expected_id, args.expected_instance)
     if session.get("game_pid"):
         os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
+    if session.get("turn_records") == 1:
+        with turn_records.reserve(path, session) as current:
+            return dict(checkpoint(path, current, expected_turn=args.expected_turn), dir=str(path))
     return dict(checkpoint(path, session, expected_turn=args.expected_turn), dir=str(path))
 
 
@@ -368,6 +397,7 @@ def close_locked(args, path, active, session, result):
         raise SessionError("illegal", "进程已退出，无法保留运行，请单独核对并恢复文件")
     if recover and running:
         raise SessionError("illegal", "游戏仍在运行，不恢复文件")
+    interrupted = "process_exited"
     if running:
         status = transact({"op": "hello"}, connect_s=3)
         if not status.get("ok") or not isinstance(status.get("in_game"), bool):
@@ -385,25 +415,45 @@ def close_locked(args, path, active, session, result):
                 raise SessionError("wrong_game", "现场回合与预期不符，停止收尾")
         elif args.expected_turn is not None:
             raise SessionError("wrong_game", "未在预期回合中，停止收尾")
+        else:
+            interrupted = "menu"
         verify_backup(path, session)
-        if status["in_game"]:
+        if status.get("dialog_open"):
+            note_game_over(path, session, status)
+        if status["in_game"] and session["status"] != "ended":
             guard()
-            dismissed = []
-            after_start(dismissed, settle_s=10)
-            if dismissed:
-                result["dismissed"] = dismissed
+            if session["status"] != "active":
+                raise SessionError("wrong_game", "进度尚未确认，保留现场")
+            if session.get("turn_records") == 1:
+                _, _, pending = turn_records.position(path, session, state["turn"])
+                if pending:
+                    raise SessionError("record_error", "操作未核实，保留现场", pending_records=len(pending))
+            else:
+                # Managed games must answer prompts explicitly via a recorded action.
+                dismissed = []
+                after_start(dismissed, settle_s=10)
+                if dismissed:
+                    result["dismissed"] = dismissed
             guard()
             receipt = checkpoint(path, session, pause=True, expected_turn=state["turn"])
             if not receipt.get("verified"):
                 raise SessionError("game_fault", "尚未确认暂停存盘")
             result.update(checkpoint=receipt, saved=True, latest_save=receipt["latest_save"], turn=receipt["turn"])
+            if session.get("turn_records") == 1:
+                paused_board(path, session)
+                result.update(pause_verified=True, record_seq=session["pause"]["seq"])
         if args.keep_running:
             # The installation still belongs to this live game, including its DAT backups.
             guard()
-            turn_records.finish(path, session, result)
+            turn_records.finish(path, session, result, reserved=True)
             result.update(ok=True, active=True)
             return result
         guard()
+        if result.get("pause_verified"):
+            # A crash between process exit and restoring the install may be
+            # recovered only against this exact pause, never an older receipt.
+            session.update(status="closing", updated=now())
+            save(path, session)
         result["quit"] = quit_game(exit_program=True)
         if not result["quit"].get("ok") and game_running() is not False:
             raise SessionError("illegal", "游戏没有退出，保留备份和锁")
@@ -416,12 +466,29 @@ def close_locked(args, path, active, session, result):
 
     exited_guard()
     result["exited"] = True
+    completed = session["status"] == "paused" and session.get("restored_instance") == active["instance_id"]
+    if (session["status"] == "closing" or completed) and session.get("turn_records") == 1:
+        try:
+            paused_board(path, session)
+            result.update(saved=True, pause_verified=True, record_seq=session["pause"]["seq"])
+        except SessionError:
+            if not recover:
+                raise
+            result.update(saved=False, record_error="pause_unverified")
     if session.get("latest_save"):
-        latest_file(path, session)
-        result["latest_save"] = session["latest_save"]
+        try:
+            latest_file(path, session)
+            result["latest_save"] = session["latest_save"]
+        except SessionError:
+            if not recover:
+                raise
+            result.update(saved=False, record_error="save_unverified")
         # Attaching can observe a turn past the last completed save. A crashed game
         # may only promise that verified file, never the last in-memory observation.
-        if session.get("saved_turn") is not None:
+        if result["latest_save"] and session.get("saved_turn") is not None:
+            if session["turn"] != session["saved_turn"]:
+                session["observed_turn"] = session["turn"]
+                result["observed_turn"] = session["turn"]
             session.update(turn=session["saved_turn"], year=session.get("saved_year"))
             result["turn"] = session["turn"]
     result["files"] = reconcile(path, session, restore_dat=True, guard=exited_guard)
@@ -429,9 +496,16 @@ def close_locked(args, path, active, session, result):
         raise SessionError("game_fault", "未确认文件恢复完成")
     result["restored"] = True
     exited_guard()
-    turn_records.finish(path, session, result)
+    turn_records.finish(path, session, result, reserved=True)
     got_going = session["status"] not in ("setup", "starting", "failed")
     final = "ended" if session["status"] == "ended" else args.status if got_going else "failed"
+    if got_going and session["status"] != "ended" and (not result["saved"] or result.get("record_error")):
+        final = "interrupted"
+        reason = result.get("record_error") or session.get("interruption") or interrupted
+        session.update(progress_gap=True, interruption=reason)
+        result.update(progress_gap=True, interruption=reason)
+    if session.get("outcome"):
+        result["outcome"] = session["outcome"]
     session.update(status=final, closed=now(), updated=now(), restored_instance=active["instance_id"])
     save(path, session)
     exited_guard()
@@ -448,8 +522,14 @@ def cmd_close(args):
             if path.parent == games_dir().resolve() and path.name == args.expected_id and (path / "session.json").is_file():
                 session = load(path)
                 if args.expected_instance and session.get("restored_instance") == session.get("instance_id") == args.expected_instance:
+                    latest = session.get("latest_save")
+                    if latest and session.get("interruption") == "save_unverified":
+                        latest = None
+                    elif latest:
+                        latest_file(path, session)
                     return dict(ok=True, id=args.expected_id, instance_id=args.expected_instance, already_recovered=True,
-                                saved=False, exited=True, restored=True, unlocked=True, latest_save=session.get("latest_save"))
+                                saved=False, exited=True, restored=True, unlocked=True, latest_save=latest,
+                                status=session["status"], progress_gap=bool(session.get("progress_gap")))
         raise SessionError("illegal", "没有进行中的游戏局")
     path = Path(active["dir"]).resolve()
     if args.expected_dir is not None and path != Path(args.expected_dir).resolve():
@@ -461,6 +541,9 @@ def cmd_close(args):
                   turn=session.get("turn"), dir=str(path), saved=False, exited=False, restored=False,
                   unlocked=False, latest_save=None)
     try:
+        if session.get("turn_records") == 1:
+            with turn_records.reserve(path, session, closing=True) as current:
+                return close_locked(args, path, active, current, result)
         return close_locked(args, path, active, session, result)
     except SessionError as exc:
         exc.response.update(result)

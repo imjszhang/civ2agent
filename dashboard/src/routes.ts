@@ -8,7 +8,7 @@ import { runCli } from "./cli.js";
 import { FILE_TYPES, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
 import { inspectGame } from "./recovery.js";
 import { Gate, runMutation, validRequestId } from "./gate.js";
-import { bearerOk, LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
+import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
 import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
@@ -26,7 +26,10 @@ export type RouteDeps = {
   playTools: CtlTool[];
   gate: Gate;
   desktop: Desktop;
-  mcp: { handle: (req: IncomingMessage, res: ServerResponse) => Promise<void> };
+  mcp: {
+    handle: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+    isPlayerBearer: (auth: string | undefined) => boolean;
+  };
   snapshot: Snapshot;
   clients: Set<ServerResponse>;
   send: (res: ServerResponse, event: string, data: unknown) => void;
@@ -409,8 +412,7 @@ export function createRouter(deps: RouteDeps) {
     }
     const url = new URL(req.url ?? "/", `http://${options.host}`);
     // Player credentials cannot inherit a page cookie or reach raw exports.
-    if (url.pathname !== "/mcp" && options.playerToken &&
-        bearerOk(header(req, "authorization"), options.playerToken)) {
+    if (url.pathname !== "/mcp" && deps.mcp.isPlayerBearer(header(req, "authorization"))) {
       sendJson(res, 403, { ok: false, error: "forbidden" });
       return;
     }

@@ -61,7 +61,7 @@ def recording_board(turn):
     return dict(
         ok=True, in_game=True, turn=turn, year=turn * 10 - 4000, human=1, difficulty=5,
         game_pid=4242, human_turn=True, desktop_paused=False, background=True,
-        active_unit=1, move_unit=1, dialog=None, dialog_id=None, city_window=None, tax_window=None, notice=None,
+        active_unit=-1, move_unit=3, dialog=None, dialog_id=None, city_window=None, tax_window=None, notice=None,
         cities=[], units=[], foreign_units=[], foreign_cities=[], diplomacy=[], tiles=[dict(x=0, y=0, t=1, f=0)],
         civ=dict(name="罗马人", leader="凯撒", title="国王", gold=10, tax_rate=4, science_rate=6, lux_rate=0,
                  government=1, research=0, research_name="字母", beakers=0, research_cost=10, future_techs=0, techs=[]),
@@ -1122,13 +1122,20 @@ class MatchIdentity(unittest.TestCase):
             code, out = run(self.expected("recover-exited"))
         self.assertEqual((code, out["saved"], out["turn"], out["latest_save"]), (0, False, 222, "T0222.SAV"))
         self.assertEqual(self.saved()["turn"], 222)
+        self.assertEqual((out["status"], out["progress_gap"]), ("interrupted", True))
+        self.assertEqual(self.saved()["interruption"], "process_exited")
+        self.assertEqual(run(["resume", str(self.folder)])[1]["error"], "illegal")
+        self.assertTrue(run(self.expected("recover-exited"))[1]["progress_gap"])
 
-    def test_the_game_leaving_the_match_ends_it(self):
-        with self.game({"ok": True, "in_game": False}):
+    def test_explicit_player_defeat_ends_the_match(self):
+        evidence = dict(title="游戏结束", text="你的文明已被消灭！")
+        with self.game({"ok": True, "in_game": False, "dialog_open": True}), \
+                mock.patch.object(matchsaves, "current_dialog", return_value=evidence):
             code, out = run(["checkpoint"])
         self.assertEqual((code, out["error"]), (1, "game_over"))
         saved = self.saved()
         self.assertEqual((saved["status"], saved["end"]["turn"]), ("ended", 222))
+        self.assertEqual(saved["outcome"], "defeat")
         with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
             code, out = run(["checkpoint"])
         self.assertEqual(out["error"], "game_over")
@@ -1139,7 +1146,21 @@ class MatchIdentity(unittest.TestCase):
         self.assertIsNone(matchconfig.active_session())
         code, out = run(["resume", str(self.folder)])
         self.assertEqual(out["error"], "illegal")
-        self.assertIn("回到了主菜单", out["reason"])
+        self.assertIn(evidence["text"], out["reason"])
+
+    def test_explicit_victory_in_context(self):
+        with self.game({"ok": True, "in_game": False, "dialog_open": True}), \
+                mock.patch.object(matchsaves, "current_dialog", return_value=dict(title="胜利", text="你获得了胜利！")):
+            code, out = run(["context", str(self.folder), "--goal", "接着玩"])
+        self.assertEqual((code, out["status"], self.saved()["outcome"]), (0, "ended", "victory"))
+        self.assertIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
+
+    def test_a_message_about_another_civ_does_not_end_the_game(self):
+        with self.game({"ok": True, "in_game": True, "dialog_open": True}), \
+                mock.patch.object(matchsaves, "current_dialog", return_value=dict(title="游戏结束", text="埃及人已被消灭！")):
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"]), (1, "modal_open"))
+        self.assertEqual(self.saved()["status"], "active")
 
     def test_a_restarted_game_does_not_end_the_match(self):
         with self.game({"ok": True, "in_game": False}, pid=5150):
@@ -1153,11 +1174,16 @@ class MatchIdentity(unittest.TestCase):
             code, out = run(["checkpoint"])
         self.assertEqual(out["error"], "not_in_game")
 
-    def test_context_ends_a_match_its_game_left(self):
+    def test_menu_without_player_outcome_stops_play_without_calling_it_a_defeat(self):
         with self.game({"ok": True, "in_game": False}):
             code, out = run(["context", str(self.folder), "--goal", "接着玩"])
-        self.assertEqual((code, out["status"]), (0, "ended"))
-        self.assertIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
+        self.assertEqual((code, out["status"]), (0, "interrupted"))
+        self.assertNotIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
+        self.assertNotIn("outcome", self.saved())
+        self.assertEqual(self.saved()["interruption"], "menu")
+        self.assertTrue(self.saved()["progress_gap"])
+        self.assertEqual(run(["checkpoint"])[1]["error"], "wrong_game")
+        self.assertEqual(run(["resume", str(self.folder)])[1]["error"], "illegal")
 
 
 if __name__ == "__main__":

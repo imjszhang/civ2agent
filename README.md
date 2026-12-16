@@ -148,7 +148,9 @@ python cli\civ2session.py list
 
 `new --spec` backs up the user's `.SAV` files, `CIV2.DAT`, and `HALLFAME.DAT`, starts the game, and answers the opening dialogs. The first dialog that is a real choice (usually research) is left for the player. `new --request` only creates the folder; the next step is to write `spec.json` and run `setup`.
 
-New managed games run `checkpoint` automatically at the first playable point of each turn, after mandatory dialogs. Older games still use explicit checkpoints. It saves `saves/T0042.SAV` through the game menu, appends `turns.jsonl`, and records the visible board in `snapshots/` each turn. The same turn saved again is a no-op. The first checkpoint also saves `saves/start.SAV` and reloads it, so later autosaves land in `saves/` instead of the install directory. On `close`, `CIV2.DAT` and `HALLFAME.DAT` are put back, so the agent's match does not change the user's preferences or hall of fame.
+New managed games run `checkpoint` automatically at the first playable point of each turn, after mandatory dialogs. Older games still use explicit checkpoints. It saves `saves/T0042.SAV` through the game menu, appends `turns.jsonl`, and records the visible board in `snapshots/` each turn. A second checkpoint preserves the first save and snapshot. The first checkpoint also saves `saves/start.SAV` and reloads it, so later autosaves land in `saves/` instead of the install directory. On `close`, `CIV2.DAT` and `HALLFAME.DAT` are put back, so the agent's match does not change the user's preferences or hall of fame.
+
+Pausing after a same-turn dispatch can create `P0042.SAV` even if the visible board looks unchanged. Further changes get a unique suffix. Resume checks the exact `latest_save`, the decision history and the player board. Missing or corrupt evidence stops play without loading an older save.
 
 Only one match is active (`~/.civ2agent/games/.active`). `new`, `setup`, and `resume` refuse while another match holds the lock.
 
@@ -177,13 +179,14 @@ Inside a match folder:
 | `agent/strategy/T####.md` | Latest structured plan for that turn. Legacy games retain their original behavior. |
 | `agent/decisions/T####.jsonl` | Ordered plans, revisions, actions, outcomes and turn transitions. Only full private packs include these files. |
 | `snapshots/` | Visible state, excluding the lease. Turn 1 and every tenth turn use `T####.json`. Other turns use `T####.json.gz`. |
+| `pauses/` | Private player snapshots at pause time. `session.json` links the latest pause to the save, instance, snapshot hash and decision position. |
 | `saves/` | Only `.SAV` files. The game treats a save's directory as a scenario folder when `GAME.TXT` is present, so nothing else goes here. |
 | `turns.jsonl`, `log.jsonl`, `runs.jsonl` | One turn, every command, every agent stretch. |
 | `backup/` | The user's files from before the match, with SHA-256 hashes. |
 
 ## Portable skill and user data
 
-Copy the entire [skills/civ2agent](skills/civ2agent) directory into your agent's skill search path, for example `.agents/skills/civ2agent` in a Codex project. Use the host's Streamable HTTP `/mcp` endpoint and a dedicated `DASHBOARD_PLAYER_TOKEN` for an external agent. The trusted launcher must [check the role](#choose-the-right-credential) before connecting the model. Never give the model `DASHBOARD_TOKEN`, a browser login or host file access. No checkout is needed on the client.
+Copy the entire [skills/civ2agent](skills/civ2agent) directory into your agent's skill search path, for example `.agents/skills/civ2agent` in a Codex project. Use the host's Streamable HTTP `/mcp` endpoint and a dedicated static or short-lived player credential for an external agent. The trusted launcher must [check the role](#choose-the-right-credential) before connecting the model. Never give the model `DASHBOARD_TOKEN`, a browser login or host file access. No checkout is needed on the client.
 
 Data defaults to `%USERPROFILE%/.civ2agent`. Set an absolute `CIV2AGENT_HOME` to move it. Environment variables take priority, followed by the repository .env and the user data .env. To upgrade, close active games, stop the server and run `python cli/civ2library.py migrate` in the old checkout. This copies old games and user guides and rules without replacing existing destinations. The former runner and model configuration are no longer required.
 
@@ -217,11 +220,12 @@ In the demo, select T40 and choose 对照 T48 的结果. The journal distinguish
 The default gateway listens on `127.0.0.1:4732`. Set `DASHBOARD_PORT` to change the port. For LAN access, set `DASHBOARD_HOST=0.0.0.0` and `DASHBOARD_TOKEN`. The gateway refuses to listen off loopback without an admin token. It does not change Windows Firewall. Without tokens, local clients have admin access.
 
 - **Administrator** — Use `DASHBOARD_TOKEN` for the [dashboard](http://127.0.0.1:4732/), management MCP, imports and a separate archive process. The browser accepts it at `/login` and sets a 180-day HttpOnly cookie. `/logout` clears it. The administrator can inspect `GET /tools`, download `GET /pack/<id>`, upload `POST /pack` and recover games. Uploads cannot replace existing matches.
-- **Player** — Set a distinct `DASHBOARD_PLAYER_TOKEN` alongside the admin token and restart the gateway. Neither token may have surrounding spaces. Store only the player token in the external MCP client’s secret store. Send `Authorization: Bearer <player-token>` to `http://127.0.0.1:4732/mcp` or its LAN equivalent. Confirm `access="player"`, `player_view=1` and `protocol=6` in `server_info`. Inspect this session's tool list. Browser pages, raw saves, packs, imports, logs, arbitrary history and admin sessions are unavailable with this token.
+- **Static player** — Set a distinct `DASHBOARD_PLAYER_TOKEN` alongside the admin token and restart the gateway. Neither token may have surrounding spaces. All connections using that token share one new match until the gateway restarts. After a restart an administrator must handle that match.
+- **Player for one segment** — A trusted controller uses the admin-only `lifecycle_control` tool to issue a fresh player credential for each segment. This mode requires `DASHBOARD_TOKEN`. The static player token is optional. The task binding survives a gateway restart. Verify the original task and issue a new grant before reconnecting.
 
 **Preflight** — Before starting the model, the trusted client sends `HEAD /mcp` with the candidate player Bearer token and no `Mcp-Session-Id`. Require HTTP 204 and `X-Civ2-Access: player`. Stop on `admin`, a missing header, or any other response. This check does not open an MCP session or touch the game. Never pass the admin credential to the model.
 
-A player token shares one new game across its MCP connections for the lifetime of the gateway process. Reconnecting the client preserves that scope. Restarting the gateway clears the binding and requires an administrator to handle an existing game. Keep game files, admin credentials and archive tools out of the model's environment. See [role restrictions](protocol.md#玩家与管理员).
+For either player mode, send `Authorization: Bearer <player-token>` to `http://127.0.0.1:4732/mcp` or its LAN equivalent. Only put that player credential in the model’s MCP client. Confirm `access="player"`, `player_view=1`, `protocol=6` and `turn_records=1` in `server_info`. Inspect this session’s tool list. Player credentials cannot access dashboard pages, private packs, raw saves or administrator sessions. Keep game files, admin credentials, browser logins and archive tools out of the model’s environment. See [role restrictions](protocol.md#玩家与管理员).
 
 ### Visiting the game desktop on Windows
 
@@ -235,13 +239,23 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Automate a game with an MCP client
 
-1. Preflight `DASHBOARD_PLAYER_TOKEN` with `HEAD /mcp` and require HTTP 204 with `X-Civ2-Access: player`. Connect using that player credential, inspect `server_info`, `read_game` and `list_games`, then `claim` with a unique `client` name when authorized. Keep the lease private. Supply it and a globally unique `request_id` for each business write.
-2. Use `start_game` with a `spec` as above. Omit `id` both in the request and in the spec. For a live handoff of the same game, check the instance and call `recover_game` after claiming. Only use `resume_game` for the matching save paused through this player credential.
-3. Verify `id`, `instance_id`, `game_pid` and `turn`. Read `status`, `state` and `dialog`. Actions require the match and instance IDs and the current turn. Use the latest `dialog_id` for responses. Read the current owned units and cities to bind their `index` references. Refresh them after every reload. Only use dialog option indices inside that dialog.
-4. Check `checkpoint.verified` and its turn in the start or action response. The host handles checkpoints. Submit `write_strategy` with `turn`, `text` and ordered `steps`. Link actions with `plan_id` and a one-based `step`, or give a short `decision` for an unplanned choice.
-5. To pause, use `close_game(status="paused")`, check `saved`, `exited`, `restored`, `unlocked` and `latest_save`, then `release`. To hand off the running game, just `release`. Ending a game or recovering an exited process requires the administrator.
+1. Preflight the assigned player credential with `HEAD /mcp` and require HTTP 204 with `X-Civ2-Access: player`. Connect using that player credential, inspect `server_info`, `read_game` and `list_games`, then `claim` with a unique `client` name when authorized. Keep the lease private. Supply it and a globally unique `request_id` for each business write.
+2. Use `start_game` with a `spec` as above. Omit `id` both in the request and in the spec. For a live handoff of the same game, check the instance and call `recover_game` after claiming. Only use `resume_game` for the authorized match’s verified pause.
+3. Verify `id`, `instance_id`, `game_pid` and `turn`. Read `status`, `state` and `dialog`. Actions require the match and instance IDs and the current turn. Use the latest `dialog_id` for responses. Read the current owned units and cities to bind their `index` references. Refresh them after every reload or change of player segment. Only use dialog option indices inside that dialog.
+4. Check `checkpoint.verified` and its turn in the start or action response. The host handles checkpoints. Submit `write_strategy` with `turn`, `text` and ordered `steps`. Link actions with `plan_id` and a one-based `step`. A static player can give a short `decision` for an unplanned choice. A segment grant requires a current plan except for `respond` and `close-city` with a matching `dialog_id` and a `decision`.
+5. To pause, use `close_game(status="paused")`, check `saved`, `exited`, `restored`, `unlocked` and `latest_save`, then `release`. To hand off a running game, write updated notes, `release` and verify the game is still live and unclaimed. Ending a game or recovering an exited process requires the administrator.
 
 Player `read_game` is a restricted status summary. Read the current board with `state`. Only verified notes and strategies submitted through this player scope are available via `read_record`. A busy, stale or mismatched response is a reason to stop and check. Do not retry with administrator credentials.
+
+### Continue a match across agent sessions
+
+Use [the lifecycle client](cli/lifecycle.mjs) from a trusted supervisor. Supply the runtime adapter, state digest, management and archive callbacks. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play.
+
+1. Issue one grant per segment. On a live handoff keep the same process and instance. The next agent claims a new lease, calls `recover_game` and reads a full `state` without `only`. Check `game_status`, `dialog`, compact context, notes and strategy. Get fresh entity references and submit a plan for the remaining steps.
+2. To pause, verify the save, exit, file restoration and lock release. On `resume_game` require a new instance, the same match, `pause_verified=true`, the exact filename and the expected `record_seq`. Finish pausing A before explicitly starting B. Select A’s original task to return to it.
+3. Verify the private archive on the client computer before starting another segment. A missing reply, network outage or full disk can leave a task in `recovery_required`. Use `reconcile` to verify prior evidence or `protect` to attempt a safe pause without advancing. A later download preserves the original failure report. A return to the menu or a process exit alone cannot establish victory or defeat.
+
+See the [control API](protocol.md#跨会话管理同一局) and [Mac task and archive guide](protocol.md#mac-任务与归档回执).
 
 ### Take manual control
 
@@ -282,6 +296,6 @@ From `dashboard/`, use `npx playwright install chromium` then `npm run test:ui` 
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |
 | `DASHBOARD_TOKEN` | Administrator credential. Required off loopback and whenever the player role is enabled. |
-| `DASHBOARD_PLAYER_TOKEN` | Optional, distinct player credential for one new game via MCP only. |
+| `DASHBOARD_PLAYER_TOKEN` | Optional static MCP player credential for one new game per gateway process. |
 | `CIV2AGENT_DESKTOP` | Set to `1` to enable requests to visit the game desktop. Off by default. Requires local confirmation. |
 | `GATE_LEASE_IDLE_MS` | How long the gateway keeps an idle lease, in milliseconds. Default 600000. |

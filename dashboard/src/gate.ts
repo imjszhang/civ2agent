@@ -172,9 +172,9 @@ export class Gate {
     await this.readback(result, this.holder.lease, this.holder.client);
   }
 
-  async ready(command: string, lease: string): Promise<boolean> {
-    if (this.confirmLease && !["recover_game", "recover_exited", "start_game", "resume_game", "import_save",
-        "write_notes", "write_strategy"].includes(command) && !await this.confirmLease(lease)) return false;
+  async ready(command: string, lease: string, requireLiveLease = false): Promise<boolean> {
+    if (this.confirmLease && (requireLiveLease || !["recover_game", "recover_exited", "start_game", "resume_game", "import_save",
+        "write_notes", "write_strategy"].includes(command)) && !await this.confirmLease(lease)) return false;
     return true;
   }
 
@@ -415,6 +415,7 @@ export async function runMutation(
   onActivity?: (command?: string, result?: CliResult) => void,
   requestId?: string,
   args: CliResult = {},
+  requireLiveLease = false,
 ): Promise<CliResult> {
   const begun = gate.begin(command, lease, source, requestId, args);
   if (begun.ok !== true) {
@@ -429,7 +430,7 @@ export async function runMutation(
   onActivity?.(command);
   let result: CliResult;
   try {
-    if (!await gate.ready(command, lease)) {
+    if (!await gate.ready(command, lease, requireLiveLease)) {
       result = { ok: false, error: "lease_unsynced", reason: "未确认游戏端操作权，未派发", dispatched: false, effect: "blocked" };
     } else if (!gate.dispatch()) {
       result = { ...journalError, dispatched: false, effect: "blocked" };

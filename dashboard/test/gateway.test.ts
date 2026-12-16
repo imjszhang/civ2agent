@@ -278,12 +278,23 @@ test("turn plans are typed, scoped to actions and never sent to the DLL or publi
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
   const tools = mcpTools(fixture);
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names.slice(0, 25), [
-    "server_info", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
+  assert.deepEqual(names.slice(0, 26), [
+    "server_info", "lifecycle_control", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
     "list_presets", "read_preset", "write_notes", "write_strategy", "list_saves", "import_save",
     "claim", "release", "recover_exited", "list_games", "game_status", "read_game", "recover_game", "read_record",
     "pack_game", "start_game", "resume_game", "checkpoint", "close_game",
   ]);
+  const lifecycle = tools.find(tool => tool.name === "lifecycle_control")!;
+  assert.equal(lifecycle.lease, false);
+  assert.deepEqual(lifecycle.input_schema.required, ["op", "task_id"]);
+  assert.deepEqual(lifecycle.input_schema.properties.op.enum, ["status", "grant", "stop", "revoke"]);
+  assert.equal(lifecycle.input_schema.properties.token_sha256.type, "string");
+  assert.equal(lifecycle.input_schema.properties.token, undefined);
+  assert.equal(lifecycle.input_schema.properties.lease, undefined);
+  const control = shapeFrom(lifecycle.input_schema);
+  assert.throws(() => control.op.parse("adopt"));
+  assert.throws(() => control.ttl_seconds.parse(1.5));
+  assert.throws(() => control.rotate.parse("true"));
   for (const hidden of ["save-game", "load-game", "quit-game", "wait-ready", "skip-intro"]) {
     assert.equal(names.includes(hidden), false);
   }

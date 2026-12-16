@@ -1,0 +1,396 @@
+// Trusted client for one named game across independent agent processes.
+// control and sync run in the supervisor only. execute receives a single
+// short-lived player bearer and emits native receipts via onSession/onTool.
+import { appendFileSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { digest, observeSegment } from './lifecycle-evidence.mjs';
+
+const realClock = {now:Date.now,setTimeout,clearTimeout};
+const read = path => JSON.parse(readFileSync(path,'utf8'));
+function atomic(path, data) {
+  const tmp = path + '.' + randomUUID();
+  const fd = openSync(tmp,'wx',0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(data,null,2)+'\n');
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+  renameSync(tmp,path);
+}
+function checked(value,code) {
+  if (!value) throw Object.assign(new Error(code),{lifecycle:code});
+}
+function location(dir, name) {
+  checked(typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name),'invalid_task_name');
+  const root = join(dir,name);
+  return {root,file:join(root,'task.json'),lock:join(root,'runner.lock'),request:join(root,'request.json')};
+}
+function load({root,file}) {
+  checked(lstatSync(root).isDirectory() && lstatSync(file).isFile(),'invalid_task_path');
+  const task = read(file);
+  checked(task.schema === 1 && task.task_id === task.title && /^civ2-[a-f0-9-]{36}$/.test(task.task_id),'invalid_task');
+  return task;
+}
+function acquire(lock) {
+  // A stale runner is not evidence of an idle game. Even after acquiring a
+  // local lock the gateway and last committed game must agree before grant.
+  if (existsSync(lock)) {
+    const pid = read(lock).pid;
+    checked(Number.isSafeInteger(pid) && pid>0,'invalid_lock');
+    try { process.kill(pid,0); checked(false,'runner_active'); }
+    catch (e) { if (e.code !== 'ESRCH') throw e; }
+    unlinkSync(lock);
+  }
+  writeFileSync(lock, JSON.stringify({pid:process.pid}),{flag:'wx',mode:0o600});
+}
+
+async function command(control, task, op, args={}) {
+  const result = await control({op,task_id:task.task_id,...(task.id && {id:task.id}),
+    ...(op !== 'status' && {request_id:randomUUID()}),...args});
+  checked(result?.ok === true && result.task_id === task.task_id &&
+    Number.isSafeInteger(result.generation) && typeof result.granted==='boolean' &&
+    typeof result.held==='boolean' && typeof result.busy==='boolean' &&
+    typeof result.recovery_required==='boolean',op + '_rejected');
+  return result;
+}
+// Newer gateways also fence delayed stop/revoke messages by generation.
+const generationOf = grant => grant?.grant_request_id ? {generation:grant.generation} : {};
+function verifyRemote(remote, expected, status) {
+  checked(remote.status === status && !remote.held && !remote.busy && !remote.recovery_required,
+    'remote_not_ready');
+  if (status === 'absent') return;
+  checked(remote.generation === expected.generation &&
+    (!remote.grant_request_id || remote.grant_request_id===expected.grant_request_id) &&
+    remote.id === expected.id && remote.instance_id === expected.instance_id &&
+    remote.turn === expected.turn && remote.title === expected.title && remote.created === expected.created &&
+    remote.latest_save === expected.latest_save && (status !== 'active' || remote.game_pid === expected.game_pid),
+    'remote_mismatch');
+}
+
+export async function inspectTask({dir,name,control,op='status'}) {
+  const files = location(dir,name);
+  const task = load(files);
+  checked(['status','pause','stop'].includes(op),'invalid_operation');
+  let remote = await command(control,task,'status');
+  if (op !== 'status' && task.status === 'running') {
+    atomic(files.request,{op,invocation:task.invocation});
+    if (remote.granted) remote = await command(control,task,'stop',generationOf(remote));
+  }
+  return {task,remote,requested:existsSync(files.request) ? read(files.request).op : null};
+}
+
+function validate({target,budget,changeAt,timeMs,segmentMs,graceMs}) {
+  const turn = t => Number.isSafeInteger(t) && t >= 1 && t <= 9999;
+  const duration = t => Number.isSafeInteger(t) && t > 0 && t <= 2147483647;
+  checked(turn(budget) && (target === undefined ? duration(timeMs) : turn(target)), 'invalid_goal');
+  checked(changeAt===undefined || (turn(changeAt) && changeAt < target),'invalid_change_turn');
+  checked((timeMs===undefined || duration(timeMs)) && duration(segmentMs) &&
+    duration(graceMs) && segmentMs+graceMs <= 86370000,'invalid_timeout');
+}
+
+// A later inspection can authorize a new segment, never rewrite a failed
+// verdict. Inspect only the game bound by the gateway to the original task.
+async function reconcile(files, task, control, sync, protect) {
+  const last = task.segments.at(-1);
+  const pending = ['running','recovery_required'].includes(task.status);
+  checked(last && (pending || (protect && task.status==='active')),'nothing_to_reconcile');
+  const report = {op:protect?'protect':'reconcile',time:new Date().toISOString(),runId:last.runId,ok:false};
+  try {
+    let remote = await command(control,task,'status');
+    const known = last.observed?.id ? last.observed : task;
+    // The grant response may be lost before the generation reaches disk. A
+    // persisted server request ID proves which attempt won that reservation.
+    const matched = last.grant_request_id && last.grant_request_id===remote.grant_request_id;
+    const generation = last.generation ?? (matched ? remote.generation : task.generation);
+    const grant_request_id = last.generation || matched ? last.grant_request_id : task.grant_request_id;
+    checked(generation && generation===remote.generation &&
+      (!remote.grant_request_id || remote.grant_request_id===grant_request_id),'unknown_generation');
+    if (matched && remote.status==='new' && !known.id && !remote.id && !remote.busy && !remote.recovery_required) {
+      if (remote.granted || remote.expires_at) remote = await command(control,task,'revoke',generationOf(remote));
+      checked(!remote.granted && !remote.held && !remote.busy && remote.status==='new','grant_outstanding');
+      Object.assign(report,{ok:true,generation,unstarted:true});
+      return {generation,grant_request_id,status:'not_started',reason:'grant_reconciled'};
+    }
+    checked(remote.title===task.title && remote.id &&
+      remote.created && (!task.created || task.created===remote.created) &&
+      (!known.id || known.id===remote.id) && (!task.id || task.id===remote.id),'unknown_game');
+    checked(remote.status==='active' || (!protect && ['paused','ended'].includes(remote.status)),'not_recoverable');
+    checked(!remote.busy && !remote.recovery_required,'remote_not_ready');
+    if (remote.granted || remote.expires_at) {
+      // Only the matching generation's own lease can be released by revoke.
+      // Any independent desktop or admin holder must still prevent takeover.
+      remote = await command(control,{...task,id:remote.id},'revoke',generationOf(remote));
+      checked(!remote.granted && remote.generation===generation,'revoke_unconfirmed');
+    }
+    checked(!remote.held && !remote.busy && !remote.recovery_required,'remote_not_ready');
+    const {id,turn,game_pid,instance_id,created,status,latest_save} = remote;
+    checked(id && Number.isSafeInteger(turn) && turn>0 && game_pid>0 && (latest_save || status==='ended') &&
+      /^[a-f0-9]{32}$/.test(instance_id),'incomplete_remote');
+    const identity = {id,turn,game_pid,instance_id,created,status,latest_save,title:task.title,generation,grant_request_id};
+    const observed = known.instance_id===instance_id && known.turn===turn && known.game_pid===game_pid;
+    const marker = known===task ? task.marker : last.marker;
+    const planTurn = observed ? known.planTurn : undefined;
+    const proof = await sync({id,title:task.title,turn,sequence:observed?known.sequence:0,
+      marker,planTurn,phase:report.op,runId:last.runId});
+    const head = proof.decisions;
+    checked(proof.id===id && proof.created===created && proof.status===status && proof.instance_id===instance_id &&
+      proof.turn===turn && proof.latest_save===latest_save && proof.version && head?.format==='v1' &&
+      Number.isSafeInteger(head.seq) && head.seq>=task.sequence && head.pending===0 &&
+      (head.seq===0 ? head.hash==='' : /^[a-f0-9]{64}$/.test(head.hash)),'unconfirmed_archive');
+    const initial = turn===1 && head.seq===0 && status==='active' && latest_save==='T0001.SAV';
+    // A lost close reply can leave the last local observation pointing at a T
+    // save. Only the exact paused player snapshot can attest a new P save.
+    const pauseMatches = status==='paused' && proof.pause?.save===latest_save && proof.pause.turn===turn &&
+      proof.pause.instance_id===instance_id && proof.pause.seq===head.seq && proof.pause.hash===head.hash &&
+      proof.pause_state_sha256===known.state_sha256;
+    const complete = observed && known.state_sha256 && known.continuity_sha256 &&
+      known.sequence===head.seq && (known.latest_save===latest_save || (pauseMatches && latest_save.startsWith('P'))) &&
+      (known!==task || (task.hash===head.hash && task.strategy_sha256===proof.strategy_sha256));
+    if (status==='ended') {
+      checked(['victory','defeat'].includes(remote.outcome) && remote.outcome===proof.outcome &&
+        remote.restored===true,'outcome_unconfirmed');
+      identity.outcome = remote.outcome;
+    } else if (!protect) {
+      checked(complete,'missing_observation');
+      checked(initial || (marker && proof.notes_verified && (!planTurn || proof.strategy_sha256)),'handoff_missing');
+      if (status==='paused') checked(pauseMatches,'pause_unconfirmed');
+    }
+    const after = await command(control,task,'status');
+    verifyRemote(after,identity,status);
+    checked(!after.granted && after.generation===generation,'grant_outstanding');
+    if (status==='ended') checked(after.outcome===identity.outcome && after.restored===true,'outcome_unconfirmed');
+    Object.assign(report,{ok:true,id,turn,version:proof.version,sequence:head.seq,generation,initial,
+      baseline:Boolean(complete),notes_verified:proof.notes_verified,outcome:identity.outcome});
+    return {...identity,generation,hash:head.hash,sequence:head.seq,version:proof.version,
+      state_sha256:complete?known.state_sha256:undefined,continuity_sha256:complete?known.continuity_sha256:undefined,
+      strategy_sha256:proof.strategy_sha256,planTurn,marker:proof.notes_verified?marker:undefined,
+      closed:status==='paused' || status==='ended',stopping:false,
+      bootstrap:initial && !proof.notes_verified,reason:'reconciled'};
+  } catch (e) {
+    report.error = e.lifecycle || 'inspection_failed';
+    throw e;
+  } finally {
+    appendFileSync(join(files.root,'recovery.jsonl'),JSON.stringify(report)+'\n',{mode:0o600,flush:true});
+  }
+}
+
+// Time limits use a soft gate stop followed by a separate hard cancellation.
+// The next executor cannot start before release, archive and revoke all agree.
+export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,segmentMs=42*60000,graceMs=3*60000,
+    control,sync,execute,stateDigest,progress=()=>{},clock=realClock}) {
+  const files = location(dir,name);
+  const protect = op==='protect';
+  checked(['new','resume','reconcile','protect'].includes(op),'invalid_operation');
+  if (op==='new') {
+    validate({target,budget,changeAt,timeMs,segmentMs,graceMs});
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    mkdirSync(files.root,{mode:0o700});
+    const task_id = 'civ2-'+randomUUID();
+    atomic(files.file,{schema:1,name,task_id,title:task_id,status:'new',segments:[],sequence:0,hash:''});
+  }
+  acquire(files.lock);
+  try {
+    const task = load(files);
+    if (op==='reconcile' || protect) {
+      const evidence = await reconcile(files,task,control,sync,protect);
+      Object.assign(task,evidence,{updated:new Date(clock.now()).toISOString()});
+      if (!protect || evidence.status==='not_started') {
+        atomic(files.file,task);
+        return task;
+      }
+      target = task.turn;
+      changeAt = timeMs = undefined;
+      budget = 1;
+    }
+    if (op==='resume') {
+      checked(task.id && ['active','paused'].includes(task.status),'reconciliation_required');
+      if (target===undefined && timeMs===undefined) target=task.target;
+      validate({target,budget,changeAt,timeMs,segmentMs,graceMs});
+      checked(!(target < task.turn) && !(changeAt < task.turn),'past_goal');
+    }
+    const now = () => new Date(clock.now()).toISOString();
+    const deadline = timeMs ? clock.now()+timeMs : undefined;
+    task.invocation = randomUUID();
+    if (!protect) Object.assign(task,{target,budget,timeMs,segmentMs,graceMs,changeAt,deadline});
+    if (existsSync(files.request)) unlinkSync(files.request);
+    function save() {
+      task.updated = now();
+      atomic(files.file,task);
+    }
+    function requested() {
+      if (!existsSync(files.request)) return;
+      const r = read(files.request);
+      if (r.invocation===task.invocation) return r.op;
+    }
+    for (;;) {
+      const mode = task.status;
+      const start = task.turn ?? 1;
+      const limit = Math.min(target ?? 9999,start+budget,changeAt ?? 9999);
+      const finish = start===changeAt ? 'change' : limit===target || limit===9999 ? 'pause' : 'handoff';
+      const segment = {runId:'civ2-'+randomUUID(),segment:task.segments.length+1,mode,start,limit,finish,
+        invocation:task.invocation,target,budget,deadline,
+        started:now(),marker:'handoff-'+randomUUID().slice(0,12),status:'starting',protect,grant_request_id:randomUUID()};
+      const {runId} = segment;
+      const previous = {...task};
+      task.segments.push(segment);
+      task.status = 'running';
+      task.reason = undefined;
+      save();
+      function log(file, payload) {
+        const row = {...payload,runId,segment:segment.segment,time:now()};
+        appendFileSync(join(files.root,file+'.jsonl'),JSON.stringify(row)+'\n',{mode:0o600,flush:true});
+        progress(row);
+      }
+      let error, granted, stopPromise, softTimer, hardTimer, timed, final;
+      let queue = Promise.resolve();
+      const aborter = new AbortController();
+      const stop = (rotate=false) => {
+        if (granted) stopPromise ??= command(control,task,'stop',{...generationOf(granted),...(rotate && {rotate:true})})
+          .catch(()=>{ error ??= 'stop_unconfirmed'; aborter.abort(); });
+      };
+      function fail(code) {
+        error ??= code;
+        stop();
+      }
+      function archive({id,turn,sequence,planTurn,instance_id,phase}) {
+        const pre = phase==='preflight';
+        const boundary = pre || ['notes','handoff','close_game','final'].includes(phase);
+        const marker = pre ? previous.marker : segment.marker;
+        const args = {id,title:task.title,turn,sequence,runId,phase,planTurn,...(boundary && {marker})};
+        queue = queue.then(async () => {
+          let receipt, valid = false;
+          try {
+            receipt = await sync(args);
+            const proof = receipt?.decisions;
+            valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
+              (!previous.created || previous.created===receipt.created) && receipt.version &&
+              (phase==='record' ? receipt.turn>=turn : receipt.turn===turn) &&
+              proof?.format==='v1' && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
+              (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
+              (!boundary || ((receipt.notes_verified===true || (pre && previous.bootstrap)) && proof.pending===0 && proof.seq===sequence &&
+                (!planTurn || /^[a-f0-9]{64}$/.test(receipt.strategy_sha256)))) &&
+              (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
+                receipt.status===mode && receipt.strategy_sha256===previous.strategy_sha256)) &&
+              (phase!=='handoff' || receipt.status==='active') &&
+              (!['close_game','final'].includes(phase) || (receipt.status==='paused' &&
+                receipt.pause?.instance_id===instance_id && receipt.pause.turn===turn &&
+                receipt.pause.save===receipt.latest_save && receipt.pause.seq===proof.seq &&
+                receipt.pause.hash===proof.hash)));
+          } catch { /* Missing synchronous evidence is permanent for this attempt. */ }
+          log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
+          if (!valid) fail('sync_failed');
+          else {
+            segment.archive = {version:receipt.version,sequence:receipt.decisions.seq,turn:receipt.turn};
+            if (boundary && !pre) final = receipt;
+            save();
+          }
+        }).catch(()=>fail('local_archive_failure'));
+        return queue;
+      }
+      const audit = observeSegment({task:previous,segment,stateDigest,fail,archive,event(row) {
+        try {
+          log('events',row);
+          if (row.phase==='completed' && (row.request_id || row.saved_turn || row.state_sha256)) {
+            segment.observed = audit.progress();
+            save();
+          }
+        } catch { fail('local_journal_failure'); }
+      }});
+      try {
+        const remote = await command(control,task,'status');
+        verifyRemote(remote,task,mode==='new'?'absent':mode);
+        checked(!remote.granted,'grant_outstanding');
+        if (mode!=='new' && !protect) await archive({...task,phase:'preflight'});
+        checked(!error && !requested(),error || 'interrupted');
+        const token = randomBytes(32).toString('hex');
+        const grant = await command(control,task,'grant',{token_sha256:digest(token),request_id:segment.grant_request_id,
+          ...(protect && {protect:true}),
+          turn_limit:protect ? 1 : finish==='change' ? start+1 : limit,...(finish==='change' && {action_turn_limit:start}),
+          ttl_seconds:Math.ceil((segmentMs+graceMs)/1000)+30});
+        granted = grant;
+        checked(grant.granted && !grant.busy && !grant.held &&
+          (!grant.grant_request_id || grant.grant_request_id===segment.grant_request_id) &&
+          grant.generation>(task.generation??0),'grant_mismatch');
+        segment.generation = grant.generation;
+        const softMs = Math.min(segmentMs,deadline===undefined ? segmentMs : Math.max(0,deadline-clock.now()));
+        segment.stopAt = new Date(clock.now()+softMs).toISOString();
+        segment.status = 'running';
+        save();
+        softTimer = clock.setTimeout(()=>{
+          timed = softMs < segmentMs || deadline<=clock.now() ? 'deadline' : 'rotation';
+          stop(timed==='rotation');
+        },softMs);
+        const timeout = new Promise(resolve=>{
+          hardTimer = clock.setTimeout(()=>{
+            fail('hard_timeout');
+            aborter.abort();
+            resolve({status:'timed_out'});
+          },softMs+graceMs);
+        });
+        checked(!requested(),'interrupted');
+        // No callback from a late executor may modify evidence after timeout.
+        // Revoke is separately fenced by generation and by the gateway's busy bit.
+        const active = callback => (...args)=>{ if (!aborter.signal.aborted) callback(...args); };
+        const running = execute({segment,task:previous,token,signal:aborter.signal,timeoutMs:softMs+graceMs,
+          onSession:active(audit.onSession),onTool:active(audit.onTool)});
+        const result = await Promise.race([running,timeout]);
+        clock.clearTimeout(softTimer);
+        clock.clearTimeout(hardTimer);
+        segment.runtime = result.status;
+        segment.blocked = result.blocked;
+        if (result.status!=='completed' || result.blocked) fail(result.blocked ? 'model_blocked' : 'runtime_failed');
+        const evidence = audit.finish();
+        Object.assign(segment,evidence);
+        segment.timed = timed;
+        const request = requested();
+        if (!timed && !request && evidence.turn !== limit) fail('wrong_turn');
+        if (!evidence.closed && (request || timed==='deadline' || (finish!=='handoff' && !timed))) fail('pause_missing');
+        if (evidence.closed && !timed && !request && finish==='handoff') fail('unexpected_close');
+        await queue;
+        if (!error) await archive({...evidence,phase:evidence.closed?'final':'handoff'});
+        checked(!error && final, error || 'missing_archive');
+        checked(final.latest_save===evidence.latest_save,'wrong_save');
+        const next = {...evidence,title:task.title,created:final.created,generation:segment.generation,
+          grant_request_id:segment.grant_request_id,status:evidence.closed?'paused':'active'};
+        const after = await command(control,{...task,id:evidence.id},'status');
+        verifyRemote(after,next,next.status);
+        await stopPromise;
+        const revoked = await command(control,{...task,id:evidence.id},'revoke',generationOf(grant));
+        verifyRemote(revoked,next,next.status);
+        checked(!revoked.granted,'revoke_unconfirmed');
+        granted = false;
+        checked(!error,error);
+        segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
+        segment.status = 'verified';
+        Object.assign(task,next,{marker:segment.marker,generation:segment.generation,version:final.version,bootstrap:false,
+          hash:final.decisions.hash,strategy_sha256:final.strategy_sha256,reason:segment.reason});
+      } catch (e) {
+        fail(e.lifecycle || 'operation_interrupted');
+        await queue;
+        await stopPromise;
+        segment.status = 'unverified';
+        task.status = 'recovery_required';
+        segment.reason = task.reason = error;
+        // Never infer grant release or progress from a failed executor.
+        // Retain its remote identity to support read-only reconciliation.
+        try {
+          const actual = await command(control,task,'status');
+          segment.remote = actual;
+          const matches = actual.grant_request_id===segment.grant_request_id;
+          if (!actual.busy && ((granted && actual.generation===segment.generation) || (matches && actual.granted))) {
+            const revoked = await command(control,{...task,id:actual.id},'revoke',generationOf(actual));
+            segment.revoked = !revoked.granted && !revoked.held && !revoked.busy && revoked.generation===actual.generation;
+          }
+        } catch { segment.remote_unverified = true; }
+      } finally {
+        aborter.abort();
+        clock.clearTimeout(softTimer);
+        clock.clearTimeout(hardTimer);
+        segment.ended = now();
+        save();
+      }
+      if (task.status!=='active' || requested()) return task;
+    }
+  } finally { unlinkSync(files.lock); }
+}

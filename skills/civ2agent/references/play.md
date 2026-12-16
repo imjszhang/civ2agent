@@ -2,11 +2,11 @@
 
 将 Streamable HTTP 服务配置在代理的 MCP 客户端。默认本机地址为 `http://127.0.0.1:4732/mcp`，远端使用主机的局域网地址。管理员在主机为 `DASHBOARD_PLAYER_TOKEN` 和 `DASHBOARD_TOKEN` 设置不同的值，客户端只获得前者，通过密钥配置传入 Bearer 头。不在项目文件、笔记或可见参数中写密钥。
 
-**接入预检**　启动模型之前，由可信启动程序使用独立的 `DASHBOARD_PLAYER_TOKEN` 发送带 Bearer 头的 `HEAD /mcp`，省略 `Mcp-Session-Id`。只接受 HTTP 204 和响应头 `X-Civ2-Access: player`。返回 `admin`、标记缺失或请求失败时停止接入。此检查不创建会话、不操作游戏。管理令牌 `DASHBOARD_TOKEN` 不得交给模型。模型无需读取密钥或自行调用 HTTP。
+**接入预检**　启动模型之前，由可信启动程序使用本段玩家令牌或独立的静态 `DASHBOARD_PLAYER_TOKEN` 发送带 Bearer 头的 `HEAD /mcp`，省略 `Mcp-Session-Id`。只接受 HTTP 204 和响应头 `X-Civ2-Access: player`。返回 `admin`、标记缺失或请求失败时停止接入。此检查不创建会话、不操作游戏。管理令牌 `DASHBOARD_TOKEN` 不得交给模型。模型无需读取密钥或自行调用 HTTP。
 
 连接后先核对 `server_info.access="player"`、`protocol=6`、`player_view=1`、`turn_records=1` 和本会话工具列表。缺少标识或只有管理端时停止并说明。无须访问网页或 `/tools`。玩家无法使用完整归档、原档导入、任意历史、管理日志、预设接口、`events`、`checkpoint` 或 `recover_exited`。不要申请这些能力来绕过限制。
 
-同一令牌在同一网关进程内的 MCP 连接共享一局。先用 `list_games` 核对绑定。空列表只表示本令牌尚未绑定。若 `read_game` 报告已有其他现场，不得试图接管或开局。重启网关会清除绑定，之前的对局由管理员处理。页面或他人持有操作权时等候交回。
+同一令牌在同一网关进程内的 MCP 连接共享一局。先用 `list_games` 核对绑定。空列表只表示本令牌尚未绑定。若 `read_game` 报告已有其他现场，不得试图接管或开局。静态玩家绑定仅在本次网关进程内有效。分段玩家在重启、撤销或到期后须由可信客户端为原局重新授权。页面或他人持有操作权时等候交回。
 
 ## 局面与可见性
 
@@ -68,6 +68,13 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 
 每个逻辑写操作在发出前生成并保存唯一 request_id，例如 UUID。编号限 1 至 96 位 ASCII 字母、数字、点、下划线、冒号或连字符。不要放入凭据。网关持久保留编号，即使玩家绑定在重启后丢失也不能复用该编号。遇到超时、回包丢失、duplicate_request 或 request_conflict，先停止写入，调用 read_game(request_id) 查 requested_write。running 等待，completed 核对 ok、动作效果与现场，unknown 或查不到时保留不确定结论。不得自动重发或换号重放。
 
-重连先看 `read_game` 和 `list_games`。受限的 `read_game(request_id)` 只查本凭据在当前局和实例登记的请求。无回执不证明未执行。用户接管时旧租约立即失效，等用户交回并授权后再 `claim`。核对 `recover_game` 的 `recovery_required`，即使 `ok=true` 也可能仍有未决请求。核查不会重发命令。只有 `pending_dialog=true` 时才按最新窗口编号处理恢复所需的应答。无法证明结果时保留暂停，报告未决编号和最后确认的现场。
+重连先看 `read_game` 和 `list_games`。受限的 `read_game(request_id)` 只查本任务在当前局和实例登记的请求。无回执不证明未执行。用户接管时旧租约立即失效，等用户交回并授权后再 `claim`。核对 `recover_game` 的 `recovery_required`，即使 `ok=true` 也可能仍有未决请求。核查不会重发命令。只有 `pending_dialog=true` 时才按最新窗口编号处理恢复所需的应答。无法证明结果时保留暂停，报告未决编号和最后确认的现场。
 
-接手同局用 `game_status` 与 `get_context(id)` 核实精简交接资料。`read_record(part="notes")` 仅限本凭据已提交的最新笔记，`read_record(part="strategy",turn=...)` 仅限本凭据已提交且不晚于当前回合的策略，均传本局 `id`。法则和攻略需要时另用 `read_rule`、`read_guide` 核对，注意资料库内容可能与本局版本不同。先核对 `dialog` 和 `state` 再决策。移交时写下当前回合、已执行的操作和下一步，交回租约后核对操作权。
+接手同局用 `game_status` 与 `get_context(id)` 核实精简交接资料。`read_record(part="notes")` 仅限本局授权范围内已提交的最新笔记，`read_record(part="strategy",turn=...)` 仅限本局授权范围内已提交且不晚于当前回合的策略，均传本局 `id`。法则和攻略需要时另用 `read_rule`、`read_guide` 核对，注意资料库内容可能与本局版本不同。先核对 `dialog` 和 `state` 再决策。移交时写下当前回合、已执行的操作和下一步，交回租约后核对操作权。
+
+
+## 分段执行
+
+- 新段换用新的 client 和租约。先核实获准局号、回合及目标。活动局用 `recover_game` 验证原实例和进程，暂停局只用 `resume_game` 读取最新档，核对 `loaded`、`pause_verified`、新实例和决策序号。不可凭标题认领或擅自退回回合初始档。
+- 接续后先读精简上下文、获准的笔记和最近计划，确认已执行和待处理步骤。用 `dialog` 和完整 `state()` 核对现场。旧引用、旧计划不可沿用，下一次普通行动前按剩余任务新写策略。每项行动带当前计划编号及步骤，处理临时窗口可以用 `decision` 和匹配的窗口编号。
+- 以实际回合和任务预算为准。达到 `turn_limit` 或看到 `read_game.stopping=true` 时停止推进，核实已派发结果，只处理匹配的必要弹窗，复查完整局面并记录交接笔记。要求原地交接时保留游戏进程。要求暂停时核实存盘、退出、恢复和解锁，保留返回的最新档名，可能是同回合带后缀的 P 档。最后交回租约并再次核实无人持有。看不到明确结局时不报胜负。

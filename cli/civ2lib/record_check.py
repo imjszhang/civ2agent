@@ -144,6 +144,26 @@ def ordered_rows(files, gid):
     return rows
 
 
+def unresolved(rows):
+    """Only recorded evidence can settle an earlier attempt. Never infer a refusal."""
+    pending = {}
+    for row in rows:
+        kind, rid = row["kind"], row["request_id"]
+        if kind == "intent":
+            pending[rid] = row
+        elif kind == "result":
+            if row.get("dispatched") is False or (row.get("dispatched") is True
+                    and row.get("effect") in ("applied", "partial", "unchanged", "blocked")):
+                pending.pop(rid, None)
+            else:
+                pending[rid] = row
+            if row.get("confirms"):
+                pending.pop(row["confirms"], None)
+        elif kind == "resolution":
+            pending.pop(rid, None)
+    return list(pending.values())
+
+
 def validate(files, gid):
     rows = ordered_rows(files, gid)
     pending = sum(row["kind"] == "intent" for row in rows) - sum(row["kind"] == "result" for row in rows)

@@ -1,0 +1,363 @@
+/** The trusted controller can rotate credentials but cannot adopt an arbitrary
+ * directory. Only a successful scoped start establishes ownership. The registry
+ * lives beside the gateway journal, outside every game and export. */
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { CliResult } from "./cli.js";
+import { validRequestId } from "./gate.js";
+import type { McpDeps } from "./mcp.js";
+import { PlayerScope, type PlayerMemory, type Run } from "./player.js";
+
+type Task = {
+  task_id: string;
+  generation: number;
+  grant_request_id?: string;
+  created?: string;
+  memory: PlayerMemory;
+  pending?: { command: string; request_id: string; hash?: string; turn?: number };
+};
+type Registry = { version: 1; tasks: Task[]; controls: string[]; used: string[] };
+type Grant = {
+  task: Task; scope: PlayerScope; digest: string; expires: number; stopping: boolean;
+  rotating?: boolean; protect: boolean;
+  turn_limit?: number; action_turn_limit?: number;
+};
+
+const denied = (error: string): CliResult => ({ ok: false, error, admitted: false, dispatched: false });
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const identifier = /^[a-zA-Z0-9_-]+$/;
+const instance = /^[a-f0-9]{32}$/;
+const sha = /^[a-f0-9]{64}$/;
+const taskName = /^[a-zA-Z0-9._:-]{1,100}$/;
+const positive = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) > 0;
+const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+const save = (v: unknown, turn: number) => typeof v === "string" &&
+  /^(?:T\d{4}|P\d{4}(?:-[a-f0-9]{8})?)\.SAV$/.test(v) && Number(v.slice(1,5)) === turn;
+const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
+  "respond", "rates", "revolt", "end-turn"]);
+const writes = new Set([...actions, "write_strategy", "write_notes", "start_game", "resume_game", "close_game"]);
+
+export class PlayerLifecycle {
+  private readonly file: string;
+  private db: Registry = { version: 1, tasks: [], controls: [], used: [] };
+  private broken = false;
+  private current?: Grant;
+  private busy = 0;
+  private exclusive = false;
+  readonly legacy?: PlayerScope;
+
+  constructor(private readonly deps: McpDeps, private readonly admin: string,
+      private readonly player?: string, private readonly now = Date.now) {
+    this.file = path.join(deps.gamesDir, ".player-lifecycle.json");
+    if (player) this.legacy = new PlayerScope(deps, this);
+    try {
+      if (existsSync(this.file)) {
+        const { registry, checksum } = read(this.file);
+        if (registry.version !== 1 || checksum !== digest(JSON.stringify(registry))) throw Error();
+        this.db = registry;
+        for (const task of this.db.tasks) this.reconcileIfIdle(task);
+      }
+    } catch { this.broken = true; }
+  }
+
+  private persist() {
+    const temp = this.file + "." + randomUUID() + ".tmp";
+    try {
+      const fd = openSync(temp, "wx", 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ registry: this.db, checksum: digest(JSON.stringify(this.db)) }));
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      renameSync(temp, this.file);
+      if (process.platform !== "win32") {
+        const dir = openSync(this.deps.gamesDir, "r");
+        try { fsyncSync(dir); } finally { closeSync(dir); }
+      }
+    } catch (e) { this.broken = true; throw e; }
+  }
+
+  /** A crash between the journal write and updating this registry can be
+   * reconciled only with the exact reserved request and its verified outcome. */
+  private reconcileIfIdle(task: Task) {
+    if (!task.pending || this.current || this.busy || this.deps.gate.activity()) return;
+    try { this.reconcile(task); } catch { /* Missing or invalid evidence keeps the reservation. */ }
+  }
+
+  private reconcile(task: Task) {
+    const pending = task.pending!;
+    const { request_id, command } = pending;
+    const journal = this.deps.gate.writeStatus(request_id);
+    const proof = journal.requested_write;
+    if (journal.journal_error) return;
+    if (!proof || proof.dispatched === false) {
+      delete task.pending;
+      this.persist();
+      return;
+    }
+    if (proof.command !== command || proof.source !== "mcp" || !proof.id || !identifier.test(proof.id) ||
+        !proof.instance_id || !instance.test(proof.instance_id)) return;
+    const mem = task.memory;
+    const row = read(path.join(this.deps.gamesDir, proof.id, "session.json"));
+    if (row.id !== proof.id || row.instance_id !== proof.instance_id || row.turn_records !== 1 ||
+        !positive(row.turn) || !positive(row.game_pid) || !row.created || typeof row.title !== "string") return;
+    if (command === "start_game" || command === "resume_game") {
+      if (row.status !== "active" || (!proof.ok && !proof.resolved)) return;
+      // A trusted recover_game may have corroborated a previously unknown
+      // outcome. Check the exact returned binding and currently held lock as
+      // well: a generic "resolved" (for example recover_exited) is not enough.
+      const lock = read(path.join(this.deps.gamesDir, ".active"));
+      if (lock.id !== row.id || lock.instance_id !== row.instance_id ||
+          path.resolve(lock.dir) !== path.resolve(this.deps.gamesDir, row.id)) return;
+      if (!proof.ok) {
+        const entries = readFileSync(path.join(this.deps.gamesDir, row.id, "log.jsonl"), "utf8")
+          .trim().split("\n").map(line => JSON.parse(line)).filter(r => r.request_id === request_id);
+        const entry = entries[0], response = entry?.response;
+        if (entries.length !== 1 || entry.session_id !== row.id || entry.instance_id !== row.instance_id ||
+            entry.command !== (command === "start_game" ? "session new" : "session resume") ||
+            response?.ok !== true || response.player_view !== 1 || response.id !== row.id ||
+            response.instance_id !== row.instance_id || response.game_pid !== row.game_pid || response.turn !== row.turn ||
+            (command === "resume_game" && (response.attached !== false || response.pause_verified !== true ||
+              typeof response.loaded !== "string" || path.win32.basename(response.loaded) !== mem.match?.pausedSave))) return;
+      }
+      if (command === "start_game" ? mem.match || this.db.tasks.some(t => t.memory.match?.id === row.id)
+        : !mem.match || mem.match.id !== row.id || row.created !== task.created || mem.match.title !== row.title ||
+          row.instance_id === mem.match.instance_id || row.turn !== mem.match.turn || row.latest_save !== mem.match.pausedSave) return;
+      task.created = row.created;
+      mem.match = { id: row.id, title: row.title, instance_id: row.instance_id, game_pid: row.game_pid, turn: row.turn };
+      mem.requests = [];
+    } else {
+      const match = mem.match;
+      if (!match || match.id !== row.id || match.instance_id !== row.instance_id || match.game_pid !== row.game_pid ||
+          task.created !== row.created || match.title !== row.title || match.turn > row.turn) return;
+      if (command === "close_game") {
+        if (!proof.ok || row.status !== "paused" || !save(row.latest_save, row.turn) ||
+            row.restored_instance !== match.instance_id || existsSync(path.join(this.deps.gamesDir, ".active"))) return;
+        match.pausedSave = row.latest_save;
+      }
+      if (proof.ok && pending.hash) {
+        if (command === "write_notes") mem.notes = pending.hash;
+        if (command === "write_strategy" && pending.turn === row.turn)
+          mem.strategies = [...mem.strategies.filter(([turn]) => turn !== row.turn), [row.turn, pending.hash]];
+      }
+      match.turn = row.turn;
+    }
+    mem.requests.push(request_id);
+    delete task.pending;
+    this.persist();
+  }
+
+  authenticate(token: string) {
+    if (this.broken || !token) return;
+    const grant = this.current;
+    if (grant) {
+      if (this.now() < grant.expires && timingSafeEqual(Buffer.from(grant.digest), Buffer.from(digest(token))))
+        return grant.scope;
+      return;
+    }
+    if (token === this.player && !this.protectedActive()) return this.legacy;
+  }
+
+  private protectedActive() {
+    return this.db.tasks.some(t => {
+      if (t.pending) return true;
+      if (!t.memory.match || t.memory.match.pausedSave) return false;
+      const state = this.status(t.task_id, t);
+      return state.status !== "ended" || !state.restored;
+    });
+  }
+
+  private status(taskId: string, task?: Task): CliResult {
+    const gate = this.deps.gate;
+    const view = gate.view();
+    const grant = task && this.current?.task === task ? this.current : undefined;
+    const match = task?.memory.match;
+    const result: CliResult = { ok: true, task_id: taskId, generation: task?.generation ?? 0,
+      grant_request_id: task?.grant_request_id,
+      granted: !!grant && this.now() < grant.expires, stopping: grant?.stopping ?? false,
+      held: !!view.holder, busy: !!this.busy || !!view.command, recovery_required: view.recovery_required,
+      status: task ? "new" : "absent", ...(grant && this.budget(grant)) };
+    if (match) {
+      const { id, instance_id, game_pid, title, turn } = match;
+      Object.assign(result, { id, instance_id, game_pid, title, turn, created: task?.created });
+      try {
+        const dir = path.join(this.deps.gamesDir, id);
+        const row = read(path.join(dir, "session.json"));
+        if (row.id !== id || row.instance_id !== instance_id || row.game_pid !== game_pid ||
+            row.created !== task?.created || row.title !== title || row.turn_records !== 1 ||
+            row.review_only || row.progress_gap || row.turn !== turn) throw Error();
+        if (save(row.latest_save, turn)) result.latest_save = row.latest_save;
+        const active = path.join(this.deps.gamesDir, ".active");
+        if (row.status === "ended" && ["victory", "defeat"].includes(row.outcome)) {
+          result.status = "ended";
+          result.outcome = row.outcome;
+          result.restored = row.restored_instance === instance_id && (!existsSync(active) || read(active).id !== id);
+        }
+        else if (match.pausedSave) {
+          if (row.status !== "paused" || row.latest_save !== match.pausedSave ||
+              row.restored_instance !== instance_id || (existsSync(active) && read(active).id === id)) throw Error();
+          result.status = "paused";
+        } else {
+          const lock = read(active);
+          if (row.status !== "active" || lock.id !== id || lock.instance_id !== instance_id ||
+              path.resolve(lock.dir) !== path.resolve(dir)) throw Error();
+          result.status = "active";
+        }
+      } catch { result.status = "recovery_required"; }
+    }
+    if (task?.pending) {
+      result.pending_request_id = task.pending.request_id;
+      result.pending_command = task.pending.command;
+      if (!this.busy) result.status = "recovery_required";
+    }
+    if (result.status === "recovery_required") result.recovery_required = true;
+    // held/busy describe the shared gateway. A paused game must never
+    // appear to own the lease granted to a different running task.
+    result.held_by_task = grant?.scope.ownsLease() ?? false;
+    result.verification_required = grant?.scope.verificationRequired() ?? null;
+    result.plan_authorized = Boolean(result.granted && result.held_by_task && result.status === "active"
+      && !result.verification_required && !result.busy && !result.recovery_required && !gate.desktopPaused
+      && !result.stopping && !result.turn_limit_reached && !result.protect);
+    return result;
+  }
+
+  control(args: CliResult): CliResult {
+    const { task_id, op, request_id, token_sha256, turn_limit, action_turn_limit, ttl_seconds = 2700 } = args;
+    if (!this.admin.trim()) return denied("forbidden");
+    if (this.broken) return denied("registry_error");
+    if (typeof task_id !== "string" || !taskName.test(task_id)) return denied("usage");
+    let task = this.db.tasks.find(t => t.task_id === task_id);
+    // A trusted operator can resolve a lost response after startup. Reconcile
+    // only an inactive grant; a stale live scope must never overwrite it.
+    if (task) this.reconcileIfIdle(task);
+    if (this.broken) return denied("registry_error");
+    const status = this.status(task_id, task);
+    if (op === "status") return status;
+    if (!validRequestId(request_id)) return denied("usage");
+    if (this.db.controls.includes(request_id)) return denied("duplicate_request");
+    if (args.id !== undefined && args.id !== status.id) return denied("wrong_game");
+    if (args.generation !== undefined && args.generation !== task?.generation) return denied("wrong_generation");
+    try {
+      if (op === "grant") {
+        if (!positive(ttl_seconds) || ttl_seconds > 86400 || (turn_limit !== undefined && !positive(turn_limit)) ||
+            (action_turn_limit !== undefined && !positive(action_turn_limit)) ||
+            typeof token_sha256 !== "string" || !sha.test(token_sha256)) return denied("usage");
+        if (this.current && this.now() >= this.current.expires && !status.busy &&
+            this.current.scope.releaseOwnedLease()) this.current = undefined;
+        if (this.current || status.busy || this.deps.gate.holderName()) return denied("busy");
+        if (args.id !== status.id || status.status === "ended") return denied("wrong_game");
+        if (args.protect === true && status.status !== "active") return denied("wrong_game");
+        const journal = this.deps.gate.writeStatus();
+        if (status.status === "recovery_required" || this.deps.gate.desktopPaused || journal.journal_error ||
+            journal.unresolved.some(w => !w.request_id || !task?.memory.requests.includes(w.request_id)) ||
+            this.db.tasks.some(t => t.pending) ||
+            (status.status !== "active" && (existsSync(path.join(this.deps.gamesDir, ".active")) || this.protectedActive())))
+          return denied("recovery_required");
+        if (token_sha256 === digest(this.admin) || token_sha256 === digest(this.player ?? "") ||
+            this.db.used.includes(token_sha256)) return denied("forbidden");
+        if (!task) {
+          task = { task_id, generation: 0, memory: { strategies: [], requests: [] } };
+          this.db.tasks.push(task);
+        }
+        task.generation = this.db.used.push(token_sha256);
+        task.grant_request_id = request_id;
+        this.current = { scope: new PlayerScope(this.deps, this, task.generation, task.memory),
+          task, digest: token_sha256, turn_limit, action_turn_limit, stopping: false, protect: args.protect === true,
+          expires: this.now() + ttl_seconds * 1000 };
+      } else {
+        if (!task || this.current?.task !== task) return denied("wrong_game");
+        if (op === "stop") {
+          this.current.rotating = args.rotate === true && (!this.current.stopping || this.current.rotating === true);
+          this.current.stopping = true;
+        }
+        else if (op === "revoke") {
+          if (status.busy || !this.current.scope.releaseOwnedLease()) return denied("busy");
+          this.current = undefined;
+        } else return denied("usage");
+      }
+      this.db.controls.push(request_id);
+      this.persist();
+      return { ...this.status(task_id, task), request_id };
+    } catch { return denied("registry_error"); }
+  }
+
+  private budget(g: Grant) {
+    const turn = g.task.memory.match?.turn ?? 0;
+    return { turn_limit: g.turn_limit, action_turn_limit: g.action_turn_limit, protect: g.protect,
+      expires_at: new Date(g.expires).toISOString(), stopping: g.stopping, rotating: g.rotating,
+      turn_limit_reached: g.turn_limit !== undefined && turn >= g.turn_limit };
+  }
+
+  private blocked(g: Grant, name: string, args: CliResult) {
+    if (this.broken || this.current !== g || this.now() >= g.expires) return denied("forbidden");
+    if (!writes.has(name) || name === "close_game" || name === "write_notes") return;
+    if (g.protect) return denied("protected");
+    if ((name === "respond" || name === "close-city") && args.dialog_id) return;
+    if (g.stopping) return denied("segment_stopped");
+    const turn = g.task.memory.match?.turn ?? 0;
+    if (name !== "resume_game" && (this.budget(g).turn_limit_reached ||
+        (name === "end-turn" && g.action_turn_limit !== undefined && turn >= g.action_turn_limit)))
+      return denied("turn_limit_reached");
+  }
+
+  async invoke(scope: PlayerScope, name: string, args: CliResult, run: Run, authorize: (forward: Run) => Promise<CliResult>) {
+    if (this.broken) return denied("registry_error");
+    if (scope === this.legacy) {
+      if (this.current || this.protectedActive()) return denied("forbidden");
+      this.busy++;
+      try { return await authorize(run); } finally { this.busy--; }
+    }
+    const g = this.current;
+    if (!g || scope !== g.scope) return denied("forbidden");
+    const refused = this.blocked(g, name, args);
+    if (refused) return refused;
+    if (name === "read_game") return { ...await authorize(run), ...this.budget(g) };
+    const exclusive = writes.has(name) || ["claim", "release", "recover_game"].includes(name);
+    if (this.exclusive || (exclusive && this.busy)) return denied("busy");
+    const task = g.task;
+    if (task.pending && name !== "release") return denied("recovery_required");
+    this.busy++;
+    this.exclusive = exclusive;
+    try {
+      // Giving up the lease cannot settle (or erase) an uncertain operation.
+      if (name === "release") return await authorize(run);
+      const result = await authorize(async input => {
+        // Re-check after async identity checks, immediately before reserving the write.
+        const refused = this.blocked(g, name, args);
+        if (refused) return refused;
+        if (writes.has(name)) {
+          const request_id = args.request_id;
+          if (!validRequestId(request_id)) return denied("usage");
+          if (!this.deps.gate.writeStatus(request_id).requested_write) {
+            task.pending = { command: name, request_id };
+            if ((name === "write_notes" || name === "write_strategy") && typeof args.text === "string") {
+              task.pending.hash = digest(args.text.replace(/\r\n?/g, "\n"));
+              task.pending.turn = task.memory.match?.turn;
+            }
+            this.persist();
+          }
+        }
+        return run(input);
+      });
+      const memory = scope.snapshot();
+      const match = memory.match;
+      if (match && !task.memory.match) {
+        const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
+        if (name !== "start_game" || !result.ok || !row.created || row.turn_records !== 1 || row.review_only ||
+            typeof row.title !== "string" || this.db.tasks.some(t => t.memory.match?.id === match.id))
+          return denied("recovery_required");
+        task.created = row.created;
+      }
+      if (task.pending || JSON.stringify(memory) !== JSON.stringify(task.memory)) {
+        const proof = this.deps.gate.writeStatus(String(args.request_id)).requested_write;
+        if (task.pending && proof && !result.ok && proof.dispatched !== false &&
+            (name === "start_game" || name === "resume_game" || (name === "close_game" && proof.ok)))
+          return { ...result, recovery_required: true };
+        task.memory = memory;
+        delete task.pending;
+        this.persist();
+      }
+      return result;
+    } finally { this.busy--; this.exclusive = false; }
+  }
+}

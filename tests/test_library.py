@@ -19,8 +19,7 @@ class Library(unittest.TestCase):
         self.root = Path(folder.name)
         self.home = self.root / "user"
         self.repo = self.root / "repo"
-        for name in ("cli", "resources"):
-            shutil.copytree(ROOT / name, self.repo / name)
+        shutil.copytree(ROOT / "cli", self.repo / "cli")
         self.env = dict(os.environ, CIV2AGENT_HOME=str(self.home), CIV2AGENT_GAMES_DIR="")
 
     def call(self, op, ok=True, **a):
@@ -33,36 +32,31 @@ class Library(unittest.TestCase):
         self.assertEqual(out["ok"], ok, out)
         return out
 
-    def test_materials_and_memory(self):
-        guide = dict(kind="guides", name="coast")
-        self.call("put", **guide, text="沿海")
-        new = self.invoke("civ2session.py", ["new", "--request", "目标", "--guide", "coast"], {}, True)
-        self.call("put", **guide, text="新版", previous="沿海")
-        self.call("put", **guide, text="覆盖", ok=False)
-        self.assertEqual(self.call("read", **guide, version="000001")["text"], "沿海")
-        self.assertEqual(self.call("get_context", id=new["id"])["guide"], "沿海")
-        self.call("write_notes", id=new["id"], text="局外写入", ok=False)
-        self.call("put", kind="rules", name="basic", text="覆盖", ok=False)
-        self.call("put", kind="guides", name="../evil", text="越界", ok=False)
+    def test_game_presets_only(self):
+        preset = dict(kind="presets", name="coast")
+        first = '{"difficulty":"king"}'
+        self.call("put", **preset, text=first)
+        self.call("put", **preset, text="{}", previous=first)
+        self.call("put", **preset, text=first, ok=False)
+        self.assertEqual(self.call("read", **preset, version="000001")["text"], first)
+        self.assertEqual(self.call("read", **preset)["text"], "{}")
+        self.assertEqual(self.call("history", **preset)["versions"], ["000001"])
+        self.assertEqual(self.call("list", kind="presets")["items"][0]["name"], "coast")
+        for kind in ("guides", "rules"):
+            self.call("put", kind=kind, name="coast", text="{}", ok=False)
+        self.call("put", kind="presets", name="../evil", text="{}", ok=False)
         self.call("put", kind="presets", name="bad", text='{"unknown":1}', ok=False)
-        self.call("put", kind="presets", name="king", text='{"difficulty":"king"}')
-        self.assertEqual(self.call("read", kind="presets", name="king")["text"], '{"difficulty":"king"}')
 
     def test_import(self):
-        data = base64.b64encode(bytes(range(256))).decode()
-        self.call("import_save", id="roman", data=data)
-        self.call("import_save", id="roman", data="AAAA", ok=False)
+        from test_session import native
+        data = base64.b64encode(native(266)).decode()
+        self.call("import_save", id="roman", data=data, ok=False)
+        self.call("import_save", id="roman", data=data, record_mode="managed", ok=False)
+        self.call("import_save", id="roman", data="AAAA", record_mode="generic", ok=False)
+        self.call("import_save", id="roman", data=data, record_mode="generic")
+        self.call("import_save", id="roman", data=data, record_mode="generic", ok=False)
         self.assertEqual(self.call("export_save", id="roman", name="import.SAV")["data"], data)
         self.call("export_save", id="roman", name="../session.json", ok=False)
-
-    def test_copy_legacy(self):
-        games = self.repo / "games"
-        (games / "old").mkdir(parents=True)
-        (games / "old/session.json").write_text('{"id":"old"}')
-        (games / ".active").touch()
-        self.call("migrate", ok=False)
-        (games / ".active").unlink()
-        self.call("migrate")
-        self.call("migrate", ok=False)
-        self.assertEqual(self.call("get_context", id="old")["id"], "old")
-        self.assertTrue((games / "old/session.json").is_file())
+        record = json.loads((self.home / "games/roman/session.json").read_bytes())
+        self.assertEqual((record["turn_records"], record["record_mode"], record["imported"]), (2, "generic", True))
+        self.assertIn("import.SAV", record["save_receipts"])

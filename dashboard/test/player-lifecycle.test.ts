@@ -13,11 +13,16 @@ import type { PlayerScope } from "../src/player.js";
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const write = (file: string, data: unknown) => writeFileSync(file, JSON.stringify(data));
 const base = { id: "match", instance_id: "1".repeat(32), turn: 3, game_pid: 42, player_view: 1,
-  created: "original", title: "original-title", status: "active", latest_save: "T0003.SAV", turn_records: 1 };
+  created: "original", title: "original-title", status: "active", latest_save: "T0003.SAV", turn_records: 2, record_mode: "generic", lifecycle: 1 };
 const { id, instance_id, turn } = base;
 const board = { ...base, ok: true, in_game: true, civ: { name: "A" }, cities: [], tiles: [],
   units: [{ id: 3456, index: 123 }], active_unit: 123 };
 const raw = (value: CliResult) => async () => value;
+
+function createGame(dir:string) {
+  mkdirSync(path.join(dir,"executions"), {recursive:true});
+  write(path.join(dir,"executions","head.json"),{seq:0,hash:""});
+}
 
 function fixture(t: TestContext) {
   const gamesDir = mkdtempSync(path.join(tmpdir(), "civ2-life-"));
@@ -31,10 +36,10 @@ function fixture(t: TestContext) {
   function gateway(confirm?: (lease: string) => Promise<boolean>) {
     const gate = new Gate(60000, clock, undefined, confirm, gamesDir);
     const lifecycle = new PlayerLifecycle({ gamesDir, gate, playTools: [], session: "", python: "",
-      ctl: "", readSnapshot: () => EMPTY, onActivity() {} }, "admin", "legacy", clock);
+      ctl: "", readSnapshot: () => EMPTY, onActivity() {} }, "admin", clock);
     const control = (op: string, args: CliResult = {}) =>
       lifecycle.control({ op, task_id: "a", request_id: randomUUID(), ...args });
-    const grant = (token: string, args?: CliResult) => control("grant", { token_sha256: sha(token), ...args });
+    const grant = (token: string, args?: CliResult) => control("grant", { token_sha256: sha(token), record_mode: "generic", ...args });
     const player = (token: string) => {
       const scope = lifecycle.authenticate(token);
       assert.ok(scope);
@@ -48,13 +53,13 @@ function fixture(t: TestContext) {
     async function mutate(scope: PlayerScope, command: string, lease: string, args: CliResult, run: () => Promise<CliResult>) {
       const input = { lease, ...(command === "start_game" ? {} : { id, instance_id, turn }), ...args };
       return scope.call(command, input, a => runMutation(gate, command, lease, "mcp", run, undefined,
-        args.request_id as string, a, scope.needsLiveLease(command)));
+        args.request_id as string, a));
     }
     async function start(beforeReturn?: () => void) {
       assert.ok(grant("first", { ttl_seconds: 10 }).ok);
       const p = player("first"), lease = await claim(p);
       await mutate(p, "start_game", lease, { request_id: "start", title: base.title }, async () => {
-        mkdirSync(dir);
+        createGame(dir);
         write(session, base);
         write(lock, { id, instance_id, dir });
         beforeReturn?.();
@@ -89,25 +94,21 @@ test("a lost start reply and a crash after journal commit restore one owner, nev
   assert.equal(receipt.id, id);
 });
 
-test("handoff requires a fresh lease, recovery, complete state, new references and a current plan", async t => {
+test("handoff requires a fresh lease, recovery, complete state, new references and a matching record mode", async t => {
   const f = fixture(t), a = f.gateway();
   const { p, lease } = await a.start();
   const old = (await p.call("state", {}, raw(board))).active_unit;
-  assert.ok((await a.mutate(p, "write_notes", lease, { text: "memo", request_id: "notes" }, raw({ ok: true }))).ok);
-  const plan = { text: "steps remain", steps: ["step one"], request_id: "prev" };
-  assert.ok((await a.mutate(p, "write_strategy", lease, plan, raw({ ok: true, plan_id: "prev" }))).ok);
   assert.equal(a.control("revoke").granted, false);
   assert.equal((await p.call("list_games", {}, raw({}))).ok, false);
   const b = f.gateway();
   assert.ok(b.grant("next", { id, action_turn_limit: turn }).ok);
   const q = b.player("next"), current = await b.claim(q);
   assert.notEqual(lease, current);
-  const action = { id, instance_id, turn, lease: current, request_id: "move", plan_id: "prev", step: 1, unit: old };
+  const action = { id, instance_id, turn, lease: current, request_id: "move", unit: old };
   const unverified = () => q.call("move", action, raw({ ok: true }));
   assert.equal((await unverified()).next, "recover_game");
   assert.equal(b.control("status").held_by_task, true);
   assert.equal(b.control("status").verification_required, "recover_game");
-  assert.equal(b.control("status").plan_authorized, false);
   assert.equal((await q.call("recover_game", { ...action, lease }, raw(board))).error, "forbidden");
   const recovered = { ...base, ok: true, state: board, in_game: true };
   assert.equal((await q.call("recover_game", { id, instance_id, lease: current }, raw(recovered))).ok, true);
@@ -115,30 +116,21 @@ test("handoff requires a fresh lease, recovery, complete state, new references a
   assert.equal((await unverified()).next, "state");
   assert.equal(b.control("status").verification_required, "state");
   const fresh = (await q.call("state", {}, raw(board))).active_unit;
-  assert.equal(b.control("status").plan_authorized, true);
   assert.notEqual(old, fresh);
-  assert.equal((await unverified()).error, "plan_required");
-  const memory = raw({ ok: true, notes: "memo", strategy: "steps remain", truncated: false });
-  assert.equal((await q.call("read_record", { id, part: "notes" }, memory)).notes, "memo");
-  assert.equal((await q.call("read_record", { id, part: "strategy", turn }, memory)).strategy, "steps remain");
-  assert.equal((await q.call("read_record", { id, part: "strategy", turn: turn+1 }, memory)).ok, false);
-  assert.equal((await q.call("read_record", { id, part: "notes" }, raw({ ok: true, truncated: false, notes: "other" }))).ok, false);
-  const r = await b.mutate(q, "write_strategy", current, { ...plan, request_id: "new" }, raw({ ok: true, plan_id: "new" }));
-  assert.equal(r.steps_count, 1);
-  assert.equal((await q.call("move", { ...action, plan_id: "new" }, raw({ ok: true }))).ok, false);
-  assert.equal((await q.call("end-turn", { ...action, plan_id: "new" }, raw({ ok: true }))).error, "turn_limit_reached");
-  const move = await b.mutate(q, "move", current, { ...action, plan_id: "new", unit: fresh },
+  assert.equal((await unverified()).error, "forbidden");
+  assert.equal((await q.call("move", { ...action, unit: fresh, plan_id: "new" }, raw({ ok: true }))).ok, false);
+  assert.equal((await q.call("end-turn", action, raw({ ok: true }))).error, "turn_limit_reached");
+  const move = await b.mutate(q, "move", current, { ...action, unit: fresh },
     raw({ ok: true, dispatched: true, game_pid: base.game_pid, turn_after: turn }));
-  assert.equal(move.plan_id, "new");
-  assert.equal(move.step, 1);
-  assert.doesNotMatch(readFileSync(f.file, "utf8"), new RegExp('"memo"|steps remain|' + current + "|" + lease));
+  assert.equal(move.ok, true);
+  assert.doesNotMatch(readFileSync(f.file, "utf8"), new RegExp(current + "|" + lease));
 });
 
 test("in-flight operations drain before rotation, stop has pause priority, expiry revokes writers", async t => {
   const f = fixture(t), a = f.gateway();
   const { p, lease } = await a.start();
   await p.call("state", {}, raw(board));
-  const r = await a.mutate(p, "write_notes", lease, { text: "memo", request_id: "n" }, async () => {
+  const r = await a.mutate(p, "rates", lease, { request_id: "n" }, async () => {
     assert.equal(a.control("stop", { rotate: true }).rotating, true);
     assert.equal(a.control("revoke").error, "busy");
     assert.equal(a.grant("next", { id }).error, "busy");
@@ -148,7 +140,7 @@ test("in-flight operations drain before rotation, stop has pause priority, expir
   assert.equal((await p.call("read_game", {}, raw({}))).rotating, true);
   assert.equal(a.control("stop").rotating, false);
   assert.equal(a.control("stop", { rotate: true }).rotating, false);
-  assert.equal((await p.call("write_strategy", { turn }, raw({ ok: true }))).error, "segment_stopped");
+  assert.equal((await p.call("rates", { turn }, raw({ ok: true }))).error, "segment_stopped");
   f.advance(10000);
   assert.equal(a.lifecycle.authenticate("first"), undefined);
   assert.equal((await p.call("state", {}, raw(board))).ok, false);
@@ -156,7 +148,7 @@ test("in-flight operations drain before rotation, stop has pause priority, expir
   assert.equal(a.gate.owns(lease, "mcp"), false);
   const after = a.player("after");
   assert.equal((await after.call("read_game", {}, raw({}))).turn_limit_reached, true);
-  assert.equal((await after.call("write_strategy", { id }, raw({}))).error, "turn_limit_reached");
+  assert.equal((await after.call("rates", { id }, raw({}))).error, "turn_limit_reached");
 });
 
 test("pause survives restart and another task, resume only the exact owned save with a new instance", async t => {
@@ -177,9 +169,7 @@ test("pause survives restart and another task, resume only the exact owned save 
   await b.claim(other);
   assert.equal(b.control("status").held, true);
   assert.equal(b.control("status").held_by_task, false);
-  assert.equal(b.control("status").plan_authorized, false);
   assert.equal(b.control("status", { task_id: "b" }).held_by_task, true);
-  assert.equal(b.control("status", { task_id: "b" }).plan_authorized, false);
   assert.deepEqual((await other.call("list_games", {}, raw({}))).games, []);
   assert.equal((await other.call("read_record", { id, part: "notes" }, raw({}))).ok, false);
   assert.ok(b.control("revoke", { task_id: "b" }).ok);
@@ -205,11 +195,9 @@ test("committed end-turn and close survive a lost gateway reply without replay",
   const f = fixture(t), a = f.gateway();
   const { p, lease } = await a.start();
   await p.call("state", {}, raw(board));
-  await a.mutate(p, "write_strategy", lease, { request_id: "plan", text: "advance", steps: ["end"] },
-    raw({ ok: true, plan_id: "plan" }));
   let image!: Buffer;
   const next = { ...base, turn: 4, latest_save: "T0004.SAV" };
-  await a.mutate(p, "end-turn", lease, { request_id: "advance", plan_id: "plan", step: 1 }, async () => {
+  await a.mutate(p, "end-turn", lease, { request_id: "advance" }, async () => {
     image = readFileSync(f.file);
     write(f.session, next);
     return { ...next, ok: true, dispatched: true, turn_before: turn, turn_after: 4, turn_advanced: true };
@@ -275,7 +263,7 @@ test("a lost start may release without clearing pending and recover through the 
   assert.equal(a.grant("one", { request_id: "grant-one" }).grant_request_id, "grant-one");
   const p = a.player("one"), lease = await a.claim(p);
   const lost = await a.mutate(p, "start_game", lease, { request_id: "uncertain" }, async () => {
-    mkdirSync(f.dir);
+    createGame(f.dir);
     write(f.lock, { id, instance_id, dir: f.dir });
     write(f.session, base);
     return { ok: false, error: "timeout" };
@@ -318,8 +306,8 @@ test("live writes verify the DLL under the gate lock, not during creation or rea
   assert.equal(checked.length, 0);
   await p.call("state", {}, raw(board));
   const run = async () => { writes++; return { ok: true }; };
-  for (const op of ["write_notes", "write_strategy"]) {
-    const reply = await a.mutate(p, op, lease, { text: "plan", steps: ["step"], request_id: op }, run);
+  for (const op of ["rates", "end-turn"]) {
+    const reply = await a.mutate(p, op, lease, { request_id: op }, run);
     assert.equal(reply.error, "lease_unsynced");
     assert.equal(reply.dispatched, false);
   }
@@ -330,12 +318,12 @@ test("live writes verify the DLL under the gate lock, not during creation or rea
   const q = a.player("next"), next = await a.claim(q);
   const recovered = await q.call("recover_game", { id, instance_id, lease: next }, async input =>
     runMutation(a.gate, "recover_game", next, "mcp", raw({ ...base, ok: true, state: board, in_game: true }),
-      undefined, undefined, input, q.needsLiveLease("recover_game")));
+      undefined, undefined, input));
   assert.ok(recovered.ok);
   assert.equal(checked.length, 2);
   await q.call("state", {}, raw(board));
   synced = true;
-  assert.ok((await a.mutate(q, "write_notes", next, { text: "note", request_id: "sync" }, run)).ok);
+  assert.ok((await a.mutate(q, "rates", next, { request_id: "sync" }, run)).ok);
   assert.equal(writes, 1);
   assert.deepEqual(checked, [lease, lease, next]);
 });
@@ -355,12 +343,11 @@ test("protect is restricted to a live owned match and stale management operation
   const q = b.player("protect"), lease = await b.claim(q);
   await q.call("recover_game", { id, instance_id, lease }, raw({ ...base, ok: true, state: board, in_game: true }));
   await q.call("state", {}, raw(board));
-  for (const name of ["start_game", "resume_game", "move", "end-turn", "write_strategy", "close-city", "respond"]) {
-    const denied = await q.call(name, { id, instance_id, lease, dialog_id: "current", decision: "answer" }, raw({ ok: true }));
+  for (const name of ["start_game", "resume_game", "move", "end-turn", "close-city", "respond"]) {
+    const denied = await q.call(name, { id, instance_id, lease, dialog_id: "current" }, raw({ ok: true }));
     assert.equal(denied.error, "protected");
     assert.equal(denied.dispatched, false);
   }
-  assert.ok((await b.mutate(q, "write_notes", lease, { request_id: "note", text: "memo" }, raw({ ok: true }))).ok);
   assert.equal(b.control("revoke", { generation: second.generation }).held, false);
 });
 
@@ -370,7 +357,7 @@ test("managed v2 can answer each confirmed dialog while the new turn checkpoint 
   const p = a.player("seg"), lease = await a.claim(p);
   const active = {...base, turn_records:2, record_mode:"managed"};
   const result = await a.mutate(p, "start_game", lease, {request_id:"start"}, async () => {
-    mkdirSync(f.dir);
+    createGame(f.dir);
     write(f.session,active);
     write(f.lock,{id,instance_id,dir:f.dir});
     return {ok:true,...active};
@@ -421,7 +408,7 @@ test("registration cannot survive a restart or new grant and cannot be reassigne
   const p=a.player("old"),lease=await a.claim(p);
   const active={...base,turn_records:2,record_mode:"managed"};
   await a.mutate(p,"start_game",lease,{request_id:"start"},async()=>{
-    mkdirSync(f.dir);
+    createGame(f.dir);
     write(f.session,active);
     write(f.lock,{id,instance_id,dir:f.dir});
     return {ok:true,...active};
@@ -447,4 +434,20 @@ test("registration cannot survive a restart or new grant and cannot be reassigne
   const refused=await b.mutate(q,"end-turn",current,{request_id:"planned"},async()=>assert.fail("stale dispatch"));
   assert.equal(refused.error,"registration_required");
   assert.equal(b.gate.writeStatus("planned").requested_write,null);
+});
+
+
+test("no implicit mode for new grants or persisted tasks", t => {
+  const f = fixture(t), gateway = f.gateway();
+  for (const record_mode of [undefined, "v1", "", true]) {
+    assert.equal(gateway.grant("token", {record_mode}).error, "usage");
+    assert.equal(gateway.lifecycle.authenticate("token"), undefined);
+  }
+  assert.ok(gateway.grant("token").granted);
+  const { registry } = JSON.parse(readFileSync(f.file, "utf8"));
+  delete registry.tasks[0].record_mode;
+  write(f.file, {registry, checksum: sha(JSON.stringify(registry))});
+  const reboot = f.gateway();
+  assert.equal(reboot.grant("new").ok, false);
+  assert.equal(reboot.lifecycle.authenticate("token"), undefined);
 });

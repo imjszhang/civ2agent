@@ -22,45 +22,49 @@ function host(dir: string, synced = true) {
 }
 const noWrite = async (): Promise<never> => assert.fail("a blocked operation ran");
 
-test("a lost strategy reply requires the exact ordered steps and both projections", async t => {
+test("resolving a lost import requires the exact SAV, version and generic mode", async t => {
   const root = temp(t);
-  const agent = join(root, ctx.id, "agent");
-  mkdirSync(join(agent, "decisions"), {recursive:true});
-  mkdirSync(join(agent, "strategy"));
-  const plan = {...ctx, text:"T1", steps:["建城", "结束回合"], reason:"首都"};
-  const live = {...ctx, active:true, in_game:true, game_pid:42};
-  writeFileSync(join(root, ctx.id, "session.json"), JSON.stringify(live));
-  writeFileSync(join(agent, "strategy.md"), plan.text);
-  writeFileSync(join(agent, "strategy", "T0001.md"), plan.text);
-  await host(root).submit("lost-plan", async () => ({ok:false, error:"timeout"}), plan, "write_strategy");
+  const data = Buffer.from("test").toString("base64");
+  const args = { id: "saved", data, record_mode:"generic" };
+  await host(root).submit("lost-import", async () => ({ok:false, error:"timeout"}), args, "import_save");
   const {gate,lease,submit} = host(root);
-  const recover = () => runMutation(gate, "recover_game", lease, "mcp",
-    async () => ({ok:true,...live}), undefined, undefined, {...ctx, resolve_request_id:"lost-plan"});
-  const publish = (steps: string[]) => writeFileSync(join(agent, "decisions", "T0001.jsonl"),
-    JSON.stringify({...plan, steps, kind:"plan", request_id:"lost-plan"}) + "\n");
-  publish([...plan.steps].reverse());
-  assert.equal((await recover()).recovery_required, true);
-  publish(plan.steps);
-  assert.equal((await recover()).recovery_required, false);
-  assert.equal((await submit("lost-plan", noWrite, plan, "write_strategy")).error, "duplicate_request");
+  const recover = () => runMutation(gate, "recover_game", lease, "mcp", async () => ({ok:true}),
+    undefined, undefined, {resolve_request_id:"lost-import"});
+  const dir = join(root,args.id);
+  mkdirSync(join(dir,"saves"),{recursive:true});
+  mkdirSync(join(dir,"executions"));
+  writeFileSync(join(dir,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
+  const publish = (record_mode:string, turn_records:number) => writeFileSync(join(dir,"session.json"),
+    JSON.stringify({id:args.id, record_mode,lifecycle:1,turn_records,latest_save:"import.SAV",imported:true}));
+  writeFileSync(join(dir,"saves","import.SAV"),"test");
+  publish("managed",2);
+  assert.equal((await recover()).recovery_required,true);
+  publish("generic",1);
+  assert.equal((await recover()).recovery_required,true);
+  publish("generic",2);
+  writeFileSync(join(dir,"saves","import.SAV"),"other");
+  assert.equal((await recover()).recovery_required,true);
+  writeFileSync(join(dir,"saves","import.SAV"),"test");
+  assert.equal((await recover()).recovery_required,false);
+  assert.equal((await submit("lost-import",noWrite,args,"import_save")).error,"duplicate_request");
 });
 
 test("lost replies, 512 newer operations and a restart cannot replay a logical write", async t => {
   const dir = temp(t);
   const { gate, lease, submit } = host(dir);
-  const secret = "private strategy";
-  const args = { ...ctx, text: secret, lease };
+  const secret = "unpublished city name";
+  const args = { ...ctx, name: secret, lease };
   let writes = 0;
-  await submit("one", async () => { writes++; return { ok: true, reason: secret, lease }; }, args, "write_notes");
+  await submit("one", async () => { writes++; return { ok: true, reason: secret, lease }; }, args, "found-city");
   for (let i = 0; i < 513; i++) {
     assert.equal((await submit("other-" + i, async () => ({ ok: true }))).ok, true);
   }
   const next = host(dir);
   assert.notEqual(lease, next.lease);
-  const request = { text: secret, lease: next.lease, ...ctx };
-  assert.equal((await next.submit("one", noWrite, request, "write_notes")).error, "duplicate_request");
-  for (const changed of [{ id: "same-leader" }, { instance_id: "b".repeat(32) }, { text: secret + "1" }])
-    assert.equal((await next.submit("one", noWrite, { ...request, ...changed }, "write_notes")).error, "request_conflict");
+  const request = { name: secret, lease: next.lease, ...ctx };
+  assert.equal((await next.submit("one", noWrite, request, "found-city")).error, "duplicate_request");
+  for (const changed of [{ id: "same-leader" }, { instance_id: "b".repeat(32) }, { name: secret + "1" }])
+    assert.equal((await next.submit("one", noWrite, { ...request, ...changed }, "found-city")).error, "request_conflict");
   assert.equal(writes, 1);
   assert.deepEqual(next.gate.writeStatus("one").requested_write, gate.writeStatus("one").requested_write);
   const path = join(dir, ".operations");
@@ -178,8 +182,9 @@ test("an interrupted new game is recovered by its unique command log and live in
   assert.equal(first.gate.begin("start_game", first.lease, "mcp", "new", {spec:{}}).ok, true);
   assert.ok(first.gate.dispatch());
   const { gate, lease } = host(dir);
-  const data = { ...ctx, game_pid:42 };
-  mkdirSync(join(dir, ctx.id));
+  const data = { ...ctx, game_pid:42, turn_records:2, lifecycle:1,record_mode:"generic" };
+  mkdirSync(join(dir, ctx.id,"executions"),{recursive:true});
+  writeFileSync(join(dir,ctx.id,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
   writeFileSync(join(dir, ctx.id, "session.json"), JSON.stringify(data));
   const recover = (id: string) => runMutation(gate, "recover_game", lease, "mcp",
     async () => ({ ...data, active:true, in_game:true, ok:true }), undefined, undefined, { ...ctx, resolve_request_id:id });

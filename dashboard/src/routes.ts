@@ -1,8 +1,7 @@
 import { library, libraryOps } from "./library.js";
 import type { Desktop } from "./desktop.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "./cli.js";
 import { FILE_TYPES, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
@@ -13,7 +12,6 @@ import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
 import { pageRecord } from "./atlas.js";
-import { ruleHash } from "./record.js";
 import { readActive } from "./follow.js";
 import { CHECKPOINT_MS, expectedArgs, openGame, runSession, sessionEnv } from "./session.js";
 import type { DashboardOptions } from "./server.js";
@@ -122,6 +120,10 @@ export function createRouter(deps: RouteDeps) {
     }
     const args = body.args && typeof body.args === "object" && !Array.isArray(body.args)
       ? body.args as Record<string, unknown> : {};
+    if (["decision","plan_id","step","guide","rule","record_mode"].some(k => k in body || k in args)) {
+      sendJson(res, 400, {ok:false, error:"usage", dispatched:false});
+      return;
+    }
     const result = await runMutation(gate, tool, lease, "page", async () => {
       if (tool === "checkpoint") {
         return runSession(options.python, options.session, options.gamesDir, ["checkpoint", ...expectedArgs(body)], CHECKPOINT_MS, lease, { request_id: body.request_id });
@@ -138,85 +140,6 @@ export function createRouter(deps: RouteDeps) {
       return;
     }
     try { await operation(); } finally { gate.endSideWrite(); }
-  }
-
-  let writingRule = false;
-  async function handleGameRule(req: IncomingMessage, res: ServerResponse, url: URL) {
-    if (req.method === "POST" && !contentTypeIs(req, "application/json")) {
-      sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/json" });
-      return;
-    }
-    const active = await readActive(options.gamesDir);
-    if (!active) {
-      sendJson(res, 400, { ok: false, error: "usage", reason: "没有正在进行的局" });
-      return;
-    }
-    if (req.method === "GET") {
-      const version = url.searchParams.get("version");
-      const args = ["rule", active.dir];
-      if (version) args.push("--version", version);
-      const result = await runSession(options.python, options.session, options.gamesDir, args, 8000);
-      sendJson(res, result.ok === true ? 200 : 400, result);
-      return;
-    }
-    if (req.method !== "POST") {
-      sendJson(res, 405, { ok: false, error: "usage", reason: "用 POST" });
-      return;
-    }
-    let body: Record<string, unknown>;
-    try {
-      const text = await readRaw(req);
-      const parsed: unknown = text ? JSON.parse(text) : {};
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("请求不是对象");
-      body = parsed as Record<string, unknown>;
-    } catch (cause) {
-      sendJson(res, 400, { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "请求不是 JSON" });
-      return;
-    }
-    if (body.id !== undefined && body.id !== active.id) {
-      sendJson(res, 409, { ok: false, error: "changed", reason: "现场已切换，请重新打开法则" });
-      return;
-    }
-    if (writingRule) {
-      sendJson(res, 409, { ok: false, error: "busy", reason: "正在写入法则，请稍后再试" });
-      return;
-    }
-    writingRule = true;
-    try {
-      if (body.expectedHash !== undefined && body.expectedHash !== await ruleHash(active.dir)) {
-        sendJson(res, 409, { ok: false, error: "changed", reason: "法则已被修改，请重新载入后对比草稿。" });
-        return;
-      }
-      const lock = await readActive(options.gamesDir);
-      if (!lock || active.dir !== lock.dir) {
-        sendJson(res, 409, { ok: false, error: "changed", reason: "现场已切换，请重新打开法则" });
-        return;
-      }
-      await writeRule(body, active.dir, res);
-    } finally {
-      writingRule = false;
-    }
-  }
-
-  async function writeRule(body: Record<string, unknown>, dir: string, res: ServerResponse) {
-    if (typeof body.use === "string") {
-      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", dir, "--use", body.use], 8000);
-      sendJson(res, result.ok === true ? 200 : 400, result);
-      return;
-    }
-    if (typeof body.text !== "string") {
-      sendJson(res, 400, { ok: false, error: "usage", reason: "要保存法则的全文，或用 use 换一套" });
-      return;
-    }
-    const folder = await mkdtemp(path.join(tmpdir(), "civ2-rule-"));
-    const file = path.join(folder, "rule.md");
-    try {
-      await writeFile(file, body.text, "utf8");
-      const result = await runSession(options.python, options.session, options.gamesDir, ["rule", dir, "--file", file], 8000);
-      sendJson(res, result.ok === true ? 200 : 400, result);
-    } finally {
-      await rm(folder, { recursive: true, force: true });
-    }
   }
 
   const table: { test: (url: URL, req: IncomingMessage) => boolean; run: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> }[] = [
@@ -309,7 +232,9 @@ export function createRouter(deps: RouteDeps) {
         }
         try {
           const { op, ...args } = JSON.parse((await readBytes(req, 24 * 1024 * 1024)).toString("utf8"));
-          if (!libraryOps.includes(op)) throw new Error("无效资料操作");
+          if (!libraryOps.includes(op) ||
+              (["list", "read", "put", "history"].includes(op) && args.kind !== "presets") ||
+              (op === "import_save" && args.record_mode !== "generic")) throw new Error("无效资料操作");
           const call = async () => {
             const result = await library(options, op, args);
             sendJson(res, result.ok ? 200 : 400, result);
@@ -346,7 +271,10 @@ export function createRouter(deps: RouteDeps) {
         const found = openGame(options.gamesDir, decodeURIComponent(packed?.[1] ?? ""));
         if (found.ok !== true) { sendJson(res, 400, found); return; }
         try {
-          const archive = await packGame(found.dir, url.searchParams.get("mode") === "review");
+          const modes = url.searchParams.getAll("mode");
+          if (modes.length && (modes.length !== 1 || modes[0] !== "review"))
+            throw Error("不支持的导出模式");
+          const archive = await packGame(found.dir, modes[0] === "review");
           const id = path.basename(found.dir);
           const etag = '"'+archive.sha256+'"';
           if (req.headers["if-match"] && req.headers["if-match"] !== etag) {
@@ -384,22 +312,6 @@ export function createRouter(deps: RouteDeps) {
         } catch (cause) {
           sendJson(res, 400, { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "包读不了" });
         }
-      },
-    },
-    {
-      test: (url, req) => url.pathname === "/rules" && req.method === "GET",
-      run: async (req, res) => {
-        if (deny(req, res, false)) return;
-        const listed = await runSession(options.python, options.session, options.gamesDir, ["rules"], 8000);
-        sendJson(res, listed.ok === true ? 200 : 400, listed);
-      },
-    },
-    {
-      test: url => url.pathname === "/rule",
-      run: async (req, res, url) => {
-        if (deny(req, res, false)) return;
-        if (req.method === "POST") await sideWrite(res, () => handleGameRule(req, res, url));
-        else await handleGameRule(req, res, url);
       },
     },
   ];

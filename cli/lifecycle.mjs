@@ -38,7 +38,7 @@ function location(dir, name) {
 function load({root,file}) {
   checked(lstatSync(root).isDirectory() && lstatSync(file).isFile(),'invalid_task_path');
   const task = read(file);
-  checked(task.schema === 1 && task.task_id === task.title && /^civ2-[a-f0-9-]{36}$/.test(task.task_id),'invalid_task');
+  checked(task.schema === 1 && ['managed','generic'].includes(task.recordMode) && task.task_id === task.title && /^civ2-[a-f0-9-]{36}$/.test(task.task_id),'invalid_task');
   return task;
 }
 function acquire(lock) {
@@ -150,13 +150,11 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
       /^[a-f0-9]{32}$/.test(instance_id),'incomplete_remote');
     const identity = {recordMode:task.recordMode,id,turn,game_pid,instance_id,created,status,latest_save,title:task.title,generation,grant_request_id};
     const observed = known.instance_id===instance_id && known.turn===turn && known.game_pid===game_pid;
-    const marker = known===task ? task.marker : last.marker;
-    const planTurn = observed ? known.planTurn : undefined;
     const proof = await sync({id,title:task.title,turn,sequence:observed?known.sequence:0,
-      record_mode:task.recordMode,marker,planTurn,phase:report.op,runId:last.runId});
-    const head = proof.decisions;
-    checked(proof.id===id && proof.created===created && proof.status===status && proof.instance_id===instance_id &&
-      proof.turn===turn && proof.latest_save===latest_save && proof.version && proof.record_mode===task.recordMode && head?.format===(task.recordMode?'v2':'v1') &&
+      record_mode:task.recordMode,phase:report.op,runId:last.runId});
+    const head = proof.executions;
+    checked(!Object.hasOwn(proof,'decisions') && proof.id===id && proof.created===created && proof.status===status && proof.instance_id===instance_id &&
+      proof.turn===turn && proof.latest_save===latest_save && proof.version && proof.record_mode===task.recordMode && head?.format==='v2' &&
       Number.isSafeInteger(head.seq) && head.seq>=task.sequence && head.pending===0 &&
       (head.seq===0 ? head.hash==='' : /^[a-f0-9]{64}$/.test(head.hash)),'unconfirmed_archive');
     const initial = turn===1 && head.seq===0 && status==='active' && latest_save==='T0001.SAV';
@@ -167,14 +165,13 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
       proof.pause_state_sha256===known.state_sha256;
     const complete = observed && known.state_sha256 && known.continuity_sha256 &&
       known.sequence===head.seq && (known.latest_save===latest_save || (pauseMatches && latest_save.startsWith('P'))) &&
-      (known!==task || (task.hash===head.hash && task.strategy_sha256===proof.strategy_sha256));
+      (known!==task || task.hash===head.hash);
     if (status==='ended') {
       checked(['victory','defeat'].includes(remote.outcome) && remote.outcome===proof.outcome &&
         remote.restored===true,'outcome_unconfirmed');
       identity.outcome = remote.outcome;
     } else if (!protect) {
       checked(complete,'missing_observation');
-      checked(task.recordMode || initial || (marker && proof.notes_verified && (!planTurn || proof.strategy_sha256)),'handoff_missing');
       if (status==='paused') checked(pauseMatches,'pause_unconfirmed');
     }
     const after = await command(control,task,'status');
@@ -183,12 +180,11 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
     if (status==='ended') checked(after.outcome===identity.outcome && after.restored===true,'outcome_unconfirmed');
     const evidence = {...identity,generation,hash:head.hash,sequence:head.seq,version:proof.version,
       state_sha256:complete?known.state_sha256:undefined,continuity_sha256:complete?known.continuity_sha256:undefined,
-      strategy_sha256:proof.strategy_sha256,planTurn,marker:proof.notes_verified?marker:undefined,
       closed:status==='paused' || status==='ended',stopping:false,
-      bootstrap:initial && !proof.notes_verified,reason:'reconciled'};
+      reason:'reconciled'};
     if (!protect) await verifyPlayer({...task,...evidence},verifyPrivate);
     Object.assign(report,{ok:true,id,turn,version:proof.version,sequence:head.seq,generation,initial,
-      baseline:Boolean(complete),notes_verified:proof.notes_verified,outcome:identity.outcome});
+      baseline:Boolean(complete),outcome:identity.outcome});
     return evidence;
   } catch (e) {
     report.error = e.lifecycle || 'inspection_failed';
@@ -201,10 +197,10 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
 // Time limits use a soft gate stop followed by a separate hard cancellation.
 // The next executor cannot start before release, archive and revoke all agree.
 export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,segmentMs=42*60000,graceMs=3*60000,
-    control,sync,execute,stateDigest,recordMode,verifyPrivate,progress=()=>{},clock=realClock}) {
+    control,sync,execute,stateDigest,recordMode,verifyPrivate,yieldOnHandoff=false,progress=()=>{},clock=realClock}) {
   const files = location(dir,name);
   const protect = op==='protect';
-  checked([undefined,'managed','generic'].includes(recordMode),'invalid_record_mode');
+  checked(['managed','generic'].includes(recordMode),'invalid_record_mode');
   checked(['new','resume','reconcile','protect'].includes(op),'invalid_operation');
   if (op==='new') {
     checked(recordMode!=='managed' || typeof verifyPrivate==='function','missing_private_verifier');
@@ -218,7 +214,6 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
   let task;
   try {
     task = load(files);
-    if (op==='reconcile' || protect) recordMode ??= task.recordMode;
     checked(task.recordMode===recordMode,'different_record_mode');
     if (op==='reconcile' || protect) {
       const evidence = await reconcile(files,task,control,sync,protect,verifyPrivate);
@@ -259,7 +254,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
       const finish = start===changeAt ? 'change' : limit===target || limit===9999 ? 'pause' : 'handoff';
       const segment = {recordMode,runId:'civ2-'+randomUUID(),segment:task.segments.length+1,mode,start,limit,finish,
         invocation:task.invocation,target,budget,deadline,
-        started:now(),marker:'handoff-'+randomUUID().slice(0,12),status:'starting',protect,grant_request_id:randomUUID()};
+        started:now(),status:'starting',protect,grant_request_id:randomUUID()};
       const {runId} = segment;
       const previous = {...task};
       task.segments.push(segment);
@@ -282,25 +277,23 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,planTurn,instance_id,phase}) {
+      function archive({id,turn,sequence,instance_id,phase}) {
         const pre = phase==='preflight';
-        const boundary = pre || ['notes','handoff','close_game','final'].includes(phase);
-        const marker = pre ? previous.marker : segment.marker;
-        const args = {id,title:task.title,turn,sequence,runId,phase,planTurn,...(recordMode ? {record_mode:recordMode} : boundary && {marker})};
+        const boundary = pre || ['handoff','close_game','final'].includes(phase);
+        const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
         queue = queue.then(async () => {
           let receipt, valid = false;
           try {
             receipt = await sync(args);
-            const proof = receipt?.decisions;
+            const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
               (!previous.created || previous.created===receipt.created) && receipt.version &&
               (phase==='record' ? receipt.turn>=turn : receipt.turn===turn) &&
-              receipt.record_mode===recordMode && proof?.format===(recordMode?'v2':'v1') && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
+              !Object.hasOwn(receipt,'decisions') && receipt.record_mode===recordMode && proof?.format==='v2' && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
-              (!boundary || ((recordMode || receipt.notes_verified===true || (pre && previous.bootstrap)) && proof.pending===0 && proof.seq===sequence &&
-                (!planTurn || /^[a-f0-9]{64}$/.test(receipt.strategy_sha256)))) &&
+              (!boundary || (proof.pending===0 && proof.seq===sequence)) &&
               (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
-                receipt.status===mode && receipt.strategy_sha256===previous.strategy_sha256)) &&
+                receipt.status===mode)) &&
               (phase!=='handoff' || receipt.status==='active') &&
               (!['close_game','final'].includes(phase) || (receipt.status==='paused' &&
                 receipt.pause?.instance_id===instance_id && receipt.pause.turn===turn &&
@@ -310,7 +303,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
           if (!valid) fail('sync_failed');
           else {
-            segment.archive = {version:receipt.version,sequence:receipt.decisions.seq,turn:receipt.turn};
+            segment.archive = {version:receipt.version,sequence:receipt.executions.seq,turn:receipt.turn};
             if (boundary && !pre) final = receipt;
             save();
           }
@@ -334,7 +327,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         checked(!error && !requested(),error || 'interrupted');
         const token = randomBytes(32).toString('hex');
         const grant = await command(control,task,'grant',{token_sha256:digest(token),request_id:segment.grant_request_id,
-          ...(protect && {protect:true}),...(recordMode && {record_mode:recordMode}),
+          ...(protect && {protect:true}),record_mode:recordMode,
           turn_limit:protect ? 1 : finish==='change' ? start+1 : limit,...(finish==='change' && {action_turn_limit:start}),
           ttl_seconds:Math.ceil((segmentMs+graceMs)/1000)+30});
         granted = grant;
@@ -420,8 +413,8 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         checked(!revoked.granted,'revoke_unconfirmed');
         granted = false;
         checked(!error,error);
-        Object.assign(next,{marker:segment.marker,version:final.version,
-          hash:final.decisions.hash,strategy_sha256:final.strategy_sha256,bootstrap:false});
+        Object.assign(next,{version:final.version,
+          hash:final.executions.hash});
         if (!protect) await verifyPlayer({...task,...next},verifyPrivate);
         segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
         segment.status = 'verified';
@@ -451,7 +444,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         segment.ended = now();
         save();
       }
-      if (task.status!=='active' || requested()) return task;
+      if (task.status!=='active' || yieldOnHandoff || requested()) return task;
     }
   } catch (e) {
     if (task && e.lifecycle==='private_verification_failed' && task.status!=='recovery_required') {

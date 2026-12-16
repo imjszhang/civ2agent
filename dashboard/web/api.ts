@@ -1,6 +1,5 @@
 import type { GameView } from "../src/types";
 import { emptyGame, type Book, type Index, type Row } from "./model";
-import { strategyTurn } from "./strategy";
 
 export async function api<T>(url: string, data?: unknown, keepOutcome = false) {
   const zip = data instanceof File;
@@ -62,14 +61,10 @@ function turns(files: string[]) {
 }
 export async function loadBook(id: string, previous?: Book): Promise<Book> {
   const index = await read<Index>(id, "index");
-  const [pages, current] = await Promise.all([
-    turnRows(id, index, previous),
-    index.currentStrategy ? strategyText(id) : "",
-  ]);
-  const frames = turns(index.snapshots),
-    strategies = turns(index.strategies);
+  const pages = await turnRows(id, index, previous);
+  const frames = turns(index.snapshots);
   const map = new Map(pages.flat().map((row) => [row.turn, row]));
-  for (const turn of [...frames, ...strategies, strategyTurn(current)]) {
+  for (const turn of frames) {
     if (turn != null && !map.has(turn)) map.set(turn, { turn });
   }
   return {
@@ -77,15 +72,12 @@ export async function loadBook(id: string, previous?: Book): Promise<Book> {
     pages,
     rows: [...map.values()].sort((a, b) => a.turn - b.turn),
     frames,
-    strategies,
-    current,
   };
 }
 
 export async function loadFrame(id: string, turn: number): Promise<GameView> {
   const { snapshot: s } = await read<{
     snapshot: {
-      visibility?: GameView["visibility"];
       year: number;
       turn: number;
       civ?: GameView["civ"];
@@ -101,7 +93,6 @@ export async function loadFrame(id: string, turn: number): Promise<GameView> {
   }>(id, "snapshot", { turn });
   return {
     ...emptyGame(),
-    visibility: s.visibility,
     inGame: true,
     turn: s.turn,
     year: s.year,
@@ -115,18 +106,4 @@ export async function loadFrame(id: string, turn: number): Promise<GameView> {
     activeUnit: s.active_unit ?? null,
     moveUnit: s.move_unit ?? null,
   };
-}
-
-async function strategyText(id: string, turn?: number) {
-  const result = await read<{ strategy: string; truncated: boolean }>(id, "strategy", turn == null ? {} : { turn });
-  return result.strategy + (result.truncated ? "\n…超过阅读上限，仅显示前段" : "");
-}
-export async function loadStrategy(book: Book, turn: number) {
-  if (book.strategies.includes(turn)) {
-    const text = await strategyText(book.index.id, turn);
-    if ((strategyTurn(text) ?? turn) !== turn) throw new Error("策略标题与归档回合不符，请核对原始文件");
-    return text;
-  }
-  if (strategyTurn(book.current) === turn) return book.current;
-  return "";
 }

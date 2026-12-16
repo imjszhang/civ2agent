@@ -1,7 +1,7 @@
 import type { CityBrief, GameView, TileBrief } from "../../src/types";
 import { foreignInk, key, position, same, type Point } from "../model";
 import { W, H, bounds, project, random, type Camera } from "./grid";
-import { flag, line, oval, pen, town, type Brush } from "./art";
+import { line, oval, pen, town, type Brush } from "./art";
 import { gridFor, makeRelief, mapPixels, type Bitmap, type Relief } from "./terrain";
 
 const ink = "#112d32",
@@ -10,12 +10,11 @@ const ink = "#112d32",
   paper = "#fff1c7";
 const font = '"PingFang SC","Microsoft YaHei",system-ui,sans-serif';
 export type Hit = Point & { left: number; top: number; right: number; bottom: number };
-export type Layers = { grid: boolean; units: boolean; cities: boolean; plans: boolean };
+export type Layers = { grid: boolean; units: boolean; cities: boolean };
 export type Drawing = {
   view: GameView;
   selected?: Point;
   hover?: Point;
-  markers: Point[];
   layers: Layers;
   fresh: string[];
   growing?: Map<string, number>;
@@ -57,8 +56,8 @@ export function home(view: GameView, width: number, height: number, demo: boolea
 
 // Compose a 1280×720 documentary shot. Reserve room for the date, subtitles
 // and slow zoom so that the southernmost city's name stays above the caption.
-export function filmCamera(view: GameView, markers: Point[]): Camera {
-  const sites = [...view.cities, ...markers].map(position).filter((p): p is Point => !!p && valid(p));
+export function filmCamera(view: GameView): Camera {
+  const sites = view.cities.map(position).filter((p): p is Point => !!p && valid(p));
   const points = sites.length ? sites : view.tiles.filter(valid);
   if (!points.length) return { x: 0, y: 0, scale: 1 };
   const box = bounds(points);
@@ -222,7 +221,6 @@ export class Painter {
       layers,
       selected,
       hover,
-      markers,
       fresh,
       progress = 1,
     } = options;
@@ -304,25 +302,6 @@ export class Painter {
     const sites = new Set(cities.map(key));
     if (selected && !sites.has(key(selected)) && this.tiles.has(key(selected)))
       cell(c, screen(selected), scale, true);
-    if (layers.plans)
-      for (const point of markers) {
-        if (sites.has(key(point)) || !this.tiles.has(key(point))) continue;
-        const p = screen(point);
-        const k = Math.min(1, Math.max(0.61, scale * 1.65));
-        c.save();
-        c.translate(p.x, p.y);
-        c.scale(k, k);
-        ring(c, 0, -7, 34);
-        c.save();
-        c.translate(-9, 12);
-        flag(c, red);
-        c.restore();
-        pill(c, 0, 20, 88, 26, red);
-        label(c, "计划位置", 0, 20, 13, paper);
-        c.restore();
-        hit(point, p.x, p.y - 3, 86 * k, 72 * k);
-      }
-
     const boxes: Hit[] = [];
     cities.sort((a, b) => a.y - b.y);
     const sizes = cities.map((city) => {

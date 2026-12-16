@@ -26,7 +26,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "diff": "^8.0.4",
     "pinia": "^3.0.4",
     "vue": "^3.5.47",
     "zod": "^4.6.7"

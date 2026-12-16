@@ -151,7 +151,7 @@ export class Gate {
     return true;
   }
 
-  // Non-play imports and rule edits are not lease commands, but still must
+  // Non-play imports and preset edits are not lease commands, but still must
   // exclude desktop transitions until the worker has finished.
   beginSideWrite(): boolean {
     if (this.desktopPaused) return false;
@@ -172,9 +172,8 @@ export class Gate {
     await this.readback(result, this.holder.lease, this.holder.client);
   }
 
-  async ready(command: string, lease: string, requireLiveLease = false): Promise<boolean> {
-    if (this.confirmLease && (requireLiveLease || !["recover_game", "recover_exited", "start_game", "resume_game", "import_save",
-        "write_notes", "write_strategy"].includes(command)) && !await this.confirmLease(lease)) return false;
+  async ready(command: string, lease: string): Promise<boolean> {
+    if (this.confirmLease && !["recover_game", "recover_exited", "start_game", "resume_game", "import_save"].includes(command) && !await this.confirmLease(lease)) return false;
     return true;
   }
 
@@ -315,7 +314,7 @@ export class Gate {
       if (this.journal && !["start_game","resume_game","import_save"].includes(command)) {
         if (typeof args.id !== "string" || !args.id || typeof args.instance_id !== "string" ||
             !/^[a-f0-9]{32}$/.test(args.instance_id) ||
-            (!["recover_exited","write_notes","write_strategy"].includes(command) && !Number.isSafeInteger(args.turn)) ||
+            (command !== "recover_exited" && !Number.isSafeInteger(args.turn)) ||
             (command === "respond" && !args.dialog_id))
           return { ok: false, error: "usage", reason: "需要预期对局、实例和适用的回合及窗口编号" };
       }
@@ -415,7 +414,6 @@ export async function runMutation(
   onActivity?: (command?: string, result?: CliResult) => void,
   requestId?: string,
   args: CliResult = {},
-  requireLiveLease = false,
 ): Promise<CliResult> {
   const begun = gate.begin(command, lease, source, requestId, args);
   if (begun.ok !== true) {
@@ -430,7 +428,7 @@ export async function runMutation(
   onActivity?.(command);
   let result: CliResult;
   try {
-    if (!await gate.ready(command, lease, requireLiveLease)) {
+    if (!await gate.ready(command, lease)) {
       result = { ok: false, error: "lease_unsynced", reason: "未确认游戏端操作权，未派发", dispatched: false, effect: "blocked" };
     } else if (!gate.dispatch()) {
       result = { ...journalError, dispatched: false, effect: "blocked" };

@@ -27,7 +27,7 @@ import civ2lib.dialogs as matchdialogs
 import civ2lib.pipe as matchpipe
 import civ2lib.registry as matchregistry
 import civ2lib.saves as matchsaves
-import civ2lib.screen as matchscreen
+from civ2lib.setup_flow import pick
 
 
 def dialog(title, rows=(), buttons=("确定",), default=0, edits=None, via="game"):
@@ -59,13 +59,18 @@ def native(turn):
 
 def recording_board(turn):
     return dict(
-        ok=True, in_game=True, turn=turn, year=turn * 10 - 4000, human=1, difficulty=5,
+        ok=True, in_game=True, player_view=1, turn=turn, year=turn * 10 - 4000, human=1, difficulty=5,
         game_pid=4242, human_turn=True, desktop_paused=False, background=True,
         active_unit=-1, move_unit=3, dialog=None, dialog_id=None, city_window=None, tax_window=None, notice=None,
         cities=[], units=[], foreign_units=[], foreign_cities=[], diplomacy=[], tiles=[dict(x=0, y=0, t=1, f=0)],
         civ=dict(name="罗马人", leader="凯撒", title="国王", gold=10, tax_rate=4, science_rate=6, lux_rate=0,
-                 government=1, research=0, research_name="字母", beakers=0, research_cost=10, future_techs=0, techs=[]),
+                 government=1, research=0, research_name="字母", beakers=0, research_cost=10, future_techs=0, techs=[], tech_names=[]),
     )
+
+
+def unit(uid, index=3, **extra):
+    return dict(dict(id=uid, index=index, x=0, y=0, type=0, name="移民", role=None, moves_left=1,
+                     orders=0, hp_lost=None, veteran=False, att=0, home=None, **{"def": 1}), **extra)
 
 
 class ProcessSnapshot(unittest.TestCase):
@@ -128,7 +133,7 @@ class Spec(unittest.TestCase):
 
 class StartDialogs(unittest.TestCase):
     def choose(self, d, spec):
-        req, chosen = session.pick(d, spec)
+        req, chosen = pick(d, spec)
         return (d["options"][req["option"]]["text"] if req else None), req, chosen
 
     def test_main_menu(self):
@@ -156,7 +161,7 @@ class StartDialogs(unittest.TestCase):
         tribes = dialog("选择您的种族", ["罗马人", "巴比伦人", "德国人", "埃及人"], ["自定", "确定"])
         self.assertEqual(self.choose(tribes, {"tribe": "罗马"})[0], "罗马人")
         self.assertEqual(self.choose(tribes, {"tribe": "埃及人"})[0], "埃及人")
-        req, reason = session.pick(tribes, {"tribe": "火星"})
+        req, reason = pick(tribes, {"tribe": "火星"})
         self.assertIsNone(req)
         self.assertIn("巴比伦人", reason)
         name = dialog("请输入您的姓名:", (), ["确定", "取消"], edits=["尤利乌斯·恺撒"])
@@ -164,7 +169,7 @@ class StartDialogs(unittest.TestCase):
         self.assertNotIn("edits", self.choose(name, {})[1])
 
     def test_unknown_choices_go_to_the_agent_and_messages_get_ok(self):
-        req, reason = session.pick(dialog("选择第1个对手", ["随机设定", "罗马人"], ()), {})
+        req, reason = pick(dialog("选择第1个对手", ["随机设定", "罗马人"], ()), {})
         self.assertIsNone(req)
         self.assertIn("选择第1个对手", reason)
         self.assertEqual(self.choose(dialog("警告！", (), ["确定"]), {})[0], "确定")
@@ -177,7 +182,7 @@ class StartDialogs(unittest.TestCase):
         # Native rows must have ids. Do not guess a target by treating all
         # unfamiliar buttons as rows. Legacy writes are tested in test_receipts.
         tribes["via"] = "game"
-        self.assertIsNone(session.pick(tribes, {"tribe": "埃及"})[0])
+        self.assertIsNone(pick(tribes, {"tribe": "埃及"})[0])
 
 
 class Files(unittest.TestCase):
@@ -222,7 +227,8 @@ class Files(unittest.TestCase):
         latest.write_bytes(native(20))
         os.utime(latest, (1000000000, 1000000000))
         (latest.parent / "T0001.SAV").touch()
-        (self.dir / "session.json").write_text(json.dumps({"latest_save": latest.name}))
+        session.create(self.dir, dict(id=self.dir.name, latest_save=latest.name, lifecycle=1, record_mode="generic", turn_records=2,
+                                      save_receipts={latest.name: matchsaves.validate_native(latest)}))
         with mock.patch.object(session, "load_game", return_value={"ok": True, "file": str(latest)}) as loader:
             session.load_latest(self.dir)
         loader.assert_called_once_with(latest)
@@ -260,60 +266,37 @@ class Files(unittest.TestCase):
         session.reconcile(self.dir, record, restore_dat=True)
         self.assertEqual((self.game / "CIV2.DAT").read_bytes(), b"prefs")
 
-    def test_prune_keeps_recent_and_every_tenth(self):
-        names = [f"T{t:04d}.SAV" for t in range(1, 26)]
-        for name in names + ["start.SAV"]:
-            (self.dir / "saves" / name).write_bytes(b"x")
-        state = {"saves": names + ["start.SAV"]}
-        removed = session.prune(self.dir, state)
-        kept = {f"T{t:04d}.SAV" for t in (10, *range(16, 26))} | {"start.SAV"}
-        self.assertEqual(set(state["saves"]), kept)
-        self.assertEqual(len(removed), 25 - 11)
-        self.assertTrue((self.dir / "saves" / "start.SAV").exists())
-        self.assertFalse((self.dir / "saves" / "T0001.SAV").exists())
-
-
 class Lifecycle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["CIV2AGENT_GAMES_DIR"] = self.tmp.name
         self.pipe = matchpipe.PIPE
         matchpipe.PIPE = r"\\.\pipe\civ2agent-test-absent"  # a running game must not leak into these tests
-        self.guides = tempfile.TemporaryDirectory()
-        guides = Path(self.guides.name)
-        (guides / "jin-yuan.md").write_text("# 文明Ⅱ\n\n第六篇 无法无天\n", encoding="utf-8")
-        (guides / "registry.json").write_text(json.dumps({
-            "jin-yuan": {"title": "金元帝国", "file": "jin-yuan.md"},
-            "not-here": {"title": "没有文件", "file": "not-here.md"},
-        }, ensure_ascii=False), encoding="utf-8")
-        self.registry = mock.patch.object(matchregistry, "GUIDE_REGISTRY", guides / "registry.json")
-        self.registry.start()
 
     def tearDown(self):
-        self.registry.stop()
-        self.guides.cleanup()
         matchpipe.PIPE = self.pipe
         del os.environ["CIV2AGENT_GAMES_DIR"]
         self.tmp.cleanup()
 
-    def test_new_with_a_request_waits_for_the_spec(self):
-        code, out = run(["new", "--request", "用罗马人玩国王难度", "--id", "Romans King"])
-        self.assertEqual((code, out["status"]), (0, "setup"))
-        folder = Path(out["dir"])
-        self.assertEqual(session.load(folder)["turn_records"], 1)
-        self.assertTrue(folder.name.endswith("-romans-king"))
-        self.assertIn("用罗马人玩国王难度", (folder / "brief.md").read_text(encoding="utf-8"))
-        self.assertTrue((folder / "agent" / "notes.md").exists())
-        self.assertIsNone(matchconfig.active_session())
-        code, out = run(["context", str(folder), "--goal", "写 spec.json 并开局"])
-        self.assertEqual(code, 0)
-        context = (folder / "agent" / "context.md").read_text(encoding="utf-8")
-        self.assertIn("写 spec.json 并开局", context)
-        self.assertIn("存档时的局面", context)
-        self.assertTrue((folder / "agent" / "playbook.md").exists())
-        code, out = run(["record-run", str(folder), json.dumps({"segment": 1, "status": "completed"})])
-        self.assertEqual((code, out["segments"]), (0, 1))
-        self.assertEqual(json.loads((folder / "session.json").read_text(encoding="utf-8"))["segments"], 1)
+    def test_no_private_inputs_or_implicit_mode(self):
+        for argv in (["new", "--spec", "{}"], ["new", "--record-mode", "generic"],
+                     ["new", "--request", "private"], ["guides"], ["rules"], ["context", "."]):
+            self.assertEqual(run(argv)[1]["error"], "usage")
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
+
+    def test_only_v2_games_and_explicit_reviews_are_listed(self):
+        for tag, extra in (("old", {"turn_records": 1}), ("unmarked", {}),
+                           ("review", {"review_only": True, "review_format": 2})):
+            path = Path(self.tmp.name, tag)
+            path.mkdir()
+            session.write_json(path / "session.json", dict(id=tag, status="paused", **extra))
+            with mock.patch.object(session, "transact") as send:
+                self.assertNotEqual(run(["resume", str(path)])[0], 0)
+                send.assert_not_called()
+            self.assertFalse((path / "log.jsonl").exists())
+        games = run(["list"])[1]["games"]
+        self.assertEqual([g["id"] for g in games], ["review"])
+        self.assertTrue(games[0]["review_only"])
 
     def test_errors_are_json_lines(self):
         for argv, error in ((["new"], "usage"), (["new", "--spec", '{"difficulty": "hard"}'], "usage"),
@@ -366,7 +349,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_a_second_game_waits_for_the_first(self):
         Path(self.tmp.name, ".active").write_text(json.dumps({"id": "x", "dir": self.tmp.name}), encoding="utf-8")
-        code, out = run(["new", "--request", "再来一局"])
+        code, out = run(["new", "--record-mode", "generic", "--spec", "{}"])
         self.assertEqual((code, out["error"]), (1, "illegal"))
         self.assertNotIn("active", out)
         code, out = run(["list"])
@@ -377,191 +360,10 @@ class Lifecycle(unittest.TestCase):
                 mock.patch.object(session, "game_running", return_value=False), \
                 mock.patch.object(session, "backup", return_value=[]), \
                 mock.patch.object(session, "ensure_menu", side_effect=session.SessionError("modal_open", "请应答")):
-            code, out = run(["new", "--spec", "{}"])
+            code, out = run(["new", "--record-mode", "generic", "--spec", "{}"])
         self.assertEqual((code, out["error"], out["status"]), (1, "modal_open", "failed"))
         self.assertTrue(out["active"])
         self.assertEqual(Path(out["dir"]).resolve(), Path(matchconfig.active_session()["dir"]))
-
-    def test_context_without_a_game_uses_the_saved_turn(self):
-        code, out = run(["new", "--request", "从存档看局面", "--id", "saved screen"])
-        folder = Path(out["dir"])
-        line = {"turn": 4, "year": -3920, "gold": 40, "tax": 6, "science": 4, "lux": 0,
-                "government": 2, "research": "字母", "techs": 3, "units": 2,
-                "cities": [{"name": "罗马", "size": 2, "building": "民兵"}],
-                "foreign_cities": 1,
-                "diplomacy": [{"civ": 5, "name": "美国人", "status": "peace", "embassy": False}]}
-        (folder / "turns.jsonl").write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
-        original = matchscreen.call
-        matchscreen.call = lambda payload, connect_s=10.0: {"ok": False, "error": "not_connected", "reason": "没开"}
-        try:
-            code, out = run(["context", str(folder), "--goal", "从存档看"])
-        finally:
-            matchscreen.call = original
-        self.assertEqual(code, 0)
-        text = (folder / "agent" / "context.md").read_text(encoding="utf-8")
-        self.assertIn("从存档看", text)
-        self.assertIn("存档时的局面", text)
-        self.assertIn("罗马", text)
-        self.assertIn("民兵", text)
-        self.assertIn("60%", text)
-        self.assertIn("美国人 和平 无使馆", text)
-        self.assertIn("存档行里没有", text)
-
-    def test_context_uses_the_live_screen_without_the_map(self):
-        code, out = run(["new", "--request", "看当前画面", "--id", "live screen"])
-        folder = Path(out["dir"])
-        live = {
-            "ok": True, "in_game": True, "turn": 12, "year": 100, "active_unit": 3, "move_unit": 3,
-            "civ": {"name": "罗马人", "leader": "测试员", "title": "大帝", "government": 2, "gold": 80,
-                    "tax_rate": 5, "science_rate": 5, "lux_rate": 0, "research_name": "货币",
-                    "beakers": 10, "research_cost": 40, "techs": [1, 2]},
-            "cities": [{"name": "罗马", "size": 3, "food": 17, "shields": 9, "building_name": "战士"}],
-            "units": [{"index": 3, "name": "战士", "x": 10, "y": 12, "moves_left": 3, "orders": 2}],
-            "foreign_units": [{"civ": 5, "name": "弓箭手", "x": 20, "y": 14}],
-            "foreign_cities": [{"owner": 5, "name": "华盛顿", "x": 16, "y": 4, "size": 2}],
-            "diplomacy": [{"civ": 5, "name": "美国人", "status": "peace", "embassy": True}],
-            "dialog": {"title": "研究", "text": "选一项", "options": [{"text": "货币"}]},
-            "city_window": None, "tax_window": None, "notice": None,
-            "tiles": [{"x": 0, "y": 0, "t": 1, "f": 0}],
-        }
-
-        def fake(payload, connect_s=10.0):
-            if payload.get("op") == "hello":
-                return {"ok": True, "in_game": True}
-            if payload.get("op") == "snapshot":
-                return live
-            return {"ok": False, "error": "not_connected"}
-
-        original = matchscreen.call
-        matchscreen.call = fake
-        try:
-            code, out = run(["context", str(folder), "--goal", "接着玩"])
-        finally:
-            matchscreen.call = original
-        self.assertEqual(code, 0)
-        text = (folder / "agent" / "context.md").read_text(encoding="utf-8")
-        self.assertIn("接着玩", text)
-        self.assertIn("| 罗马 | 3 | 17 | 9 | 战士 |", text)
-        self.assertIn("| 选中 战士 | 10,12 | 1 | 已设防 |", text)
-        self.assertIn("10 / 40", text)
-        self.assertNotIn("存档时的局面", text)
-        self.assertNotIn("tiles", text)
-
-    def test_context_without_a_guide_leaves_strategy_alone(self):
-        code, out = run(["new", "--request", "不看攻略", "--id", "no guide"])
-        self.assertEqual(code, 0)
-        folder = Path(out["dir"])
-        strategy = folder / "agent" / "strategy.md"
-        strategy.write_text("上次的打法\n", encoding="utf-8")
-        (folder / "agent" / "guide.md").write_text("旧攻略\n", encoding="utf-8")
-        code, out = run(["context", str(folder), "--goal", "接着玩"])
-        self.assertEqual(code, 0)
-        self.assertFalse((folder / "agent" / "guide.md").exists())
-        self.assertEqual(strategy.read_text(encoding="utf-8"), "上次的打法\n")
-        rules = (folder / "agent" / "rule.md").read_text(encoding="utf-8")
-        self.assertIn("先看局面再下令", rules)
-        (folder / "agent" / "rule.md").write_text("改过\n", encoding="utf-8")
-        code, out = run(["context", str(folder), "--goal", "再来"])
-        self.assertEqual(code, 0)
-        self.assertEqual((folder / "agent" / "rule.md").read_text(encoding="utf-8"), "改过\n")
-        self.assertIsNone(json.loads((folder / "session.json").read_text(encoding="utf-8")).get("guide"))
-
-    def test_context_copies_the_whole_guide_and_does_not_write_strategy(self):
-        code, out = run(["new", "--request", "按金元帝国", "--id", "jin yuan", "--guide", "jin-yuan"])
-        self.assertEqual((code, out["status"]), (0, "setup"))
-        folder = Path(out["dir"])
-        saved = json.loads((folder / "session.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved["guide"], "jin-yuan")
-        self.assertIn("攻略：金元帝国", (folder / "brief.md").read_text(encoding="utf-8"))
-        code, out = run(["context", str(folder), "--goal", "接着玩"])
-        self.assertEqual(code, 0)
-        guide = (folder / "agent" / "guide.md").read_text(encoding="utf-8")
-        self.assertIn("# 文明Ⅱ", guide)
-        self.assertIn("第六篇 无法无天", guide)
-        self.assertFalse((folder / "agent" / "strategy.md").exists())
-        self.assertIn("strategy.md", (folder / "agent" / "playbook.md").read_text(encoding="utf-8"))
-
-    def test_unknown_guide_is_refused_before_a_folder(self):
-        code, out = run(["new", "--request", "没有的攻略", "--guide", "no-such"])
-        self.assertEqual((code, out["error"]), (2, "usage"))
-        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
-        code, out = run(["new", "--request", "先建一局", "--id", "refuse guide"])
-        folder = Path(out["dir"])
-        code, out = run(["resume", str(folder), "--guide", "no-such"])
-        self.assertEqual((code, out["error"]), (2, "usage"))
-        self.assertIn("jin-yuan", out["reason"])
-        self.assertIsNone(json.loads((folder / "session.json").read_text(encoding="utf-8")).get("guide"))
-
-    def test_guides_are_the_registry_and_only_those_files(self):
-        code, out = run(["guides"])
-        self.assertEqual(code, 0)
-        self.assertEqual([item["name"] for item in out["guides"]], ["jin-yuan"])
-        self.assertTrue(matchregistry.GUIDE_EXAMPLE.is_file())
-        regdir = Path(self.tmp.name) / "guides"
-        regdir.mkdir()
-        (regdir / "one.md").write_text("一份全文\n", encoding="utf-8")
-        reg = regdir / "registry.json"
-        reg.write_text(json.dumps({"one": {"title": "一份", "file": "one.md"}}, ensure_ascii=False), encoding="utf-8")
-        self.assertEqual(session.chosen_guide("one", reg), "one")
-        with self.assertRaises(session.SessionError) as caught:
-            session.chosen_guide("jin-yuan", reg)
-        self.assertIn("one", caught.exception.response["reason"])
-        (regdir / "outside.json").write_text(json.dumps({"evil": {"title": "外", "file": "../rule.md"}}), encoding="utf-8")
-        with self.assertRaises(session.SessionError) as caught:
-            session.load_guides(regdir / "outside.json")
-        self.assertIn("同一目录", caught.exception.response["reason"])
-
-    def test_replacing_a_rule_keeps_the_previous_text_in_the_game(self):
-        code, out = run(["new", "--request", "看法则", "--id", "rule versions", "--rule", "none"])
-        self.assertEqual(code, 0)
-        folder = Path(out["dir"])
-        self.assertFalse((folder / "agent" / "rule.md").exists())
-        first = folder / "first.md"
-        first.write_text("第一版法则\n", encoding="utf-8")
-        code, out = run(["rule", str(folder), "--file", str(first)])
-        self.assertEqual(code, 0)
-        self.assertTrue(out["changed"])
-        self.assertIsNone(out["archived"])
-        # Preserve the exact bytes supplied by another editor, including CRLF.
-        raw = "第一版法则\r\n".encode("utf-8")
-        (folder / "agent" / "rule.md").write_bytes(raw)
-        code, out = run(["rule", str(folder)])
-        self.assertEqual(out["text"], "第一版法则\n")
-        self.assertEqual(out["hash"], hashlib.sha256(raw).hexdigest())
-        second = folder / "second.md"
-        second.write_text("第二版法则\n", encoding="utf-8")
-        code, out = run(["rule", str(folder), "--file", str(second)])
-        self.assertEqual(out["archived"]["file"], "v0001.md")
-        archived = folder / "agent" / "rules" / "v0001.md"
-        self.assertEqual(archived.read_bytes(), raw)
-        self.assertEqual(out["archived"]["hash"], hashlib.sha256(archived.read_bytes()).hexdigest())
-        self.assertEqual((folder / "agent" / "rules" / "v0001.md").read_text(encoding="utf-8"), "第一版法则\n")
-        self.assertEqual((folder / "agent" / "rule.md").read_text(encoding="utf-8"), "第二版法则\n")
-        code, out = run(["rule", str(folder), "--version", "1"])
-        self.assertEqual(out["text"], "第一版法则\n")
-        code, out = run(["context", str(folder), "--goal", "接着"])
-        self.assertEqual((folder / "agent" / "rule.md").read_text(encoding="utf-8"), "第二版法则\n")
-        code, out = run(["rule", str(folder), "--use", "basic"])
-        self.assertIn("先看局面再下令", out["text"])
-        self.assertEqual((folder / "agent" / "rules" / "v0002.md").read_text(encoding="utf-8"), "第二版法则\n")
-
-    def test_checkpoint_archives_the_strategy_once_per_turn(self):
-        folder = Path(self.tmp.name) / "archive"
-        (folder / "agent").mkdir(parents=True)
-        text = "# 第 12 回合\n\n造战士。\n"
-        (folder / "agent" / "strategy.md").write_text(text, encoding="utf-8")
-        self.assertEqual(session.archive_strategy(folder), "T0012.md")
-        saved = folder / "agent" / "strategy" / "T0012.md"
-        self.assertEqual(saved.read_text(encoding="utf-8"), text)
-        (folder / "agent" / "strategy.md").write_text("# 第 12 回合\n\n改成造移民。\n", encoding="utf-8")
-        self.assertIsNone(session.archive_strategy(folder))
-        self.assertEqual(saved.read_text(encoding="utf-8"), text)
-        (folder / "agent" / "strategy.md").write_text("长期目标：到第 60 回合\n", encoding="utf-8")
-        self.assertIsNone(session.archive_strategy(folder))
-        (folder / "agent" / "strategy.md").write_text("# T24 · 计划\n到第 60 回合", encoding="utf-8")
-        self.assertEqual(session.archive_strategy(folder), "T0024.md")
-        (folder / "agent" / "strategy.md").write_text("没有回合号\n", encoding="utf-8")
-        self.assertIsNone(session.archive_strategy(folder))
 
 
 class MatchIdentity(unittest.TestCase):
@@ -574,12 +376,10 @@ class MatchIdentity(unittest.TestCase):
         os.environ["CIV2AGENT_GAMES_DIR"] = self.tmp.name
         self.folder = Path(self.tmp.name) / "match"
         (self.folder / "saves").mkdir(parents=True)
-        (self.folder / "agent").mkdir()
-        (self.folder / "brief.md").write_text("# 罗马\n", encoding="utf-8")
         record = {"id": "match", "title": "罗马", "status": "active", "identity": dict(self.IDENTITY),
                   "redirected": True, "saves": [], "turn": 222, "year": 1792, "game_pid": 4242,
-                  "guide": None, "rule": None, "segments": 3}
-        (self.folder / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+                  "turn_records": 2, "record_mode": "generic", "lifecycle": 1, "segments": 3}
+        session.create(self.folder, record)
         self.install = Path(self.tmp.name) / "install"
         self.install.mkdir()
         (self.install / "civ2.exe").touch()
@@ -599,10 +399,10 @@ class MatchIdentity(unittest.TestCase):
         return json.loads((self.folder / "session.json").read_text(encoding="utf-8"))
 
     def snapshot(self, turn, **civ):
-        who = {"name": "罗马人", "leader": "凯撒", "title": "国王"}
-        who.update(civ)
-        return {"ok": True, "in_game": True, "turn": turn, "year": 1794, "human": 1, "difficulty": 5,
-                "civ": who, "units": [], "cities": []}
+        board = recording_board(1)
+        board.update(turn=turn, year=1794)
+        board["civ"].update(civ)
+        return board
 
     def game(self, hello, snapshot=None, pid=4242):
         def fake(payload, connect_s=10.0):
@@ -617,7 +417,6 @@ class MatchIdentity(unittest.TestCase):
         stack.enter_context(mock.patch.object(matchsaves, "transact", fake))
         stack.enter_context(mock.patch.object(matchregistry, "transact", fake))
         stack.enter_context(mock.patch.object(session, "transact", fake))
-        stack.enter_context(mock.patch.object(matchscreen, "call", fake))
         stack.enter_context(mock.patch.object(matchsaves, "game_pid", lambda: pid))
         stack.enter_context(mock.patch.object(matchsaves, "save_game", save_game))
         return stack
@@ -645,7 +444,7 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((saved["turn"], saved["game_pid"]), (223, 4242))
 
     def managed(self, **changes):
-        record = dict(self.saved(), turn_records=1, turn=None, year=None)
+        record = dict(self.saved(), turn=None, year=None)
         record.update(changes)
         session.save(self.folder, record)
         return record
@@ -653,7 +452,7 @@ class MatchIdentity(unittest.TestCase):
     def test_automatic_saves_keep_twelve_turns_without_a_download(self):
         record = self.managed()
         for turn in range(1, 13):
-            board = dict(recording_board(turn), lease={"id": "private"})
+            board = dict(recording_board(turn), lease={"client": "private", "idle_s": 0})
             sample = dict(board, tiles=[])
             with self.game({"ok": True, "in_game": True}, board):
                 receipt = matchsaves.auto_checkpoint(self.folder, record, sample)
@@ -692,10 +491,10 @@ class MatchIdentity(unittest.TestCase):
     def test_first_snapshot_uses_the_actual_post_load_ids(self):
         record = self.managed(redirected=False)
         board = recording_board(1)
-        board["units"] = [{"id": 1, "index": 3}]
+        board["units"] = [unit(1)]
 
         def reload(file):
-            board["units"] = [{"id": 55, "index": 3}]
+            board["units"] = [unit(55)]
             return {"ok": True, "file": str(file)}
 
         with self.game({"ok": True, "in_game": True}, board), mock.patch.object(matchsaves, "load_game", reload):
@@ -804,9 +603,10 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((code, out["turn"], self.saved()["turn"]), (0, 223, 223))
 
     def prepare_paused(self):
+        with self.game({"ok": True, "in_game": True}, self.snapshot(222)):
+            matchsaves.checkpoint(self.folder.resolve(), self.saved(), pause=True)
         session.lock_path().unlink()
-        (self.folder / "saves/T0222.SAV").write_bytes(native(222))
-        session.save(self.folder, dict(self.saved(), status="paused", latest_save="T0222.SAV"))
+        session.save(self.folder, dict(self.saved(), status="paused"))
 
     def test_resume_does_not_report_ownership_if_the_lock_changes(self):
         self.prepare_paused()
@@ -988,7 +788,7 @@ class MatchIdentity(unittest.TestCase):
 
     def test_current_progress_is_distinct_and_reloaded_without_overwriting_checkpoint(self):
         state = self.snapshot(223)
-        state["units"] = [{"id": 1, "x": 8, "y": 8}]
+        state["units"] = [unit(1, x=8, y=8)]
         with self.game({"ok": True, "in_game": True}, state):
             self.assertEqual(run(self.expected("checkpoint"))[0], 0)
         original = self.folder / "saves/T0223.SAV"
@@ -1115,7 +915,7 @@ class MatchIdentity(unittest.TestCase):
     def test_abnormal_exit_after_attachment_recovers_only_the_last_saved_turn(self):
         with self.game({"ok": True, "in_game": True}, self.snapshot(222)):
             self.assertEqual(run(self.expected("checkpoint"))[0], 0)
-        with self.game({"ok": True, "in_game": True}, self.snapshot(223)):
+        with self.game({"ok": True, "in_game": True}, dict(self.snapshot(223), dialog=dialog("科技"))):
             self.assertEqual(run(["resume", str(self.folder)])[1]["turn"], 223)
         with self.game({"ok": False, "error": "not_connected"}), \
                 mock.patch.object(session, "game_running", return_value=False):
@@ -1148,12 +948,11 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual(out["error"], "illegal")
         self.assertIn(evidence["text"], out["reason"])
 
-    def test_explicit_victory_in_context(self):
+    def test_explicit_victory_at_checkpoint(self):
         with self.game({"ok": True, "in_game": False, "dialog_open": True}), \
                 mock.patch.object(matchsaves, "current_dialog", return_value=dict(title="胜利", text="你获得了胜利！")):
-            code, out = run(["context", str(self.folder), "--goal", "接着玩"])
-        self.assertEqual((code, out["status"], self.saved()["outcome"]), (0, "ended", "victory"))
-        self.assertIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, out["error"], self.saved()["outcome"]), (1, "game_over", "victory"))
 
     def test_a_message_about_another_civ_does_not_end_the_game(self):
         with self.game({"ok": True, "in_game": True, "dialog_open": True}), \
@@ -1176,9 +975,8 @@ class MatchIdentity(unittest.TestCase):
 
     def test_menu_without_player_outcome_stops_play_without_calling_it_a_defeat(self):
         with self.game({"ok": True, "in_game": False}):
-            code, out = run(["context", str(self.folder), "--goal", "接着玩"])
-        self.assertEqual((code, out["status"]), (0, "interrupted"))
-        self.assertNotIn("结局：", (self.folder / "agent" / "context.md").read_text(encoding="utf-8"))
+            code, out = run(["checkpoint"])
+        self.assertEqual((code, self.saved()["status"]), (1, "interrupted"))
         self.assertNotIn("outcome", self.saved())
         self.assertEqual(self.saved()["interruption"], "menu")
         self.assertTrue(self.saved()["progress_gap"])

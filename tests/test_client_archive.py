@@ -13,22 +13,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 import civ2archive as archive
 
 
+from test_session import recording_board, native
+
+
+def proof(data):
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def fixture(turn=1):
-    game = dict(
-        id="example",
-        title="test",
-        created="a",
-        updated="b",
-        status="paused",
-        turn=turn,
-        latest_save=f"T{turn:04}.SAV",
-    )
-    files = {"session.json": json.dumps(game).encode(), "turns.jsonl": b""}
+    game = dict(id="example", title="test", created="a", updated="b", status="active",
+                turn=turn, latest_save=f"T{turn:04}.SAV", lifecycle=1, turn_records=2,
+                record_mode="generic", saved_seq=0, saved_hash="", save_receipts={})
+    files = {"executions/head.json": b'{"seq":0,"hash":""}', "turns.jsonl": b""}
     for i in range(1, turn + 1):
-        line = json.dumps({"turn": i}).encode()
-        files["turns.jsonl"] += line + b"\n"
-        files[f"saves/T{i:04}.SAV"] = b"SAV"
-        files[f"snapshots/T{i:04}.json"] = line
+        files["turns.jsonl"] += json.dumps({"turn": i}).encode() + b"\n"
+        files[f"snapshots/T{i:04}.json"] = json.dumps(recording_board(i)).encode()
+        tag = f"T{i:04}.SAV"
+        files["saves/" + tag] = native(i)
+        game["save_receipts"][tag] = proof(native(i))
+    files["session.json"] = json.dumps(game).encode()
     return files
 
 
@@ -59,11 +62,11 @@ class ArchiveTests(unittest.TestCase):
         data = files["saves/P0001.SAV"] = b"latest progress"
         session = json.loads(files["session.json"])
         session["latest_save"] = "P0001.SAV"
-        session["save_receipts"] = {"P0001.SAV": {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}}
+        session["save_receipts"]["P0001.SAV"] = proof(data)
         files["session.json"] = json.dumps(session).encode()
         self.sync(files)
         self.assertEqual(archive.review(self.root, "example")["latest_save"], "saves/P0001.SAV")
-        self.assertEqual((self.path / "saves/T0001.SAV").read_bytes(), b"SAV")
+        self.assertEqual((self.path / "saves/T0001.SAV").read_bytes(), native(1))
         files["saves/P0001.SAV"] = b"partial"
         with self.assertRaisesRegex(ValueError, "unverified latest save"):
             archive.inspect(files, "example", "test")
@@ -192,11 +195,22 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
             self.assertEqual(request.call_args.args[0].get_header("If-match"), '"' + digest + '"')
 
-    def test_midgame_start_without_strategy(self):
+    def test_midgame_start_requires_verified_native_import(self):
         files = fixture(2)
         files["turns.jsonl"] = files["turns.jsonl"].splitlines()[1]
         del files["saves/T0001.SAV"], files["snapshots/T0001.json"]
+        with self.assertRaisesRegex(ValueError, "missing turn"):
+            archive.inspect(files, "example", None)
+        s = json.loads(files["session.json"])
+        s["imported"] = True
+        del s["save_receipts"]["T0001.SAV"]
+        files["saves/import.SAV"] = native(2)
+        s["save_receipts"]["import.SAV"] = proof(native(2))
+        files["session.json"] = json.dumps(s).encode()
         self.assertEqual(archive.inspect(files, "example", None)["turn"], 2)
+        files["saves/import.SAV"] = native(1)
+        with self.assertRaises(ValueError):
+            archive.inspect(files, "example", None)
 
     def test_history_cannot_shrink(self):
         files = fixture(2)

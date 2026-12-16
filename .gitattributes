@@ -1,0 +1,2 @@
+# cmd.exe needs CRLF for parenthesized blocks even when core.autocrlf is off.
+*.cmd text eol=crlf

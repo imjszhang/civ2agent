@@ -51,7 +51,7 @@ class Receipts(unittest.TestCase):
         command, params = commands.call_args(name, json.dumps(args))
         pipe = Mock(side_effect=replies)
         with patch.object(commands, "transact", pipe), patch.object(dialogs, "transact", pipe), \
-                patch.object(commands, "active_session", return_value=None), patch.object(dialogs.time, "sleep"):
+                patch.object(commands, "live_lock", return_value=None), patch.object(dialogs.time, "sleep"):
             req, result = commands.run(command, params, 2)
         sent = [c.args[0] for c in pipe.call_args_list if c.args[0]["op"] not in ("snapshot", "menu")]
         self.assertEqual(sent, [req] * writes)
@@ -187,7 +187,8 @@ class Receipts(unittest.TestCase):
 
     def test_binding(self):
         env = dict(CIV2_EXPECTED_ID="game", CIV2_EXPECTED_INSTANCE="run", CIV2_EXPECTED_TURN="4")
-        with patch.dict(os.environ, env), patch.object(commands, "require_active") as active:
+        with patch.dict(os.environ, env), patch.object(commands, "require_active") as active, \
+                patch.object(commands.turn_records, "act", lambda n, r, dispatch, p: dispatch()):
             active.side_effect = SessionError("wrong_game", "实例变化")
             result = self.run_action("end-turn", {}, [], writes=0)
             self.assertEqual(result["error"], "wrong_game")

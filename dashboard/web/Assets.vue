@@ -4,12 +4,12 @@ import { api, message } from "./api";
 import { useLive } from "./live";
 
 const live = useLive();
-const kinds = { guides: "攻略", rules: "法则", presets: "开局预设", saves: "原生存档" };
-const kind = ref<keyof typeof kinds>("guides");
+const kinds = { presets: "开局预设", saves: "原生存档" };
+const kind = ref<keyof typeof kinds>("presets");
 const name = ref(""), original = ref(""), body = ref(""), previous = ref(""), note = ref("");
 const items = ref<{name: string; title: string}[]>([]), versions = ref<string[]>([]), files = ref<string[]>([]);
 const busy = ref(false);
-const request = <T,>(op: string, fields = {}) => api<T>("/library", { op, kind: kind.value, ...fields });
+const request = <T,>(op: string, fields = {}) => api<T>("/library", { op, ...(kind.value === "presets" && {kind: "presets"}), ...fields });
 async function run(fn: () => Promise<void>) {
   busy.value = true;
   note.value = "";
@@ -41,7 +41,6 @@ async function save() {
   await request("put", { name: name.value, text: body.value,
     previous: original.value === name.value ? previous.value : undefined });
   await refresh();
-  if (kind.value === "rules") live.rules = items.value;
   await read(name.value);
   note.value = "已保存。现有对局保留自己的副本。";
 }
@@ -64,7 +63,7 @@ async function upload(event: Event) {
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
-  await request("import_save", { id: name.value, data });
+  await request("import_save", { id: name.value, data, record_mode: "generic" });
   await live.refreshGames();
   note.value = "已导入。请在 MCP 客户端续玩以确认文明和回合。";
 }
@@ -98,13 +97,13 @@ async function exportSave(file: string) {
       <aside>
         <button class="link" @click="clear">＋ 新建{{ kinds[kind] }}</button>
         <template v-if="kind==='saves'">
-          <button class="version" v-for="g in live.games" :key="g.id" @click="run(()=>list(g.id))">{{g.title || g.id}}</button>
+          <button class="version" v-for="g in live.games.filter(g => !g.review_only)" :key="g.id" @click="run(()=>list(g.id))">{{g.title || g.id}}</button>
         </template>
         <button v-for="item in items" :key="item.name" class="version" :class="{picked:original===item.name}" @click="run(()=>read(item.name))">{{item.title}}</button>
       </aside>
       <div class="editor">
         <label>{{kind==='saves'?'导入为新对局编号':'名称 · 修改名称可另存副本'}}<input v-model.trim="name" placeholder="小写英文、数字、短横线或下划线" /></label>
-        <label>导入文件 <input type="file" :accept="kind==='saves'?'.sav':kind==='presets'?'.json':'.md'" @change="run(()=>upload($event))" /></label>
+        <label>导入文件 <input type="file" :accept="kind==='saves'?'.sav':'.json'" @change="run(()=>upload($event))" /></label>
         <p role="status">{{note}}</p>
         <template v-if="kind==='saves'">
           <p class="hint">仅导入可信来源的存档。选择左侧已有对局可以下载存档。</p>
@@ -113,10 +112,10 @@ async function exportSave(file: string) {
         <template v-else>
           <div class="buttons">
             <button class="primary" :disabled="!body || !name" @click="run(save)">保存到资料库</button>
-            <button class="secondary" :disabled="!body || !name" @click="download(name+(kind==='presets'?'.json':'.md'),body)">导出文件</button>
+            <button class="secondary" :disabled="!body || !name" @click="download(name+('.json'),body)">导出文件</button>
             <button class="link" v-for="v in versions" :key="v" @click="run(()=>read(original,v))">载入版本 {{v}}</button>
           </div>
-          <textarea v-model="body" :placeholder="kind==='presets'?'开局参数 JSON':'Markdown 正文'" aria-label="资料正文"></textarea>
+          <textarea v-model="body" placeholder="开局参数 JSON" aria-label="资料正文"></textarea>
         </template>
       </div>
     </fieldset>

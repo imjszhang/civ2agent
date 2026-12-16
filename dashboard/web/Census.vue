@@ -84,9 +84,6 @@ function find(name?: string) {
         </button>
       </div>
     </template>
-    <p class="entry" v-if="a.markers.some((p) => same(p, selected)) && !city">
-      此处为 Agent 在策略中标记的计划位置。
-    </p>
   </template>
   <template v-else>
     <h2>{{ local?.length ?? "—" }} 座城市</h2>

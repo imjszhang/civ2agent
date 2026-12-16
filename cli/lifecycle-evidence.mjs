@@ -4,13 +4,13 @@ import { createHash } from 'node:crypto';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
-const writes = new Set([...actions,'start_game','resume_game','write_strategy','write_notes','close_game']);
+const writes = new Set([...actions,'start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
-const identifiers = ['id','record_mode','request_id','session_id','instance_id','plan_id','latest_save','loaded','error','raw_error','effect','pending_action'];
-const flags = ('ok turn year player_view turn_records execution_records busy running connected inGame in_game recovery_required admitted dispatched ' +
+const identifiers = ['id','record_mode','request_id','session_id','instance_id','latest_save','loaded','error','raw_error','effect','pending_action'];
+const flags = ('ok turn year player_view protocol execution_records busy running connected inGame in_game recovery_required admitted dispatched ' +
   'verified record_seq game_pid active attached pause_verified saved exited restored unlocked status turn_limit action_turn_limit ' +
   'stopping turn_limit_reached turn_before turn_after turn_ended turn_advanced action_applied requires_response raw_ok acknowledgement ' +
-  'steps_count step changed').split(' ');
+  'changed').split(' ');
 
 function summary(name, value) {
   const row = {};
@@ -34,7 +34,7 @@ function summary(name, value) {
 
 export function observeSegment({task, segment, stateDigest, event, archive, fail}) {
   const {mode,start,limit,runId} = segment;
-  const v2 = Boolean(task.recordMode);
+  if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
   let pending;
   function registered({action_request_id:key, action, id:gid, instance_id:game, turn:expected}) {
@@ -52,14 +52,13 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const switches = new Set();
   let id = task.id, pid = task.game_pid, instance = task.instance_id;
   let turn = mode === 'new' ? 0 : start, sequence = task.sequence;
-  let latest = task.latest_save, planTurn = task.planTurn, planId, inflight;
-  let player, lease, bound, resumed, context, active, dialog, notes, strategy, checked, changed;
-  let baseline, board, continuity, noteTurn, closed, released, idle, exitRead, exitStatus, stopping;
+  let latest = task.latest_save, inflight;
+  let player, lease, bound, resumed, active, dialog, checked, changed;
+  let baseline, board, continuity, closed, released, idle, exitRead, exitStatus, stopping;
   const unique = (field, value) => !previous.some(s => s[field] === value);
   const ready = () => player && lease && bound && checked &&
-    (mode === 'new' || (resumed && active && dialog &&
-      (v2 || (context && (segment.protect || task.bootstrap || (notes && (!task.planTurn || strategy)))))));
-  const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,planTurn,
+    (mode === 'new' || (resumed && active && dialog));
+  const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
   const sync = phase => archive({...progress(),phase});
   function onSession(nativeId) {
@@ -72,7 +71,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   // qualify as proof of a successful operation.
   function onTool(name,phase,value) {
     const row = {name,phase};
-    if (v2 && ['write_notes','write_strategy','read_record','read_rule','read_guide'].includes(name))
+    if (['get_context','list_rules','list_guides','write_notes','write_strategy','read_record','read_rule','read_guide'].includes(name))
       fail('unexpected_private_tool');
     if (writes.has(name)) {
       if (phase==='started') {
@@ -87,25 +86,24 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         inflight = undefined;
       }
     }
-    if (segment.protect && (actions.has(name) || name==='write_strategy')) fail('protection_violation');
+    if (segment.protect && actions.has(name)) fail('protection_violation');
     if (writes.has(name) && (!lease || released || closed)) fail('write_without_lease');
     if ((name === 'start_game' && (mode !== 'new' || bound)) ||
         (name === 'resume_game' && (mode !== 'paused' || bound))) fail('unexpected_game_switch');
-    if ((actions.has(name) || name === 'write_strategy') && !ready() &&
+    if (actions.has(name) && !ready() &&
         !(popup.has(name) && bound && (checked || mode === 'new'))) fail('write_before_verification');
-    if (name === 'close_game' && (!ready() || !board || (!v2 && noteTurn !== turn))) fail('close_without_evidence');
+    if (name === 'close_game' && (!ready() || !board)) fail('close_without_evidence');
     if (phase === 'started') return event(row);
     if (phase !== 'completed') return;
     if (typeof value?.ok !== 'boolean') {
       event({...row,unverified:true});
-      // A compact context is mandatory for a handoff. Optional long library
-      // text can be truncated by the harness and is never positive evidence.
-      if (!['read_rule','read_guide','list_guides','list_rules','get_context'].includes(name)) fail('missing_' + name);
+      fail('missing_' + name);
       return;
     }
     Object.assign(row,summary(name,value));
     if (name === 'server_info') {
-      player = row.ok && row.access === 'player' && row.player_view === 1 && row.turn_records === 1 && (!v2 || (row.execution_records === 2 && row.record_mode===task.recordMode));
+      player = row.ok && row.access === 'player' && row.player_view === 1 && row.protocol===6 &&
+        !Object.hasOwn(value,'turn_records') && row.execution_records===2 && row.record_mode===task.recordMode;
       if (!player) fail('invalid_player_scope');
     } else if (!player) fail('unverified_player_scope');
     if (name === 'claim' && row.ok) {
@@ -143,16 +141,6 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (name === 'game_status') active = value.active === true && value.session?.id === id &&
         value.session.instance_id === instance && value.session.turn === start && value.session.status === 'active'
         && value.game?.running === true && value.game.in_game === true;
-      if (name === 'get_context' && value.compact) row.context_verified = context =
-        row.id === id && row.turn === start && value.status === 'active' &&
-          (segment.protect || task.bootstrap || value.notes?.includes(task.marker) === true);
-      if (name === 'read_record' && value.truncated === false) {
-        if (typeof value.notes === 'string') row.notes_verified = notes = value.notes.includes(task.marker);
-        if (typeof value.strategy === 'string') {
-          row.strategy_sha256 = digest(value.strategy.replace(/\r\n?/g,'\n'));
-          row.strategy_verified = strategy = row.strategy_sha256 === task.strategy_sha256;
-        }
-      }
       if (name === 'dialog') row.clear = dialog = row.in_game && value.dialog === null &&
         value.city_window === null && value.tax_window === null;
     }
@@ -167,21 +155,14 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       else pending=undefined;
     }
     if (actions.has(name) && row.dispatched) {
-      if (!v2 && !popup.has(name) && (row.plan_id !== planId || !planId || !(row.step >= 1))) fail('decision_missing');
       if (row.turn_after > limit || row.turn_after > turn+1 && turn > 0) fail('turn_out_of_range');
       if (row.action_applied && row.turn_before === start && row.turn_after === start &&
           !popup.has(name) && name!=='activate' && name!=='end-turn') changed = true;
       board = continuity = undefined;
-      noteTurn = undefined;
-    }
-    if (name === 'write_strategy' && row.ok) {
-      if (!row.plan_id || row.plan_id !== row.request_id || row.turn !== turn) fail('invalid_plan');
-      planTurn = turn;
-      planId = row.plan_id;
     }
     const old = sequence;
     if (Number.isSafeInteger(row.record_seq)) {
-      if (row.record_seq < sequence) fail('decision_regression');
+      if (row.record_seq < sequence) fail('execution_regression');
       sequence = Math.max(sequence,row.record_seq);
     }
     const cp = value.checkpoint;
@@ -193,7 +174,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         if (turn && !baseline) fail('missing_checkpoint_state');
         row.saved_turn = turn = cp.turn;
         row.latest_save = latest = cp.latest_save;
-        board = continuity = baseline = planId = noteTurn = undefined;
+        board = continuity = baseline = undefined;
         phaseToSync = name === 'start_game' ? 'start_game' : 'checkpoint';
       }
     }
@@ -214,10 +195,6 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
           row.entry_verified = Boolean(ready());
         } catch { fail('invalid_state_graph'); }
       }
-    }
-    if (name === 'write_notes' && row.ok && board) {
-      noteTurn = turn;
-      if (turn===limit || stopping) phaseToSync = 'notes';
     }
     if (name === 'close_game' && row.ok) {
       if (row.id !== id || row.turn !== turn || !row.saved || !row.exited || !row.restored || !row.unlocked ||
@@ -248,7 +225,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   function finish() {
     if (inflight) fail('missing_completion');
     if (pending) fail('unmatched_registration');
-    if (!ready() || !baseline || !board || (!v2 && noteTurn !== turn)) fail('incomplete_evidence');
+    if (!ready() || !baseline || !board) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
     if (segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');

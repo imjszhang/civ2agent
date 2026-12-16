@@ -7,12 +7,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from civ2lib.config import GamePathError, active_session, game_root, games_dir
+from civ2lib.config import GamePathError, game_root, games_dir
 from civ2lib.dialogs import (
     choose, load_game, quit_game, save_game,
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
-from civ2lib.store import SessionError, require_active, started
+from civ2lib.store import SessionError, live_lock, require_active, started
 from civ2lib import receipts, turn_records
 
 class UsageError(Exception):
@@ -110,7 +110,7 @@ def build_produce(command, args):
 # shows every one of them.
 
 def session_guard(action):
-    session = active_session()
+    session = live_lock()
     if not session:
         return None
     return fail("session_policy",
@@ -120,13 +120,9 @@ def session_guard(action):
 def respond_guard(connect_s, request):
     """Once the match got going, a dialog outside it (the main menu, the start
     dialogs, loading a save) only leads to another game."""
-    lock = active_session()
-    if not lock:
+    if not live_lock():
         return None
-    try:
-        session = json.loads((Path(lock["dir"]) / "session.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, KeyError):
-        return fail("session_policy", "无法核实游戏局，未回答窗口")
+    _, session = require_active()
     if not started(session):
         return None
     screen = receipts.send(transact, {"op": "menu"}, connect_s)
@@ -143,9 +139,9 @@ def respond_guard(connect_s, request):
 
 def local_save(args, connect_s):
     path = Path(args.file)
-    session = active_session()
-    if session:
-        saves = (Path(session["dir"]) / "saves").resolve()
+    if live_lock():
+        folder, _ = require_active()
+        saves = (folder / "saves").resolve()
         path = path if path.is_absolute() else saves / path
         if path.resolve().parent != saves:
             return {"op": "save_game"}, fail("session_policy", f"游戏局进行中，只能存到 {saves}")
@@ -422,7 +418,13 @@ def bind_game(args, request):
             return fail("wrong_game", "参数与网关指定的对局不符")
         expected[field] = flag if flag is not None else env
     if all(value is None for value in expected.values()):
-        return None  # legacy local play, without a caller's identity assertion
+        try:
+            if not live_lock():
+                return None
+            _, session = require_active()
+            expected.update(id=session["id"], instance=session["instance_id"])
+        except SessionError as exc:
+            return exc.response
     if not expected["id"] or not expected["instance"]:
         return fail("wrong_game", "缺少预期局号或运行实例")
     try:
@@ -458,9 +460,8 @@ def run(command, args, connect_s):
                     return choose(req, connect_s=connect_s)
                 return receipts.execute(command.name, req, connect_s, transact)
 
-            lock = active_session()
             response = (turn_records.act(command.name, req, dispatch, transact)
-                        if lock and lock.get("instance_id") else dispatch())
+                        if "expected_pid" in req else dispatch())
     elif command.name == "events":
         # This read consumes the queue. Check identity without draining it.
         expected = {}
@@ -496,7 +497,7 @@ def replay(path, record, connect_s):
                 str(req.get("name", "")).replace("_", "-") if req.get("op") == "act" else ""
             if name == "respond" and not req.get("dialog_id"):
                 response = receipts.blocked("respond", fail("stale_dialog", "回放缺少原窗口编号，未执行操作"))
-            elif name in receipts.TRACKED and (active_session() or {}).get("instance_id"):
+            elif name in receipts.TRACKED and live_lock():
                 def play():
                     if name == "respond":
                         refused = respond_guard(connect_s, req)

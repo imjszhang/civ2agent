@@ -82,7 +82,7 @@ _EVENTS = dict(dialog=dict(type=str, dialog=(_NULL, dict)), dialog_closed=dict(t
 
 
 def player_windows(row):
-    """Also used for partial observations in command results and decision contexts."""
+    """Also used for partial observations in command results and execution contexts."""
     if not all(_shape(row[k], shape) for k, shape in _WINDOWS.items() if k in row):
         return False
     dialog = row.get("dialog")
@@ -167,22 +167,6 @@ def player_read(op, response):
 
 
 def complete_snapshot(state):
-    """A field omitted by a partial read is different from an empty collection."""
-    if not isinstance(state, dict):
-        return False
-    if "player_view" in state and not player_snapshot(state):
-        return False
-    civ = state.get("civ")
-    return (
-        state.get("ok") is True and state.get("in_game") is True and state.get("human_turn") is True
-        and state.get("desktop_paused") is False and type(state.get("background")) is bool
-        and all(type(state.get(k)) is int for k in
-                ("turn", "year", "game_pid", "human", "difficulty", "active_unit", "move_unit"))
-        and state["game_pid"] > 0 and "notice" in state
-        and all(k in state and state[k] is None for k in ("dialog", "dialog_id", "city_window", "tax_window"))
-        and all(isinstance(state.get(k), list) for k in
-                ("cities", "units", "foreign_cities", "foreign_units", "diplomacy", "tiles"))
-        and isinstance(civ, dict) and isinstance(civ.get("techs"), list)
-        and all(k in civ for k in ("name", "leader", "title", "gold", "tax_rate", "science_rate", "lux_rate",
-                                  "government", "research", "research_name", "beakers", "research_cost", "future_techs"))
-    )
+    """A checkpoint requires a validated player view and an unobstructed turn."""
+    return (player_snapshot(state) and state["human_turn"] and not state["desktop_paused"]
+            and all(state[key] is None for key in ("dialog", "dialog_id", "city_window", "tax_window")))

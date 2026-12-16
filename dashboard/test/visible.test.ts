@@ -26,10 +26,7 @@ test("hidden metadata cannot change the player view, including dialogs and nulla
   const a = reviewBoard(sample("hidden"));
   assert.equal(JSON.stringify(a).includes("hidden"),false);
   assert.deepEqual(a.civ,{techs:[3,5],tech_names:["A","A"],beakers:0,research_cost:10});
-  const old = reviewBoard({...sample("hidden"),player_view:0});
-  for (const k of ["foreign_units","foreign_cities","tiles","dialog","active_unit"]) assert.ok(!(k in old));
-  assert.deepEqual(old.civ,{techs:[3,5]});
-  assert.deepEqual(old.cities,[{name:"A"}]);
+  assert.throws(() => reviewBoard({...sample("hidden"),player_view:0}), /玩家视角/);
 });
 
 test("refs cannot outlive ownership, serial changes, or a reload, and a partial view keeps other refs", () => {
@@ -69,10 +66,12 @@ test("public pack reprojects compressed snapshots, summaries, identity and frame
   const dir = await mkdtemp(path.join(tmpdir(),"public-"));
   try {
     await mkdir(path.join(dir,"snapshots"));
+    await mkdir(path.join(dir,"executions"));
+    await writeFile(path.join(dir,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
     const secret = "HIDDEN";
     await writeFile(path.join(dir,"snapshots","T0004.json.gz"),gzipSync(JSON.stringify(sample(secret))));
-    await writeFile(path.join(dir,"turns.jsonl"),JSON.stringify({turn:4,cities:[{name:"A",secret}],secret}));
-    await writeFile(path.join(dir,"session.json"),JSON.stringify({id:"demo",title:{secret},identity:{leader:"A",civ:{secret}},secret}));
+    await writeFile(path.join(dir,"turns.jsonl"),JSON.stringify({player_view:1,turn:4,cities:[{name:"A",secret}],secret}));
+    await writeFile(path.join(dir,"session.json"),JSON.stringify({id:"demo",lifecycle:1,turn_records:2,record_mode:"generic",title:{secret},identity:{leader:"A",civ:{secret}},secret}));
     const files = unzipFiles((await packGame(dir,true)).zip);
     assert.equal(files.length,3);
     for (const f of files) {

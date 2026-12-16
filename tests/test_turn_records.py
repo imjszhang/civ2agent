@@ -1,4 +1,4 @@
-"""Run the production action, save and decision writers without a game process."""
+"""Run the production action, save and execution writers without a game process."""
 import gzip
 import hashlib
 import json
@@ -7,7 +7,6 @@ import unittest
 from unittest.mock import patch, Mock
 
 import test_session as fixture
-import civ2library
 from civ2lib import record_check, receipts, saves, store, turn_records
 
 
@@ -46,22 +45,17 @@ class TurnRecords(unittest.TestCase):
     def game(self):
         return self.host.game({"ok": True, "in_game": True}, self.board)
 
-    def plan(self, rid, **extra):
-        args = dict(id=self.path.name, instance_id=self.session["instance_id"], turn=self.board["turn"],
-                    source="mcp", request_id=rid, text="开拓", steps=["移动", "建城", "结束回合"])
-        return civ2library.execute("write_strategy", {**args, **extra})
-
     def rows(self):
         files = {p.relative_to(self.path).as_posix(): p.read_bytes()
-                 for p in (self.path / "agent/decisions").iterdir()}
+                 for p in (self.path / "executions").iterdir()}
         self.assertNotIn(b"private-token", b"".join(files.values()))
-        return record_check.ordered_rows(files, self.path.name)
+        return record_check.ordered_rows(files, self.path.name, mode="generic")
 
-    def act(self, rid, dispatch, name="end-turn", source="mcp", **meta):
+    def act(self, rid, dispatch, name="end-turn", source="mcp"):
         def sample(payload, connect_s):
             self.assertEqual(payload["op"], "snapshot")
             return dict(self.board, lease={"id":"private-token"})
-        with patch.dict(os.environ, CIV2_REQUEST_ID=rid, CIV2_DECISION=json.dumps(meta),
+        with patch.dict(os.environ, CIV2_REQUEST_ID=rid,
                         CIV2_ACTION_SOURCE=source, CIV2AGENT_LEASE="private-token"):
             return turn_records.act(name, {"expected_turn": self.board["turn"]}, dispatch, sample)
 
@@ -99,14 +93,13 @@ class TurnRecords(unittest.TestCase):
     def test_two_pauses_cover_even_dispatches_with_identical_visible_state(self):
         initial = {p: p.read_bytes() for p in
                    (self.path / "saves/T0001.SAV", self.path / "snapshots/T0001.json", self.path / "turns.jsonl")}
-        self.board["lease"] = {"id": "private-token"}
+        self.board["lease"] = {"client": "private-token", "idle_s": 0}
         for n in (1, 2):
-            self.plan(f"plan-{n}")
             def move():
                 return receipts.receipt("move", {"ok": True}, self.board, self.board, "unchanged", True)
-            self.act(f"move-{n}", move, "move", plan_id=f"plan-{n}", step=1)
+            self.act(f"move-{n}", move, "move")
             receipt = self.pause()
-            self.assertEqual((receipt["seq"], receipt["hash"]), (3*n, self.rows()[-1]["hash"]))
+            self.assertEqual((receipt["seq"], receipt["hash"]), (2*n, self.rows()[-1]["hash"]))
             if n == 1:
                 self.assertEqual(receipt["save"], "P0001.SAV")
             else:
@@ -119,7 +112,7 @@ class TurnRecords(unittest.TestCase):
             initial[self.path / "saves" / receipt["save"]] = fixture.native(1)
             self.resume()
             send = Mock()
-            self.assertFalse(self.act("stale", send, "move", plan_id=f"plan-{n}", step=1)["dispatched"])
+            self.assertFalse(self.act(f"move-{n}", send, "move")["dispatched"])
             send.assert_not_called()
         # No intervening write, so the same file is still the best progress.
         self.assertEqual(self.pause()["save"], receipt["save"])
@@ -146,15 +139,18 @@ class TurnRecords(unittest.TestCase):
             self.assertIsNone(store.live_lock())
 
     def test_reload_checks_ids_home_selection_and_movement_divisor(self):
-        self.board.update(cities=[dict(index=2, id=10), dict(index=4, id=20)],
-                          units=[dict(index=4, id=1, home=4), dict(index=7, id=2, home=None)], active_unit=4)
+        def city(index, uid):
+            return dict(index=index, id=uid, name="罗马", x=0, y=0, size=1, building=1, building_name="移民",
+                        food=None, shields=None, improvements=None, improvement_names=None, output=None)
+        self.board.update(cities=[city(2, 10), city(4, 20)],
+                          units=[fixture.unit(1, 4, home=4), fixture.unit(2, 7)], active_unit=4)
         self.pause()
-        remapped = dict(self.board, cities=[dict(index=0, id=30), dict(index=1, id=40)],
-                        units=[dict(index=0, id=90, home=1), dict(index=2, id=91, home=None)], active_unit=0)
+        remapped = dict(self.board, cities=[city(0, 30), city(1, 40)],
+                        units=[fixture.unit(90, 0, home=1), fixture.unit(91, 2)], active_unit=0)
         with self.assertRaises(ValueError):
             saves.continuation_state(dict(remapped, cities=[dict(index=0, id=1), dict(index=1, id=1)]))
         for wrong in (dict(remapped, active_unit=2), dict(remapped, move_unit=2),
-                      dict(remapped, units=[dict(index=0, id=90, home=0), remapped["units"][1]])):
+                      dict(remapped, units=[fixture.unit(90, 0, home=0), remapped["units"][1]])):
             self.assertNotEqual(saves.continuation_state(wrong), saves.paused_board(self.path, self.session))
         self.board = remapped
         self.resume()
@@ -212,80 +208,64 @@ class TurnRecords(unittest.TestCase):
         self.assertEqual((out["progress_gap"], out["restored"], out["latest_save"]), (True, True, None))
         self.assertEqual(self.host.saved()["latest_save"], "T0001.SAV")
 
-    def test_future_decision_stops_plans_and_dispatch_before_save(self):
+    def test_future_execution_stops_dispatch_before_save(self):
         with turn_records.locked(self.path, self.session) as log:
-            log.add("plan", "mcp", 2, "future", plan_id="future", text="向北", steps=["向北"])
+            log.add("intent", "mcp", 2, "future", command="move", args={}, context={})
         send = Mock()
         result = self.act("new", send)
         self.assertEqual((result["error"], result["dispatched"]), ("wrong_game", False))
-        with self.assertRaises(store.SessionError):
-            self.plan("old")
         send.assert_not_called()
 
     def test_five_advances_and_three_confirmations(self):
         for turn in range(1, 6):
-            rid = f"plan-{turn}"
-            self.assertEqual(self.plan(rid)["plan_id"], rid)
+            rid = f"turn-{turn}"
             if turn >= 3:
                 ack = lambda: receipts.receipt("end-turn", {"ok":True}, self.board, self.board,
                                                "unchanged", False, acknowledgement=True)
-                self.assertFalse(self.act("ack-"+rid, ack, decision="核实上回合")["dispatched"])
+                self.assertFalse(self.act("ack-"+rid, ack)["dispatched"])
             def send():
                 self.assertEqual(self.rows()[-1]["kind"], "intent")
                 return self.advance()
             with self.host.game({"ok":True,"in_game":True}, fixture.recording_board(turn+1)):
-                out = self.act("act-"+rid, send, plan_id=rid, step=3)
+                out = self.act("act-"+rid, send)
             self.assertTrue(out["checkpoint"]["verified"], out)
             self.assertEqual(out["record_seq"], len(self.rows()))
         results = [r for r in self.rows() if r["kind"] == "result"]
         self.assertEqual([r["confirms"] for r in results if r["acknowledgement"]],
-                         ["act-plan-2", "act-plan-3", "act-plan-4"])
+                         ["act-turn-2", "act-turn-3", "act-turn-4"])
         self.assertEqual(sum(r["dispatched"] for r in results), 5)
         self.assertEqual(len(list((self.path / "saves").glob("T*.SAV"))), 6)
         self.assertEqual(len(list((self.path / "snapshots").iterdir())), 6)
-        self.assertEqual(len(list((self.path / "agent/strategy").iterdir())), 5)
-
-    def test_change_skip_cancel_and_stale_plan(self):
-        self.plan("old")
-        self.plan("new", text="先建城", steps=["建城"], skipped=[1], cancelled=[3], reason="就地建城")
-        self.assertEqual((self.path / "agent/strategy/T0001.md").read_text(encoding="utf-8"), "先建城")
-        self.assertEqual(self.rows()[1]["replaces"], "old")
-        send = Mock()
-        for key, step in (("old", 1), ("new", 0), ("new", 2)):
-            self.assertFalse(self.act("action", send, plan_id=key, step=step)["dispatched"])
-        send.assert_not_called()
-        self.assertEqual(len(self.rows()), 2)
+        self.assertFalse((self.path / "agent").exists())
 
     def test_page_and_cli_do_not_inherit_agent_intent(self):
-        self.plan("active")
         for source in ("page", "cli"):
             def move():
                 return receipts.receipt("move", {"ok":True}, self.board, self.board, "applied", True)
-            result = self.act(source, move, "move", source=source, plan_id="active", step=1,
-                              decision="private-token")
+            result = self.act(source, move, "move", source=source)
             self.assertTrue(result["dispatched"])
             row = self.rows()[-2]
             self.assertEqual(row["source"], source)
             self.assertFalse({"decision", "step", "plan_id"} & row.keys())
 
     def test_modal_before_first_stable_sample(self):
-        self.board = dict(fixture.recording_board(2), dialog={"title":"科技", "options":["文字"]}, dialog_id="d")
+        self.board = dict(fixture.recording_board(2), dialog=fixture.dialog("科技", ["文字"]), dialog_id="d")
         def answer():
             before = self.board
             self.board = fixture.recording_board(2)
             return receipts.receipt("respond", {"ok":True}, before, self.board, "applied", True)
         with self.host.game({"ok":True, "in_game":True}, fixture.recording_board(2)):
-            result = self.act("early", answer, name="respond", decision="研究文字")
+            result = self.act("early", answer, name="respond")
         self.assertTrue(result["checkpoint"]["verified"])
         self.assertEqual(self.rows()[0]["snapshot"]["dialog"]["title"], "科技")
         self.assertTrue(self.rows()[0]["snapshot"]["tiles"])
 
     def test_lost_reply_cannot_be_reported_as_a_refusal_or_retried(self):
         send = Mock(side_effect=OSError("lost reply"))
-        out = self.act("once", send, decision="结束")
+        out = self.act("once", send)
         self.assertEqual(out["effect"], "unknown")
         self.assertIsNone(out["dispatched"])
-        self.assertFalse(self.act("once", send, decision="结束")["dispatched"])
+        self.assertFalse(self.act("once", send)["dispatched"])
         send.assert_called_once()
         self.assertEqual(self.rows()[-1]["effect"], "unknown")
 
@@ -298,8 +278,8 @@ class TurnRecords(unittest.TestCase):
             def check_pending(*expected):
                 # Older manifests count unmatched intents only, even when the
                 # existing result still needs follow-up before handing off.
-                self.assertEqual(record_check.validate(log.files, self.path.name)["pending"], 0)
-                rows = record_check.ordered_rows(log.files, self.path.name)
+                self.assertEqual(record_check.validate(log.files, self.path.name, mode="generic")["pending"], 0)
+                rows = record_check.ordered_rows(log.files, self.path.name, mode="generic")
                 actual = record_check.unresolved(rows)
                 self.assertEqual([row["request_id"] for row in actual], list(expected))
                 self.assertEqual(turn_records.check_position(rows, self.session, 2)[2], actual)
@@ -336,25 +316,12 @@ class TurnRecords(unittest.TestCase):
                 raise OSError("interrupted")
             replace(path, data, stage)
         with patch.object(turn_records, "_replace", interrupt):
-            with self.assertRaises(OSError):
-                self.plan("old")
-        self.plan("new")
-        self.assertEqual([r["plan_id"] for r in self.rows()], ["old", "new"])
-
-    def test_partial_plan_publishes_both_views_on_close(self):
-        replace = turn_records._replace
-        def interrupt(path, data, stage):
-            if path.name == "strategy.md":
-                raise OSError("interrupted")
-            replace(path, data, stage)
-        with patch.object(turn_records, "_replace", interrupt):
-            with self.assertRaises(OSError):
-                self.plan("plan")
-        result = {}
-        turn_records.finish(self.path, self.session, result)
-        self.assertEqual(result["record_seq"], 1)
-        for rel in ("strategy/T0001.md", "strategy.md"):
-            self.assertEqual((self.path / "agent" / rel).read_text(encoding="utf-8"), self.rows()[0]["text"])
+            send = Mock()
+            self.assertFalse(self.act("old", send)["dispatched"])
+        result = self.act("new", send)
+        self.assertEqual(result["error"], "record_error")
+        self.assertEqual([r["request_id"] for r in self.rows()], ["old"])
+        send.assert_not_called()
 
     def test_close_flushes_interrupted_result_and_keeps_unproven_dispatch_unknown(self):
         replace = turn_records._replace
@@ -387,16 +354,18 @@ class TurnRecords(unittest.TestCase):
         self.act("C", ack)
         self.assertNotIn("confirms", self.rows()[-1])
 
-    def test_reload_requires_new_plan_and_keeps_order(self):
-        self.plan("before")
+    def test_reload_preserves_order_and_rejects_replayed_request_ids(self):
+        def move():
+            return receipts.receipt("move", {"ok":True}, self.board, self.board, "applied", True)
+        self.act("before", move, "move")
         store.lock_path().unlink()
         self.session = self.host.saved()
         store.take_lock(self.path, self.session)
         store.save(self.path, self.session)
         send = Mock()
-        self.assertFalse(self.act("x", send, plan_id="before", step=1)["dispatched"])
+        self.assertFalse(self.act("before", send, "move")["dispatched"])
         send.assert_not_called()
-        self.plan("after")
+        self.act("after", move, "move")
         rows = self.rows()
-        self.assertNotEqual(rows[0]["instance_id"], rows[1]["instance_id"])
-        self.assertEqual(rows[1]["seq"], 2)
+        self.assertNotEqual(rows[0]["instance_id"], rows[2]["instance_id"])
+        self.assertEqual(rows[2]["seq"], 3)

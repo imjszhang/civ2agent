@@ -49,13 +49,11 @@ export function sessionEnv(gamesDir: string, lease?: string | null, expected?: R
   // Only the CLI may bind a process ID from the validated active session.
   delete env.CIV2_EXPECTED_PID;
   delete env.CIV2_ACTION_DIGEST;
+  delete env.CIV2_DECISION;
   // No expected context may leak into the next read or a different game.
   for (const [key, value] of Object.entries({
     CIV2_REQUEST_ID: expected?.request_id,
     CIV2_ACTION_SOURCE: source,
-    CIV2_DECISION: source === "mcp" ? JSON.stringify({
-      plan_id: expected?.plan_id, step: expected?.step, decision: expected?.decision,
-    }) : undefined,
     CIV2_EXPECTED_ID: expected?.id,
     CIV2_EXPECTED_INSTANCE: expected?.instance_id,
     CIV2_EXPECTED_TURN: expected?.turn,
@@ -73,10 +71,10 @@ export function runSession(
   return runCli(python, script, args, timeoutMs, sessionEnv(gamesDir, lease, expected));
 }
 
-export function startArgs(spec: unknown, title?: string, request?: string, id?: string): string[] {
+export function startArgs(spec: unknown, mode: "generic" | "managed", title?: string, id?: string): string[] {
   const args = ["new", "--spec", JSON.stringify(spec)];
   if (title) args.push("--title", title);
-  if (request) args.push("--request", request);
+  args.push("--record-mode", mode);
   if (id) args.push("--id", id);
   return args;
 }

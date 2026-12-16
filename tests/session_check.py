@@ -5,9 +5,9 @@ new (small map, leader 测试员) -> two turns with plain answers and a checkpoi
 each -> close -> resume -> close. Checks that the game's own autosaves land in
 the game folder's saves/, and that every file in the game root (saves,
 CIV2.DAT, HALLFAME.DAT) is byte for byte as before. Needs the game NOT running
-and no active session; it starts and quits the game itself. Copy *.SAV, *.HOT
-and *.DAT somewhere else first anyway. The game folder it makes stays in
-civ2agent/games/ for inspection.
+and no active session. It starts and quits the game itself. Copy *.SAV, *.HOT
+and *.DAT somewhere else first. The new folder stays in the configured games
+directory for inspection.
 """
 
 import hashlib
@@ -123,11 +123,14 @@ def main():
     before = root_hashes()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
         json.dump(SPEC, handle, ensure_ascii=False)
-    made = cli("civ2session.py", "new", "--spec", handle.name, "--title", "会话检查", timeout=1200)
+    made = cli("civ2session.py", "new", "--spec", handle.name, "--record-mode", "generic", "--title", "会话检查", timeout=1200)
     Path(handle.name).unlink()
     if not check("new", made.get("ok") and made.get("status") == "active", json.dumps(made, ensure_ascii=False)[:300]):
         return 1
     folder = Path(made["dir"])
+    metadata = json.loads((folder / "session.json").read_bytes())
+    check("v2 generic", metadata.get("turn_records") == 2 and metadata.get("record_mode") == "generic"
+          and (folder / "executions/head.json").is_file() and not (folder / "agent").exists())
     check("identity", (made.get("identity") or {}).get("leader") == "测试员", str(made.get("identity")))
     for _ in range(2):
         play_turn()
@@ -142,7 +145,9 @@ def main():
     resumed = cli("civ2session.py", "resume", str(folder), timeout=600)
     check("resume", resumed.get("ok") and resumed.get("turn") == 3, json.dumps(resumed, ensure_ascii=False)[:300])
     check("loaded same save", resumed.get("attached") is False and resumed.get("id") == made.get("id")
-          and Path(resumed.get("loaded") or "").name == "T0003.SAV")
+          and resumed.get("pause_verified") and closed.get("pause_verified")
+          and Path(resumed.get("loaded") or "").name == closed.get("latest_save")
+          and resumed.get("record_seq") == closed.get("record_seq"))
     check("visible state after reload", baseline is not None and visible_board() == baseline)
     closed = cli("civ2session.py", "close", "--status", "ended")
     check("close again", closed.get("ok"), json.dumps(closed, ensure_ascii=False)[:300])

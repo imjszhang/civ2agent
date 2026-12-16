@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useAtlas } from "./atlas";
 import { boardRow, changes, milestones, position, year, type Row } from "./model";
-import { parseStrategy, plannedSites } from "./strategy";
 import { filmCamera, Painter } from "./map/render";
 import { message } from "./api";
 
@@ -56,18 +55,16 @@ async function prepare() {
   for (const i of steps) {
     if (closed) return;
     const turn = frameRows[i].turn;
-    const { board, text, warning } = await a.chapterAt(turn);
+    const { board, warning } = await a.chapterAt(turn);
     if (closed) return;
     if (!board || !board.tiles.length) throw new Error(warning || "T" + turn + " 没有可播放的地图");
     const row = boardRow(board),
       events = changes(chapters.at(-1)?.row, row);
-    const strategy = parseStrategy(text);
     const image = document.createElement("canvas");
     image.width = 1344;
     image.height = 756;
     const context = image.getContext("2d")!;
-    const markers = plannedSites(strategy, board);
-    const camera = filmCamera(board, markers);
+    const camera = filmCamera(board);
     const fresh = events.filter((e) => e.kind === "cityAdded").map((e) => e.city!);
     artist.setTerrain(board.tiles);
     artist.paint(context, {
@@ -77,16 +74,15 @@ async function prepare() {
       height: image.height,
       fresh,
       selected: position(board.cities.find((c) => fresh.includes(c.name || ""))),
-      markers,
-      layers: { cities: true, units: true, plans: true, grid: false },
+      layers: { cities: true, units: true, grid: false },
     });
     const titleText =
-      strategy.title || (chapters.length && events[0]?.title) || title || board.civ?.name || "文明纪事";
+      (chapters.length && events[0]?.title) || title || board.civ?.name || "文明纪事";
     const facts = events
       .slice(0, 3)
       .map((e) => e.title + "  " + e.value)
       .join("    ·    ");
-    const caption = strategy.plan ? "Agent 手记　" + strategy.plan.replace(/\s+/gu, " ") : facts || year(row.year);
+    const caption = facts || year(row.year);
     chapters.push({
       image,
       row,

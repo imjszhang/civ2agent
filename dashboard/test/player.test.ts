@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { type DashboardOptions, startDashboard } from "../src/server.js";
-import { PlayerScope } from "../src/player.js";
+import { PlayerLifecycle } from "../src/player-lifecycle.js";
 import { Gate, runMutation } from "../src/gate.js";
 import { EMPTY } from "../src/game.js";
 import type { CliResult } from "../src/cli.js";
@@ -17,17 +17,12 @@ const admin = "test-admin";
 const privateValue = "PRIVATE_SAMPLE";
 const instance_id = "a".repeat(32);
 const id = "match";
-const base = { id, instance_id, game_pid: 555, status: "active", turn: 3, year: -3900, player_view: 1, turn_records: 1 };
+const base = { id, instance_id, game_pid: 555, status: "active", turn: 3, year: -3900, player_view: 1, turn_records: 2, record_mode: "generic", lifecycle: 1, title: "test", created: "today" };
 const opts = (dir: string): DashboardOptions => ({
-  host: "127.0.0.1", port: 0, token: admin, playerToken: access,
+  host: "127.0.0.1", port: 0, token: admin,
   gamesDir: dir, webDir: dir, idleMs: 60000, skipLeaseSync: true,
   python: process.execPath, ctl: path.join(dir, "fake.cjs"), session: path.join(dir, "fake.cjs"),
   pipe: "\\\\.\\pipe\\absent-civ2-player-test",
-});
-
-test("a player token always requires separate admin authentication, even on loopback", async () => {
-  for (const token of ["", "   ", access, access + " "])
-    await assert.rejects(startDashboard({ ...opts(""), token }), /DASHBOARD_TOKEN/);
 });
 
 async function connect(url: string, token: string) {
@@ -52,6 +47,13 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
   const server = await startDashboard(options);
   t.after(() => server.close());
   const owner = await connect(server.url, admin);
+  assert.equal((await fetch(server.url + "/mcp", {
+    method: "HEAD", headers: { authorization: "Bearer " + access },
+  })).status, 401);
+  const token_sha256 = createHash("sha256").update(access).digest("hex");
+  const grant = {op: "grant", task_id: id, token_sha256};
+  assert.equal((await owner.call("lifecycle_control", {...grant, request_id: randomUUID()})).ok, false);
+  assert.equal((await owner.call("lifecycle_control", {...grant, request_id: randomUUID(), record_mode:"generic"})).granted, true);
   const player = await connect(server.url, access);
   try {
     for (const [token, role] of [[access, "player"], [admin, "admin"], ["invalid", null]] as const) {
@@ -90,8 +92,8 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
     assert.equal((await player.call("list_games")).games.length, 0);
     assert.equal((await player.call("game_status")).error, "illegal");
     const lease = (await player.call("claim", { client: "first" })).lease;
-    for (const name of ["resume_game", "get_context", "list_saves", "game_status"])
-      assert.equal((await player.call(name, { id, lease, request_id: "r1" })).error, "forbidden");
+    assert.equal((await player.call("resume_game", { id, lease, request_id: "r1" })).error, "forbidden");
+    assert.equal((await player.call("list_saves", { id })).error, "forbidden");
     await player.call("release", { lease });
     const adminLease = (await owner.call("claim", { client: "owner" })).lease;
     assert.equal((await player.call("release", { lease: adminLease })).error, "forbidden");
@@ -105,14 +107,14 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
 test("admin grants need no static player token and cannot share transports across generations", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ-segment-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const options = { ...opts(dir), playerToken: undefined };
+  const options = opts(dir);
   await writeFile(options.ctl, 'console.log(JSON.stringify({ok:true,tools:[{ name:"events", kind:"observe", description:"events", input_schema:{} }]}))');
   const server = await startDashboard(options);
   t.after(() => server.close());
   const owner = await connect(server.url, admin);
   const control = (op: string, token?: string) => owner.call("lifecycle_control", {
     op, task_id: "match", request_id: randomUUID(),
-    ...(token && { token_sha256: createHash("sha256").update(token).digest("hex") }),
+    ...(token && { record_mode:"generic", token_sha256: createHash("sha256").update(token).digest("hex") }),
   });
   const head = async (token: string) => fetch(server.url + "/mcp", {
     method: "HEAD", headers: { authorization: "Bearer " + token },
@@ -151,7 +153,8 @@ test("admin grants need no static player token and cannot share transports acros
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), "civ-player-"));
   const dir = path.join(root, id);
-  await mkdir(dir);
+  await mkdir(path.join(dir,"executions"),{recursive:true});
+  await writeFile(path.join(dir,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
   const active = path.join(root, ".active");
   const session = path.join(dir, "session.json");
   async function setActive(overrides: CliResult = {}) {
@@ -160,13 +163,19 @@ async function fixture() {
     await writeFile(session, JSON.stringify(props));
   }
   const gate = new Gate(60000);
-  const player = new PlayerScope({ ...opts(root), gate, playTools: [], readSnapshot: () => EMPTY, onActivity() {} });
-  const start = async (overrides: CliResult = {}) => {
-    await player.call("claim", {}, async () => ({ ok: true, lease: "lease" }));
-    return player.call("start_game", { spec: {}, lease: "lease" }, async () => {
+  const lifecycle = new PlayerLifecycle({ ...opts(root), gate, playTools: [], readSnapshot: () => EMPTY, onActivity() {} }, admin);
+  lifecycle.control({op:"grant", task_id:id, request_id:randomUUID(), record_mode:"generic",
+    token_sha256:createHash("sha256").update(access).digest("hex")});
+  const player = lifecycle.authenticate(access)!;
+  const start = async (overrides: CliResult = {}): Promise<CliResult> => {
+    const claim = await player.call("claim", {client:"player"}, async () => gate.claim("player", "mcp"));
+    const result = await player.call("start_game", { spec: {}, lease: claim.lease, request_id: "start" }, async () => {
       await setActive();
       return { ok: true, ...base, dir: privateValue, backup: privateValue, ...overrides };
     });
+    if (result.ok) await player.call("state", {}, async () =>
+      ({...base, ok:true, in_game:true, civ:{}, cities:[], units:[], tiles:[]}));
+    return {...result, lease:claim.lease};
   };
   return { root, player, setActive, start, session, active, gate };
 }
@@ -198,18 +207,9 @@ test("only a verified live instance enables reads, including across clients and 
   assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_SAMPLE/);
   assert.deepEqual((await invoke("list_saves", { id }, async () => ({ ok: true,
     saves: ["T0003.SAV", "T0004.SAV", "start.SAV", "import.SAV", privateValue] }))).saves, ["T0003.SAV"]);
-  await invoke("write_notes", { text: "memo" }, ok);
-  await invoke("write_strategy", { turn: 3, text: "third" }, ok);
-  const memory = { ok: true, id, turn: 3, strategy: "third", notes: "memo", truncated: false, extra: privateValue };
-  const context = await invoke("get_context", { id }, async () => memory);
-  assert.equal(context.notes, "memo");
-  assert.equal(context.strategy, "third");
-  assert.doesNotMatch(JSON.stringify(context), /PRIVATE_SAMPLE/);
-  assert.deepEqual(await invoke("read_record", { id, part: "notes" }, async () => memory),
-    { ok: true, notes: "memo", truncated: false });
-  assert.equal((await invoke("read_record", { id, part: "strategy", turn: 3 }, async () => memory)).strategy, "third");
-  assert.equal((await invoke("read_record", { id, part: "strategy", turn: 4 }, no)).ok, false);
-  assert.equal((await invoke("read_record", { id, part: "notes" }, async () => ({ ...memory, notes: "future" }))).ok, false);
+  for (const name of ["get_context","read_record","write_notes","write_strategy"]) {
+    assert.equal((await invoke(name, {id}, no)).ok, false);
+  }
   assert.equal((await invoke("game_status", {}, async () => ({ ok: true, active: true,
     session: { ...base, turn: 4 } }))).ok, false);
   await f.setActive({ instance_id: "b".repeat(32) });
@@ -237,7 +237,7 @@ test("legacy, stale, swapped and nested data fail closed at player boundary", as
   const recovered = await invoke("recover_game", { id, instance_id }, async () => ({ ok: true, ...base, state }));
   assert.equal((recovered.state as CliResult).active_unit, unit);
   assert.doesNotMatch(JSON.stringify(recovered), /PRIVATE_SAMPLE/);
-  const input = { unit, instance_id, id, turn: 3 };
+  const input = { unit, instance_id, id, turn: 3, request_id:"order" };
   assert.equal((await invoke("order", { ...input, unit: 776 }, no)).dispatched, false);
   let dispatched;
   const receipt = await invoke("order", input, async args => {
@@ -262,7 +262,7 @@ test("a missing capability at start or a changed paused game cannot unlock reads
   await f.start();
   const latest_save = "T0003.SAV";
   const paused = { ...base, latest_save, status: "paused" };
-  const close = await invoke("close_game", { id, instance_id, turn: 3 }, async () => {
+  const close = await invoke("close_game", { id, instance_id, turn: 3, request_id:"close" }, async () => {
     await rm(f.active);
     await writeFile(f.session, JSON.stringify(paused));
     return { ...paused, ok: true, exited: true, restored: true, unlocked: true, files: { total: 1, checked: 1,
@@ -272,12 +272,12 @@ test("a missing capability at start or a changed paused game cannot unlock reads
   assert.doesNotMatch(JSON.stringify(close), /PRIVATE_SAMPLE/);
   assert.equal((await invoke("game_status", {}, no)).error, "illegal");
   await writeFile(f.session, JSON.stringify({ ...paused, turn: 1 }));
-  assert.equal((await invoke("resume_game", { id }, no)).ok, false);
+  assert.equal((await invoke("resume_game", { id, request_id:"resume" }, no)).ok, false);
   await writeFile(f.session, JSON.stringify(paused));
-  const resumed = await invoke("resume_game", { id }, async () => {
+  const resumed = await invoke("resume_game", { id, request_id:"resume" }, async () => {
     const instance_id = "b".repeat(32);
     await f.setActive({ instance_id });
-    return { ok: true, ...base, instance_id, attached: false, loaded: "D:\\PRIVATE_SAMPLE\\T0003.SAV" };
+    return { ok: true, ...base, instance_id, attached: false, pause_verified:true, loaded: "D:\\PRIVATE_SAMPLE\\T0003.SAV" };
   });
   assert.equal(resumed.loaded, latest_save);
   assert.doesNotMatch(JSON.stringify(resumed), /PRIVATE_SAMPLE/);
@@ -288,19 +288,22 @@ test("manual desktop hides same-process boards until the trusted recheck complet
   const f = await fixture();
   t.after(() => rm(f.root, { recursive: true, force: true }));
   const invoke = f.player.call.bind(f.player), gate = f.gate;
-  await f.start();
+  const {lease} = await f.start();
+  await invoke("release", {lease}, async () => gate.release(String(lease), "mcp"));
   const state = { ...base, ok: true, in_game: true, civ: { leader: privateValue } };
   let calls = 0;
   const run = async () => { calls++; return state; };
   for (const phase of ["freezing", "foreground", "checking", "review", "blocked", "recheck"] as const) {
     gate.desktopState({ phase, reason: privateValue });
-    for (const name of ["state", "status", "dialog", "game_status", "get_context", "read_record",
+    for (const name of ["state", "status", "dialog", "game_status",
       "list_games", "list_saves", "end-turn", "close_game"]) {
       const result = await invoke(name, { id, instance_id }, run);
       assert.equal(result.error, "desktop_paused");
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_SAMPLE/);
     }
-    assert.deepEqual(await invoke("read_game", { request_id: "other" }, run),
+    const {expires_at, stopping, protect, rotating, turn_limit, action_turn_limit, turn_limit_reached, ...info} =
+      await invoke("read_game", { request_id: "other" }, run);
+    assert.deepEqual(info,
       { ok: true, busy: true, desktop_paused: true, desktop: { phase }, recovery_required: true });
   }
   assert.equal(calls, 0);
@@ -346,10 +349,8 @@ test("a read which overlaps a desktop transition or fails identity checks releas
 test("a pre-admission refusal cannot advance the player or authorize a request lookup", async t => {
   const f = await fixture();
   t.after(() => rm(f.root, { recursive: true, force: true }));
-  await f.start();
+  const lease = String((await f.start()).lease);
   const invoke = f.player.call.bind(f.player), gate = f.gate;
-  const claim = await invoke("claim", {}, async () => gate.claim("player", "mcp"));
-  const lease = String(claim.lease);
   const mutation = (request: string, turn: number, op: () => Promise<CliResult>) =>
     invoke("end-turn", { id, instance_id, lease, request_id: request, turn }, async args =>
       runMutation(gate, "end-turn", lease, "mcp", op, undefined, request, args));
@@ -373,27 +374,29 @@ test("foreign journal collisions are opaque while own receipts and idempotency s
   t.after(() => rm(f.root, { recursive: true, force: true }));
   const invoke = f.player.call.bind(f.player), gate = f.gate;
   const adminLease = String(gate.claim("owner", "mcp").lease);
-  const input = { id, instance_id, text: "memo", request_id: "owner-notes" };
-  await runMutation(gate, "write_notes", adminLease, "mcp", ok, undefined, input.request_id, input);
+  const input = { id, instance_id, turn: 3, tax: 20, request_id: "owner-rates" };
+  await runMutation(gate, "rates", adminLease, "mcp", ok, undefined, input.request_id, input);
   gate.release(adminLease, "mcp");
-  await f.start();
+  let lease = String((await f.start()).lease);
   const claim = async (client: string) => String((await invoke("claim", { client },
     async () => gate.claim(client, "mcp"))).lease);
-  let lease = await claim("one");
-  const write = (request_id: string, text: string) =>
-    invoke("write_notes", { id, instance_id, lease, request_id, text }, async args =>
-      runMutation(gate, "write_notes", lease, "mcp", ok, undefined, request_id, args));
-  const first = await write(input.request_id, "memo");
+  const write = (request_id: string, tax: number) =>
+    invoke("rates", { id, instance_id, lease, request_id, turn: 3, tax }, async args =>
+      runMutation(gate, "rates", lease, "mcp", ok, undefined, request_id, args));
+  const first = await write(input.request_id, 20);
   assert.equal(first.error, "forbidden");
-  assert.deepEqual(await write(input.request_id, "different"), first);
+  assert.deepEqual(await write(input.request_id, 30), first);
   assert.equal((await invoke("read_game", { request_id: input.request_id }, no)).requested_write, null);
-  assert.equal((await write("player-notes", "memo")).ok, true);
+  assert.equal((await write("player-rates", 20)).ok, true);
   assert.equal((await invoke("release", { lease }, async () => gate.release(lease, "mcp"))).ok, true);
   lease = await claim("two");
-  const receipt = (await invoke("read_game", { request_id: "player-notes" }, no)).requested_write as CliResult;
-  assert.equal(receipt.command, "write_notes");
-  assert.equal((await write("player-notes", "memo")).error, "duplicate_request");
-  assert.equal((await write("player-notes", "different")).error, "request_conflict");
+  const receipt = (await invoke("read_game", { request_id: "player-rates" }, no)).requested_write as CliResult;
+  assert.equal(receipt.command, "rates");
+  const board = {...base, ok:true, in_game:true, civ:{}, cities:[], units:[], tiles:[]};
+  await invoke("recover_game",{id, instance_id, lease},async()=>({...base,ok:true,state:board}));
+  await invoke("state",{},async()=>board);
+  assert.equal((await write("player-rates", 20)).error, "duplicate_request");
+  assert.equal((await write("player-rates", 30)).error, "request_conflict");
 });
 
 for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes through the scoped MCP without private text", async t => {
@@ -413,7 +416,9 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
     ]});
     else if(args[0]==="new"){
       if(args[args.indexOf("--record-mode")+1]!==session.record_mode) throw Error("wrong mode");
-      const dir=path.join(root,id); fs.mkdirSync(dir);
+      const dir=path.join(root,id);
+      fs.mkdirSync(path.join(dir,"executions"),{recursive:true});
+      fs.writeFileSync(path.join(dir,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
       fs.writeFileSync(path.join(dir,"session.json"),JSON.stringify(session));
       fs.writeFileSync(path.join(root,".active"),JSON.stringify({id,instance_id,dir}));
       out({...session,ok:true});
@@ -439,9 +444,15 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
     const info=await player.call("server_info");
     assert.equal(info.execution_records,2);
     assert.equal(info.record_mode,mode);
-    assert.equal((await owner.call("server_info")).execution_records,2);
+    const adminInfo = await owner.call("server_info");
+    for (const view of [info,adminInfo]) {
+      assert.equal(view.execution_records,2);
+      assert.equal("turn_records" in view,false);
+      for (const name of ["get_context","write_strategy","write_notes","list_rules","list_guides"])
+        assert.equal(view.tools.includes(name),false);
+    }
     const docs=await player.client.listTools();
-    for(const name of ["list_guides","read_guide","list_rules","read_rule","write_strategy","write_notes","read_record","lifecycle_control"])
+    for(const name of ["list_guides","read_guide","list_rules","read_rule","write_strategy","rates","read_record","lifecycle_control"])
       assert.ok(!info.tools.includes(name));
     const move=docs.tools.find(t=>t.name==="move")!;
     assert.doesNotMatch(JSON.stringify(move.inputSchema),/plan_id|decision|step/);
@@ -486,7 +497,7 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
       assert.equal(status.consumed,true);
     }
     assert.equal((await control("revoke",{generation,id})).granted,false);
-    assert.equal((await control("grant",{id,token_sha256:"a".repeat(64)})).error,"wrong_record_mode");
+    assert.equal((await control("grant",{id,token_sha256:"a".repeat(64)})).error,"usage");
     assert.equal((await control("grant",{id,record_mode:mode==="managed"?"generic":"managed",token_sha256:"c".repeat(64)})).error,"wrong_record_mode");
   } finally {
     await owner.client.close();

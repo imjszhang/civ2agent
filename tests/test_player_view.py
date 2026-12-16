@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_decision_archive import append, encode, pack, plan
+from test_execution_archive import append, encode, pack
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 import civ2archive as archive
@@ -111,9 +111,10 @@ class PlayerReads(unittest.TestCase):
         events["events"][1]["owner"] = 2
         self.assertEqual(receive("events", events)["error"], "protocol_mismatch")
 
-    def test_old_archive_stays_readable_but_unmarked_pipe_is_refused(self):
+    def test_unmarked_snapshots_are_refused_both_online_and_offline(self):
         old = json.loads(pack()[FIRST])
-        self.assertTrue(board.complete_snapshot(old))
+        del old["player_view"]
+        self.assertFalse(board.complete_snapshot(old))
         self.assertEqual(receive("snapshot", old)["error"], "protocol_mismatch")
         hello = dict(ok=True, player_view=1, protocol=6)
         self.assertEqual(receive("hello", hello), hello)
@@ -131,41 +132,24 @@ class PlayerReads(unittest.TestCase):
 class Replay(unittest.TestCase):
     def review(self, files, turn=1):
         with tempfile.TemporaryDirectory() as root, patch.object(
-                archive, "read_version", return_value=({"decisions": {}}, files)):
+                archive, "read_version", return_value=({"executions": {}}, files)):
             return archive.review(Path(root), "sample", turn)["turns"][0]
 
-    def test_legacy_snapshots_summaries_and_early_decisions(self):
+    def test_unmarked_archive_and_invalid_early_prompt_are_refused(self):
         files = pack()
         state = sample()
         del state["player_view"]
-        state.update(notice={"text": "secret"})
-        state["cities"][0].update(improvements="secret", building_name={"hidden": "secret"})
-        state["units"][0].update(role="secret")
-        state["civ"].update(beakers=71, research_cost=73)
         files[FIRST] = encode(state)
-        files["turns.jsonl"] = encode(dict(turn=1, cities=[dict(name="北京", hidden="secret")], beakers=71))
-        plan(files, 1)
-        append(files, 1, "intent", "a", command="respond", args={"option": 0, "other": "secret"},
-               context={"dialog": {"text": "secret"}}, plan_id="p1", step=1)
-        append(files, 1, "result", "a", command="respond", dialog={"text": "secret"})
-        append(files, 2, "intent", "b", command="respond", args={}, snapshot=dict(state, turn=2, dialog={"title": "secret"}))
-        original = copy.deepcopy(files)
-        archive.inspect(files, "sample", None)
-        first, early = self.review(files), self.review(files, 2)
-        self.assertEqual(original, files)
-        self.assertNotIn("secret", str((first, early)))
-        self.assertNotIn("beakers", first)
-        self.assertEqual(first["decisions"][0]["steps"], ["观察", "继续"])
-        self.assertEqual(first["decisions"][1]["args"], {"option": 0})
-        self.assertIsNone(early["snapshot"])
-        for frame in (first["snapshot"], early["decisions"][0]["snapshot"]):
-            self.assertEqual(frame["visibility"], "legacy-limited")
-            self.assertEqual(frame["cities"][0]["name"], "北京")
-            self.assertNotIn("beakers", frame["civ"])
-            self.assertNotIn("foreign_units", frame)
-            self.assertNotIn("tiles", frame)
+        with self.assertRaisesRegex(ValueError, "incomplete player"):
+            archive.inspect(files, "sample", None)
+        files = pack()
+        append(files, 2, "intent", "a", command="respond", args={}, snapshot=dict(state, turn=2))
+        with self.assertRaisesRegex(ValueError, "invalid player snapshot"):
+            archive.inspect(files, "sample", None)
+        with self.assertRaisesRegex(ValueError, "invalid player snapshot"):
+            self.review(files, 2)
 
-    def test_v1_preserved_and_invalid_claim_refused(self):
+    def test_player_view_preserved_and_invalid_claim_refused(self):
         files = pack()
         s = sample()
         files[FIRST] = encode(s)
@@ -174,8 +158,8 @@ class Replay(unittest.TestCase):
         append(files, 1, "result", "a", command="respond", dialog_id="7-2", dialog=following)
         entry = self.review(files)
         self.assertEqual(entry["snapshot"], s)
-        self.assertEqual(entry["decisions"][0]["context"]["dialog"], DIALOG)
-        self.assertEqual(entry["decisions"][1]["dialog"]["dialog_id"], "7-2")
+        self.assertEqual(entry["executions"][0]["context"]["dialog"], DIALOG)
+        self.assertEqual(entry["executions"][1]["dialog"]["dialog_id"], "7-2")
         self.assertFalse(board.player_windows({"dialog": dict(following, dialog_id={"hidden": 1})}))
         s["foreign_units"][0].update(orders=1)
         files[FIRST] = encode(s)

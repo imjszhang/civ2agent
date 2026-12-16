@@ -64,34 +64,18 @@ watch([() => live.session?.id, () => live.revision], ([active], [previous]) => {
 });
 const stats = computed(() =>
   series.value.map((b, i) => {
-    const { runs, title, id, rule, guide, spec } = b.index;
-    const models = [...new Set(runs.map((r) => r.model).filter(Boolean))];
-    const agents = [...new Set(runs.map((r) => r.target || r.adapter).filter(Boolean))];
-    const last = b.rows.at(-1),
-      withUsage = runs.filter((r) => r.usage?.total != null);
-    const tokens = withUsage.reduce((s, r) => s + r.usage!.total, 0);
-    const turns = withUsage.every(
-      (r) => r.turn_before != null && r.turn_after != null && r.turn_after >= r.turn_before
-    )
-      ? withUsage.reduce((s, r) => s + r.turn_after! - r.turn_before!, 0)
-      : 0;
+    const { title, id, spec } = b.index;
+    const last = b.rows.at(-1);
     const mapSize = spec?.map_size as keyof typeof sizes;
     return {
       id,
       title: title || id,
       color: colors[i],
-      models: models.join("、") || "—",
-      agents: agents.join("、"),
       civ: b.index.civ || spec?.tribe,
       size: sizes[mapSize],
-      rule: rule || "无",
-      guide: guide || "无",
       difficulty: difficulties[spec?.difficulty as keyof typeof difficulties] || spec?.difficulty || "—",
       last,
-      tokens: withUsage.length ? number(tokens) : "—",
-      perTurn: turns ? number(Math.round(tokens / turns)) : "—",
-      usage: withUsage.length + "/" + runs.length,
-      done: runs.filter((r) => r.status === "completed").length + "/" + runs.length,
+      frames: b.frames.length,
     };
   })
 );
@@ -312,14 +296,9 @@ function step(amount: number) {
             <thead>
               <tr>
                 <th>对局</th>
-                <th>分段模型 / Agent</th>
                 <th>文明 / 难度</th>
-                <th>法则 / 攻略</th>
                 <th>末次回合</th>
-                <th>完成分段</th>
-                <th>Token</th>
-                <th>每回合</th>
-                <th>用量覆盖</th>
+                <th>地图快照</th>
               </tr>
             </thead>
             <tbody>
@@ -334,23 +313,16 @@ function step(amount: number) {
                   </button>
                 </td>
                 <td>
-                  {{ s.models }}<small v-if="s.agents">{{ s.agents }}</small>
-                </td>
-                <td>
                   {{ s.civ || "—" }} · {{ s.difficulty }}<small v-if="s.size">{{ s.size }}地图</small>
                 </td>
-                <td>{{ s.rule }} / {{ s.guide }}</td>
                 <td>{{ number(s.last?.turn) }}</td>
-                <td>{{ s.done }}</td>
-                <td>{{ s.tokens }}</td>
-                <td>{{ s.perTurn }}</td>
-                <td>{{ s.usage }}</td>
+                <td>{{ s.frames }}</td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="hint">
-          点击曲线固定回合，点图例跳到该局最近的记录。用量按已上报的分段合计，每回合用量按这些分段的回合增量计算。曲线连接已记录的观测点。多模型接力和随机开局会影响可比性。
+          点击曲线固定回合，点图例跳到该局最近的记录。曲线连接已记录的观测点。
         </p>
       </template>
     </section>

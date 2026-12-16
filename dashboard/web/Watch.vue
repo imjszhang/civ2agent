@@ -23,7 +23,7 @@ const civ = computed(
 // or an unverified counter in an old ledger.
 const progress = computed(() => {
   const { beakers, cost, research } = a.row;
-  if (a.board.visibility === "legacy-limited" || a.board.turn !== a.shown || !research ||
+  if (a.board.turn !== a.shown || !research ||
       cost == null || cost <= 0 || beakers == null || beakers < 0 || beakers > cost) return null;
   return (beakers / cost) * 100;
 });
@@ -136,9 +136,7 @@ function hold(e: PointerEvent) {
           </h2>
           <p v-if="!a.loading && live.ready">
             {{
-              a.board.visibility === "legacy-limited"
-                ? "旧版快照缺少可见性验证。城市名册仍可查阅。"
-                : openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
+              openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
             }}
           </p>
           <button class="primary" v-if="openGame" @click="a.controls = true">打开操作台</button>
@@ -169,7 +167,7 @@ function hold(e: PointerEvent) {
           @keyup.space="a.comparing = false"
         >
           <Icon name="history" :size="16" /><span>按住空格 · </span>对照 T{{ a.previous
-          }}<em>{{ a.priorStrategy.goals.length ? "计划" : "局面" }}</em>
+          }}<em>局面</em>
         </button>
         <button v-if="a.history && !a.film" class="origin glass" :aria-label="returnLabel" @click="returnToLatest">
           <span>T{{ a.turn }} · 只读</span><b>{{ returnLabel }}</b

@@ -1,4 +1,4 @@
-"""Append v1 decisions or v2 executions in order, independent of Gate receipt updates."""
+"""Append public executions in order, independent of Gate receipt updates."""
 import json
 import os
 import tempfile
@@ -63,16 +63,14 @@ class Records:
     def __init__(self, path, session):
         self.path, self.session = path, session
         self.version = record_check.version(session)
-        self.prefix = record_check.EXECUTIONS if self.version == 2 else record_check.PREFIX
+        self.prefix = record_check.EXECUTIONS
         self.folder = path / self.prefix
         if self.folder.resolve() != self.folder:
-            raise ValueError("invalid decision directory")
-        if self.version == 1:
-            self.folder.mkdir(parents=True, exist_ok=True)
+            raise ValueError("invalid execution directory")
         self.files = {}
         for f in self.folder.iterdir():
             if f.is_symlink() or not f.is_file():
-                raise ValueError("invalid decision path")
+                raise ValueError("invalid execution path")
             self.files[self.prefix + f.name] = f.read_bytes()
         # A process can die between the two atomic replaces. Finish only a
         # verified extension of this game's exact prefix, never resend an action.
@@ -98,21 +96,11 @@ class Records:
             old = json.loads(self.files[head])
             if old not in ({"seq": row["seq"]-1, "hash": row["prev"]},
                            {"seq": row["seq"], "hash": row["hash"]}):
-                raise ValueError("conflicting decision head")
-        elif row["seq"] != 1:
-            raise ValueError("missing decision head")
+                raise ValueError("conflicting execution head")
+        else:
+            raise ValueError("missing execution head")
         if not self.pending.exists():
             _replace(self.pending, line, self.path.parent)
-        if row["kind"] == "plan":
-            # Both Markdown views are projections of this exact revision.
-            # Crash recovery can finish them from the same private pending row.
-            strategy = self.path / "agent" / "strategy"
-            if strategy.resolve() != strategy:
-                raise ValueError("invalid strategy path")
-            strategy.mkdir(exist_ok=True)
-            data = row["text"].encode()
-            _replace(strategy / f"T{row['turn']:04d}.md", data, self.path.parent)
-            _replace(strategy.parent / "strategy.md", data, self.path.parent)
         for name in (key, head):
             if updated[name] != self.files.get(name):
                 _replace(self.path / name, updated[name], self.path.parent)
@@ -126,24 +114,20 @@ class Records:
         row["hash"] = record_check.digest(row)
         self._install(row)
 
-    def latest(self, kind, turn=None):
-        return next((r for r in reversed(self.rows) if r["kind"] == kind and
-                     (turn is None or r["turn"] == turn)), None)
-
 
 def position(path, session, turn):
     return check_position(Records(path.resolve(), session).rows, session, turn)
 
 
 def check_position(rows, session, turn):
-    """Verify that this save covers a real prefix of this game's decisions."""
+    """Verify that this save covers a real prefix of this game's executions."""
     if any(row["turn"] > turn or (type(row.get("turn_after")) is int and row["turn_after"] > turn)
            for row in rows):
-        raise SessionError("wrong_game", "决策记录已超过当前回合，拒绝回退")
+        raise SessionError("wrong_game", "执行记录已超过当前回合，拒绝回退")
     seq = session.get("saved_seq", 0)
     if (type(seq) is not int or not 0 <= seq <= len(rows)
             or session.get("saved_hash", "") != (rows[seq-1]["hash"] if seq else "")):
-        raise SessionError("game_fault", "上次保存时的决策记录无法核对")
+        raise SessionError("game_fault", "上次保存时的执行记录无法核对")
     changed = any(row["kind"] == "result" and row.get("dispatched") is True and row["turn"] == turn
                   for row in rows[seq:])
     head = dict(seq=len(rows), hash=rows[-1]["hash"] if rows else "")
@@ -152,8 +136,6 @@ def check_position(rows, session, turn):
 
 def finish(path, session, result, *, reserved=False):
     """Publish any interrupted append before releasing the lock. Never infer a result."""
-    if session.get("turn_records") not in (1, 2):
-        return
     try:
         with (nullcontext(Records(path, session)) if reserved else locked(path, session, closing=True)) as log:
             result["record_seq"] = len(log.rows)
@@ -164,66 +146,13 @@ def finish(path, session, result, *, reserved=False):
         result["record_error"] = "history_unverified"
 
 
-def _phrase(s):
-    if not isinstance(s, str) or not s.strip() or len(s) > 1024:
-        raise ValueError("需提供简短的非空说明")
-    return s
-
-
-def write_plan(path, session, args):
-    if session.get("turn_records") != 1:
-        raise SessionError("usage", "仅 v1 对局接收主机策略", dispatched=False)
-    turn, steps, rid = args.get("turn"), args.get("steps"), args.get("request_id")
-    if type(turn) is not int or not isinstance(steps, list) or not 1 <= len(steps) <= 128:
-        raise ValueError("结构化计划需提供 turn 和 1 至 128 个步骤")
-    fields = dict(text=args["text"], steps=[_phrase(s) for s in steps], plan_id=rid)
-    if "reason" in args:
-        fields["reason"] = _phrase(args["reason"])
-    with locked(path, session) as log:
-        _, _, pending = check_position(log.rows, log.session, turn)
-        if pending:
-            raise SessionError("record_error", "存在待核实操作，暂停接收计划", dispatched=False)
-        if turn != log.session.get("saved_turn") or turn != log.session.get("turn"):
-            raise SessionError("wrong_game", "请核实当前回合及存档", dispatched=False)
-        old = log.latest("plan", turn)
-        if old:
-            fields["replaces"] = old["plan_id"]
-        seen = set()
-        for key in ("skipped", "cancelled"):
-            if key in args:
-                values = args[key]
-                if not isinstance(values, list):
-                    raise ValueError("需提供步骤编号列表")
-                for n in values:
-                    if type(n) is not int or not old or not 1 <= n <= len(old["steps"]) or n in seen:
-                        raise ValueError("上一版步骤编号无效或重复")
-                    seen.add(n)
-                fields[key] = values
-        log.add("plan", args.get("source", "cli"), turn, rid, **fields)
-        return dict(id=path.name, turn=turn, plan_id=rid, record_seq=len(log.rows))
-
-
 def _intent(log, name, req, before, source):
     fields = dict(command=name, args={k: req[k] for k in record_check.ARGUMENTS if k in req})
     turn = before["turn"]
-    if source == "mcp" and log.version == 2:
-        if json.loads(os.environ.get("CIV2_DECISION", "{}")) != {} or not os.environ.get("CIV2_REQUEST_ID"):
-            raise SessionError("usage", "v2 需要原请求编号且不接受私人策略参数", dispatched=False)
-        if log.session["record_mode"] == "managed":
-            # The gateway authorizes player-facing references; args contains
-            # their native equivalents. Never include a private plan here.
-            fields["action_digest"] = os.environ.get("CIV2_ACTION_DIGEST")
-    elif source == "mcp":
-        meta = json.loads(os.environ.get("CIV2_DECISION", "{}"))
-        if "decision" in meta:
-            fields["decision"] = _phrase(meta["decision"])
-        if "plan_id" in meta or "step" in meta:
-            plan = log.latest("plan", turn)
-            step = meta.get("step")
-            if not plan or meta.get("plan_id") != plan["plan_id"] or type(step) is not int or \
-                    not 1 <= step <= len(plan["steps"]) or plan["instance_id"] != log.session["instance_id"]:
-                raise SessionError("usage", "请关联本实例当前回合最新计划及有效步骤", dispatched=False)
-            fields.update(plan_id=plan["plan_id"], step=step)
+    if source == "mcp" and log.session["record_mode"] == "managed":
+        # The gateway authorizes player-facing references, args contains
+        # their native equivalents.
+        fields["action_digest"] = os.environ.get("CIV2_ACTION_DIGEST")
     if log.session.get("saved_turn") != turn:
         fields["snapshot"] = without_lease(before)
     else:
@@ -299,9 +228,13 @@ def act(name, req, dispatch, transact):
         path, session = require_active(os.environ.get("CIV2_EXPECTED_ID"), os.environ.get("CIV2_EXPECTED_INSTANCE"))
     except SessionError as exc:
         return receipts.blocked(name, exc.response)
-    if session.get("turn_records") not in (1, 2) or session.get("status") in ("setup", "starting", "failed"):
-        return dispatch()
+    if os.environ.get("CIV2_DECISION") is not None:
+        return receipts.blocked(name, fail("usage", "不接受私人策略参数"))
     source = os.environ.get("CIV2_ACTION_SOURCE", "cli")
+    if source == "mcp" and not os.environ.get("CIV2_REQUEST_ID"):
+        return receipts.blocked(name, fail("usage", "缺少请求编号"))
+    if session.get("status") in ("setup", "starting", "failed"):
+        return dispatch()
     rid = os.environ.get("CIV2_REQUEST_ID") or uuid.uuid4().hex
     result = None
     try:
@@ -359,5 +292,5 @@ def act(name, req, dispatch, transact):
     except (OSError, ValueError, KeyError, TypeError, SessionError) as exc:
         if result is not None:
             return dict(result, record_error="result_unverified")
-        error = exc.response if isinstance(exc, SessionError) else fail("record_error", "无法核实决策记录，未派发")
+        error = exc.response if isinstance(exc, SessionError) else fail("record_error", "无法核实执行记录，未派发")
         return receipts.blocked(name, error)

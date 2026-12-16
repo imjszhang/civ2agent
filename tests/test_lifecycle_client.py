@@ -9,26 +9,27 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import patch
 
-from test_decision_archive import pack, plan, encode, example
+from test_execution_archive import pack, append, encode, example
 import civ2lifecycle as client
 from civ2archive import inspect
 
 
 def paused():
     files = pack()
-    plan(files, 1)
+    append(files, 1, "intent", "move1", command="move", args={})
+    append(files, 1, "result", "move1", command="move", dispatched=True, effect="applied")
     s = json.loads(files["session.json"])
     name = "pauses/" + 32 * "b" + ".json.gz"
     raw = files[name] = gzip.compress(files["snapshots/T0001.json"])
     for save in ("P0001.SAV", "P0001-12345678.SAV"):
         data = files["saves/" + save] = save.encode()
         s["save_receipts"][save] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    head = json.loads(files["executions/head.json"])
     s.update(lifecycle=1, status="paused", latest_save=save, instance_id="run",
+             saved_seq=head["seq"], saved_hash=head["hash"],
              pause=dict(snapshot=name, turn=1, instance_id="run", save=save,
-                        sha256=hashlib.sha256(raw).hexdigest(), **json.loads(files["agent/decisions/head.json"])))
+                        sha256=hashlib.sha256(raw).hexdigest(), **head))
     files["session.json"] = encode(s)
-    files["agent/strategy/T0001.md"] = b"a\r\nb"
-    files["agent/notes.md"] = b"handoff-1"
     return files
 
 
@@ -48,20 +49,18 @@ class TestLifecycleClient(unittest.TestCase):
             role = http.open.return_value.__enter__.return_value
             role.status, role.headers = 204, {"X-Civ2-Access": "player"}
             with self.assertRaisesRegex(ValueError, "wrong role"):
-                client.preflight("http://pc", "admin", {})
+                client.preflight("http://pc", "admin", dict(record_mode="generic"))
             self.assertEqual(http.open.call_count, 1)
             self.assertEqual(http.open.call_args.args[0].get_method(), "HEAD")
 
-    def test_preflight_checks_catalog_and_library_without_writes(self):
-        names = """server_info lifecycle_control read_game list_games game_status claim release
-            start_game resume_game recover_game close_game list_saves get_context write_notes
-            write_strategy read_record state status dialog list_guides read_guide list_rules read_rule
+    def test_preflight_checks_public_execution_catalog_without_writes(self):
+        names = """server_info lifecycle_control read_game read_record pack_game list_games game_status claim release
+            start_game resume_game recover_game close_game list_saves state status dialog
             end-turn found-city move goto close-city respond activate order produce rates revolt""".split()
         calls = []
-        replies = dict(server_info=dict(ok=True, protocol=6, turn_records=1, tools=names),
+        replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, tools=names),
                        read_game=dict(ok=True, busy=False, holder=None, source=None),
-                       game_status=dict(ok=False, error="illegal", reason="没有进行中的游戏局"),
-                       read_guide=dict(ok=True, text="private guide"), read_rule=dict(ok=True, text="private rule"))
+                       game_status=dict(ok=False, error="illegal", reason="没有进行中的游戏局"))
 
         def rpc(method, params):
             if method == "tools/list":
@@ -72,19 +71,19 @@ class TestLifecycleClient(unittest.TestCase):
 
         def probe():
             with patch.object(client, "_admin", return_value=nullcontext(rpc)):
-                return client.preflight("http://pc", "admin", dict(guide="g", rule="r"))
+                return client.preflight("http://pc", "admin", dict(record_mode="generic"))
 
-        self.assertEqual(probe(), dict(role="admin", protocol=6, turn_records=1, tools=len(names),
+        self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, tools=len(names),
                                        active=False, held=False, busy=False))
-        self.assertEqual(calls, ["server_info", "read_guide", "read_rule", "read_game", "game_status"])
+        self.assertEqual(calls, ["server_info", "read_game", "game_status"])
         calls.clear()
         with patch.object(client, "_admin", return_value=nullcontext(rpc)):
-            with self.assertRaisesRegex(ValueError, "missing execution"):
-                client.preflight("http://pc", "admin", dict(record_mode="generic"))
-            replies["server_info"]["execution_records"] = 2
+            for missing in ({}, dict(record_mode="private")):
+                with self.assertRaisesRegex(ValueError, "unsupported record mode"):
+                    client.preflight("http://pc", "admin", missing)
             for mode in ("generic", "managed"):
                 self.assertEqual(client.preflight("http://pc", "admin", dict(record_mode=mode))["execution_records"], 2)
-            with self.assertRaisesRegex(ValueError, "unexpected host strategy"):
+            with self.assertRaisesRegex(ValueError, "unexpected preflight fields"):
                 client.preflight("http://pc", "admin", dict(record_mode="managed", rule="secret"))
             self.assertNotIn("read_rule", calls)
             self.assertNotIn("read_guide", calls)
@@ -92,11 +91,16 @@ class TestLifecycleClient(unittest.TestCase):
         replies["game_status"] = dict(ok=True, session=dict(id="unrelated"))
         self.assertTrue(probe()["held"])
         self.assertTrue(probe()["active"])
-        for field, update in [("server_info", dict(protocol=5)), ("server_info", dict(turn_records=0)),
-                              ("read_guide", dict(text=" ")), ("read_rule", dict(ok=False)),
+        for field, update in [("server_info", dict(protocol=5)), ("server_info", dict(turn_records=1)),
+                              ("server_info", dict(execution_records=None)),
                               ("game_status", dict(ok=False, error="unavailable"))]:
             with self.subTest(field=field), patch.dict(replies[field], update), self.assertRaises(ValueError):
                 probe()
+        for old in ("get_context", "write_notes", "write_strategy", "read_rule", "list_guides"):
+            names.append(old)
+            with self.subTest(tool=old), self.assertRaisesRegex(ValueError, "unsupported gateway"):
+                probe()
+            names.pop()
         names.remove("lifecycle_control")
         with self.assertRaisesRegex(ValueError, "missing lifecycle tools"):
             probe()
@@ -106,12 +110,13 @@ class TestLifecycleClient(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             with patch.object(client.archive, "fetch", return_value=(paused(), "a")):
-                receipt = client.sync("url", "token", dict(id="sample", title="test"), root, "pc")
+                receipt = client.sync("url", "token", dict(id="sample", title="test", record_mode="generic"), root, "pc")
             anchor = dict(id="sample", title="test", created=receipt["created"], version=receipt["version"],
-                          turn=1, sequence=1, hash=receipt["decisions"]["hash"], latest_save="P0001-12345678.SAV",
+                          turn=1, sequence=2, record_mode="generic", hash=receipt["executions"]["hash"], latest_save="P0001-12345678.SAV",
                           instance_id="run")
             with patch.object(client.archive, "fetch", side_effect=AssertionError):
-                self.assertEqual(client.verify_local(root, anchor, "pc"), dict(ok=True, status="paused", **anchor))
+                self.assertEqual(client.verify_local(root, anchor, "pc"),
+                                 dict(ok=True, status="paused", **{k: v for k, v in anchor.items() if k != "record_mode"}))
                 with self.assertRaises(ValueError):
                     client.verify_local(root, anchor, "different")
                 for field in anchor:
@@ -147,9 +152,9 @@ class TestLifecycleClient(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "Mac archive")
     def test_result_row_does_not_settle_an_unknown_dispatch(self):
-        args = dict(id="sample", title="test", turn=1, sequence=4, phase="preflight")
+        args = dict(id="sample", title="test", turn=1, sequence=3, record_mode="generic", phase="preflight")
         files = example()
-        self.assertEqual(client.archive.record_check.validate(files, "sample")["pending"], 0)
+        self.assertEqual(client.archive.record_check.validate(files, "sample", mode="generic")["pending"], 0)
         with tempfile.TemporaryDirectory() as temp, patch.object(client.archive, "fetch", return_value=(files, "a")), \
                 patch.object(client.archive.time, "sleep"):
             with self.assertRaisesRegex(ValueError, "outcome pending"):
@@ -159,13 +164,16 @@ class TestLifecycleClient(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "Mac archive")
     def test_receipt_and_rewrite(self):
         files = paused()
-        args = dict(id="sample", title="test", turn=1, sequence=1, planTurn=1, marker="handoff-1")
+        args = dict(id="sample", title="test", turn=1, sequence=2, record_mode="generic")
         with tempfile.TemporaryDirectory() as temp, patch.object(client.archive, "fetch", return_value=(files, "a")), \
                 patch.object(client.archive.time, "sleep"):
             root = Path(temp)
             receipt = client.sync("url", "token", args, root, "test")
-            self.assertTrue(receipt["notes_verified"])
-            self.assertEqual(receipt["strategy_sha256"], hashlib.sha256(b"a\nb").hexdigest())
+            self.assertNotIn("decisions", receipt)
+            self.assertEqual(receipt["executions"]["seq"], 2)
+            for field in ("planTurn", "marker"):
+                with self.assertRaises(ValueError):
+                    client.sync("url", "token", {**args, field: 1}, root, "test")
             self.assertEqual(receipt["version"], (root / "games/sample").resolve().parent.name)
             s = json.loads(files["session.json"])
             name = s["pause"]["snapshot"]
@@ -181,5 +189,5 @@ class TestLifecycleClient(unittest.TestCase):
             http = transport.return_value
             http.open.side_effect = TimeoutError()
             with self.assertRaises(TimeoutError):
-                client.control("http://pc", "admin", {"op": "grant"})
+                client.control("http://pc", "admin", {"op": "grant", "record_mode": "generic"})
             self.assertEqual(http.open.call_count, 1)

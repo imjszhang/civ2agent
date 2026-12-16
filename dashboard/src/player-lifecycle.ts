@@ -15,14 +15,14 @@ type Registration = {
   consumed: boolean;
 };
 type Task = {
-  record_mode?: RecordMode;
+  record_mode: RecordMode;
   registrations?: Registration[];
   task_id: string;
   generation: number;
   grant_request_id?: string;
   created?: string;
   memory: PlayerMemory;
-  pending?: { command: string; request_id: string; hash?: string; turn?: number };
+  pending?: { command: string; request_id: string };
 };
 type Registry = { version: 1; tasks: Task[]; controls: string[]; used: string[] };
 type Grant = {
@@ -43,7 +43,7 @@ const save = (v: unknown, turn: number) => typeof v === "string" &&
   /^(?:T\d{4}|P\d{4}(?:-[a-f0-9]{8})?)\.SAV$/.test(v) && Number(v.slice(1,5)) === turn;
 const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
   "respond", "rates", "revolt", "end-turn"]);
-const writes = new Set([...actions, "write_strategy", "write_notes", "start_game", "resume_game", "close_game"]);
+const writes = new Set([...actions, "start_game", "resume_game", "close_game"]);
 
 export class PlayerLifecycle {
   private readonly file: string;
@@ -52,16 +52,16 @@ export class PlayerLifecycle {
   private current?: Grant;
   private busy = 0;
   private exclusive = false;
-  readonly legacy?: PlayerScope;
 
   constructor(private readonly deps: McpDeps, private readonly admin: string,
-      private readonly player?: string, private readonly now = Date.now) {
+      private readonly now = Date.now) {
     this.file = path.join(deps.gamesDir, ".player-lifecycle.json");
-    if (player) this.legacy = new PlayerScope(deps, this);
     try {
       if (existsSync(this.file)) {
         const { registry, checksum } = read(this.file);
         if (registry.version !== 1 || checksum !== digest(JSON.stringify(registry))) throw Error();
+        if (!Array.isArray(registry.tasks) || registry.tasks.some((task: Task) =>
+          !["managed","generic"].includes(task.record_mode))) throw Error();
         this.db = registry;
         for (const task of this.db.tasks) this.reconcileIfIdle(task);
       }
@@ -106,7 +106,7 @@ export class PlayerLifecycle {
         !proof.instance_id || !instance.test(proof.instance_id)) return;
     const mem = task.memory;
     const row = read(path.join(this.deps.gamesDir, proof.id, "session.json"));
-    if (row.id !== proof.id || row.instance_id !== proof.instance_id || !matchesFormat(row, task.record_mode) ||
+    if (row.id !== proof.id || row.instance_id !== proof.instance_id || !matchesFormat(path.join(this.deps.gamesDir, proof.id), row, task.record_mode) ||
         !positive(row.turn) || !positive(row.game_pid) || !row.created || typeof row.title !== "string") return;
     if (command === "start_game" || command === "resume_game") {
       if (row.status !== "active" || (!proof.ok && !proof.resolved)) return;
@@ -142,11 +142,6 @@ export class PlayerLifecycle {
             row.restored_instance !== match.instance_id || existsSync(path.join(this.deps.gamesDir, ".active"))) return;
         match.pausedSave = row.latest_save;
       }
-      if (proof.ok && pending.hash) {
-        if (command === "write_notes") mem.notes = pending.hash;
-        if (command === "write_strategy" && pending.turn === row.turn)
-          mem.strategies = [...mem.strategies.filter(([turn]) => turn !== row.turn), [row.turn, pending.hash]];
-      }
       match.turn = row.turn;
     }
     mem.requests.push(request_id);
@@ -162,7 +157,6 @@ export class PlayerLifecycle {
         return grant.scope;
       return;
     }
-    if (token === this.player && !this.protectedActive()) return this.legacy;
   }
 
   private protectedActive() {
@@ -192,8 +186,8 @@ export class PlayerLifecycle {
         const dir = path.join(this.deps.gamesDir, id);
         const row = read(path.join(dir, "session.json"));
         if (row.id !== id || row.instance_id !== instance_id || row.game_pid !== game_pid ||
-            row.created !== task?.created || row.title !== title || !matchesFormat(row, task?.record_mode) ||
-            row.review_only || row.progress_gap || row.turn !== turn) throw Error();
+            row.created !== task?.created || row.title !== title || !matchesFormat(dir, row, task.record_mode) ||
+            row.progress_gap || row.turn !== turn) throw Error();
         if (save(row.latest_save, turn)) result.latest_save = row.latest_save;
         const active = path.join(this.deps.gamesDir, ".active");
         if (row.status === "ended" && ["victory", "defeat"].includes(row.outcome)) {
@@ -223,9 +217,6 @@ export class PlayerLifecycle {
     // appear to own the lease granted to a different running task.
     result.held_by_task = grant?.scope.ownsLease() ?? false;
     result.verification_required = grant?.scope.verificationRequired() ?? null;
-    result.plan_authorized = Boolean(result.granted && result.held_by_task && result.status === "active"
-      && !result.verification_required && !result.busy && !result.recovery_required && !gate.desktopPaused
-      && !result.stopping && !result.turn_limit_reached && !result.protect);
     return result;
   }
 
@@ -255,7 +246,7 @@ export class PlayerLifecycle {
     try {
       if (op === "grant") {
         const mode = args.record_mode;
-        if (mode !== undefined && mode !== "managed" && mode !== "generic") return denied("usage");
+        if (mode !== "managed" && mode !== "generic") return denied("usage");
         if (task && task.record_mode !== mode) return denied("wrong_record_mode");
         if (!positive(ttl_seconds) || ttl_seconds > 86400 || (turn_limit !== undefined && !positive(turn_limit)) ||
             (action_turn_limit !== undefined && !positive(action_turn_limit)) ||
@@ -271,10 +262,10 @@ export class PlayerLifecycle {
             this.db.tasks.some(t => t.pending) ||
             (status.status !== "active" && (existsSync(path.join(this.deps.gamesDir, ".active")) || this.protectedActive())))
           return denied("recovery_required");
-        if (token_sha256 === digest(this.admin) || token_sha256 === digest(this.player ?? "") ||
+        if (token_sha256 === digest(this.admin) || token_sha256 === digest("") ||
             this.db.used.includes(token_sha256)) return denied("forbidden");
         if (!task) {
-          task = { task_id, record_mode: mode, generation: 0, memory: { strategies: [], requests: [] } };
+          task = { task_id, record_mode: mode, generation: 0, memory: { requests: [] } };
           this.db.tasks.push(task);
         }
         task.generation = this.db.used.push(token_sha256);
@@ -343,7 +334,7 @@ export class PlayerLifecycle {
       const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
       if (lock.id !== id || lock.instance_id !== instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
           s.id !== id || s.instance_id !== instance_id || s.game_pid !== match.game_pid ||
-          s.created !== task.created || s.title !== match.title || !matchesFormat(s, task.record_mode) ||
+          s.created !== task.created || s.title !== match.title || !matchesFormat(dir, s, task.record_mode) ||
           s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1)
         return denied("wrong_game");
     }
@@ -380,7 +371,7 @@ export class PlayerLifecycle {
 
   private blocked(g: Grant, name: string, args: CliResult) {
     if (this.broken || this.current !== g || this.now() >= g.expires) return denied("forbidden");
-    if (!writes.has(name) || name === "close_game" || name === "write_notes") return;
+    if (!writes.has(name) || name === "close_game") return;
     if (g.protect) return denied("protected");
     if ((name === "respond" || name === "close-city") && args.dialog_id) return;
     if (g.stopping) return denied("segment_stopped");
@@ -392,11 +383,6 @@ export class PlayerLifecycle {
 
   async invoke(scope: PlayerScope, name: string, args: CliResult, run: Run, authorize: (forward: Run) => Promise<CliResult>) {
     if (this.broken) return denied("registry_error");
-    if (scope === this.legacy) {
-      if (this.current || this.protectedActive()) return denied("forbidden");
-      this.busy++;
-      try { return await authorize(run); } finally { this.busy--; }
-    }
     const g = this.current;
     if (!g || scope !== g.scope) return denied("forbidden");
     const refused = this.blocked(g, name, args);
@@ -431,10 +417,6 @@ export class PlayerLifecycle {
           } else if (registration) return { ...denied("registration_mismatch"), request_id };
           if (!prior) {
             task.pending = { command: name, request_id };
-            if ((name === "write_notes" || name === "write_strategy") && typeof args.text === "string") {
-              task.pending.hash = digest(args.text.replace(/\r\n?/g, "\n"));
-              task.pending.turn = task.memory.match?.turn;
-            }
             this.persist();
           }
         }
@@ -444,7 +426,7 @@ export class PlayerLifecycle {
       const match = memory.match;
       if (match && !task.memory.match) {
         const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
-        if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(row, task.record_mode) || row.review_only ||
+        if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(path.join(this.deps.gamesDir, match.id), row, task.record_mode) ||
             typeof row.title !== "string" || this.db.tasks.some(t => t.memory.match?.id === match.id))
           return denied("recovery_required");
         task.created = row.created;

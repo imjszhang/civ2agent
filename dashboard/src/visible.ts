@@ -1,5 +1,4 @@
-/** A saved frame may predate the visibility checks, or come from an imported
- * archive. Never spread arbitrary records (including their nested fields). */
+/** Imported frames are untrusted. Allowlist each nested field. */
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
 function pick(obj: Row, fields: string): Row {
@@ -26,42 +25,36 @@ export function visibleDialog(x: unknown): Row | null {
   if (Array.isArray(x.palace) && x.palace.every(Number.isSafeInteger)) d.palace = x.palace;
   return d;
 }
-function city(c: Row, verified: boolean) {
+function city(c: Row) {
   const out = pick(c, "name x y size building building_name");
-  if (verified) {
-    Object.assign(out, pick(c, "id index"), { food:null, shields:null, improvements:null,
-      improvement_names:strings(c.improvement_names), output: null });
-    if (row(c.output) && ["food","shields","trade"].every(k => Number.isSafeInteger((c.output as Row)[k])))
-      out.output = pick(c.output,"food shields trade");
-  }
+  Object.assign(out, pick(c, "id index"), { food:null, shields:null, improvements:null,
+    improvement_names:strings(c.improvement_names), output: null });
+  if (row(c.output) && ["food","shields","trade"].every(k => Number.isSafeInteger((c.output as Row)[k])))
+    out.output = pick(c.output,"food shields trade");
   return out;
 }
 export function visibleBoard(source: Row): Row {
-  const v = source.player_view === 1;
+  if (source.player_view !== 1) throw Error("缺少玩家视角标记");
   const out = pick(source,"ok in_game turn year human difficulty human_turn move_unit");
-  if (v) Object.assign(out,pick(source,"player_view game_pid dialog_id desktop_paused background active_unit"));
+  Object.assign(out,pick(source,"player_view game_pid dialog_id desktop_paused background active_unit"));
   if (row(source.civ)) {
     const c = source.civ;
     const civ = pick(c,"name leader title gold tax_rate science_rate lux_rate government research research_name future_techs");
     if (Array.isArray(c.techs) && c.techs.every(Number.isSafeInteger)) civ.techs = c.techs;
-    if (v) {
-      const valid = Number.isSafeInteger(c.beakers) && Number(c.beakers)>=0
-        && Number.isSafeInteger(c.research_cost) && Number(c.research_cost)>0 && Number(c.beakers)<=Number(c.research_cost);
-      const names = strings(c.tech_names);
-      Object.assign(civ,{beakers:valid ? c.beakers : null, research_cost:valid ? c.research_cost : null,
-        tech_names: names && Array.isArray(c.techs) && names.length===c.techs.length ? names : null});
-    }
+    const valid = Number.isSafeInteger(c.beakers) && Number(c.beakers)>=0
+      && Number.isSafeInteger(c.research_cost) && Number(c.research_cost)>0 && Number(c.beakers)<=Number(c.research_cost);
+    const names = strings(c.tech_names);
+    Object.assign(civ,{beakers:valid ? c.beakers : null, research_cost:valid ? c.research_cost : null,
+      tech_names: names && Array.isArray(c.techs) && names.length===c.techs.length ? names : null});
     out.civ = civ;
   }
-  if ("cities" in source) out.cities = items(source.cities, c => city(c,v));
+  if ("cities" in source) out.cities = items(source.cities, city);
   if ("units" in source) out.units = items(source.units, u => {
     const a = pick(u,"x y type name moves_left orders veteran att def");
-    if (v) Object.assign(a,pick(u,"index id home"),{role:null,hp_lost:null});
+    Object.assign(a,pick(u,"index id home"),{role:null,hp_lost:null});
     return a;
   });
   if ("diplomacy" in source) out.diplomacy = items(source.diplomacy,d=>pick(d,"civ name status embassy"));
-  // A legacy frame has no proof that current foreign values were visible.
-  if (!v) return { ...out, visibility: "legacy-limited" };
   if ("foreign_units" in source) out.foreign_units = items(source.foreign_units,u=>pick(u,"x y civ type name"));
   if ("foreign_cities" in source) out.foreign_cities = items(source.foreign_cities, c => {
     const known = typeof c.name === "string" && Number.isSafeInteger(c.owner);
@@ -83,7 +76,6 @@ export function visibleBoard(source: Row): Row {
  * game's slots, serials, process data, or identifiers for live controls. */
 export function reviewBoard(source: Row): Row {
   const out = visibleBoard(source);
-  if (out.player_view !== 1) return out;
   for (const k of ["game_pid","dialog_id","background","desktop_paused","dialog","notice","city_window","tax_window"])
     delete out[k];
   const cities = new Map<number, number>();
@@ -104,18 +96,16 @@ export function reviewSession(input: unknown): Row {
   if (!row(input)) throw Error("缺少对局信息");
   const out = pick(input, "id title turn year created");
   if (row(input.identity)) out.identity = pick(input.identity, "civ leader");
-  return { ...out, status: "paused", review_only: true };
+  return { ...out, status: "paused", review_only: true, review_format: 2 };
 }
 export function visibleTurn(input: unknown): Row {
-  if (!row(input)) return {};
+  if (!row(input) || input.player_view !== 1) throw Error("缺少玩家视角标记");
   const out = pick(input,"turn time year gold tax science lux government research techs units");
   if ("cities" in input) out.cities = items(input.cities,c=>pick(c,"name size building"));
   if ("diplomacy" in input) out.diplomacy = items(input.diplomacy,c=>pick(c,"civ name status embassy"));
-  if (input.player_view === 1) {
-    Object.assign(out,pick(input,"player_view foreign_cities"));
-    if (Number.isSafeInteger(input.beakers) && Number.isSafeInteger(input.cost) &&
-        Number(input.beakers) >= 0 && Number(input.cost) > 0 && Number(input.beakers) <= Number(input.cost))
-      Object.assign(out,pick(input,"beakers cost"));
-  }
+  Object.assign(out,pick(input,"player_view foreign_cities"));
+  if (Number.isSafeInteger(input.beakers) && Number.isSafeInteger(input.cost) &&
+      Number(input.beakers) >= 0 && Number(input.cost) > 0 && Number(input.beakers) <= Number(input.cost))
+    Object.assign(out,pick(input,"beakers cost"));
   return out;
 }

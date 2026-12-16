@@ -2,7 +2,7 @@ import path from "node:path";
 import { runCli } from "./cli.js";
 import { sessionEnv } from "./session.js";
 
-export const libraryOps = ["list", "read", "history", "put", "saves", "import_save", "export_save"];
+export const libraryOps = ["list", "read", "put", "history", "saves", "import_save", "export_save"];
 
 export function library(
   host: {python: string; session: string; gamesDir: string},

@@ -12,62 +12,6 @@ const locations = [
   [36, 34],
 ];
 const stats = [[2], [3, 1], [4, 2, 1], [5, 3, 2], [6, 3, 2, 1]];
-const facts = [
-  [
-    "先让罗马长大",
-    "优先积累粮食，留出人口生产移民。维持科研投入，暂缓向外扩张。",
-    "把罗马规模提升到 3",
-    "在西部平原建立第二座城",
-    "沿河流发展农业和道路",
-  ],
-  [
-    "维爱成为第二座城",
-    "西侧的平原适合发展农业。维爱建城后，先连接首都，再寻找南面的沿海据点。",
-    "在西部平原建立第二座城",
-    "连接罗马与维爱",
-    "沿河流发展农业和道路",
-  ],
-  [
-    "沿海的第一座城市",
-    "那不勒斯已经建成。南岸先积累粮食，让罗马腾出产能，准备建设图书馆。",
-    "在南岸建立据点",
-    "在罗马建设图书馆",
-    "让南部城市承担扩张任务",
-  ],
-  [
-    "沿河去东岸建城",
-    "河口附近有草原，东侧临海。计划派移民向东，在第 50 回合前建起第四座城。",
-    "在东岸建立第四座城",
-    "在罗马建成图书馆",
-    "让四座城市由道路相连",
-  ],
-  [
-    "奥斯蒂亚建城",
-    "移民已在河口建城，比计划早了两个回合。下一步修路，让新城与罗马相连。",
-    "在东岸建立第四座城",
-    "在罗马建成图书馆",
-    "让四座城市由道路相连",
-  ],
-];
-export const demoRules =
-  "# 基本法则\n\n## 先看局面再下令\n\n何时生效：每一回合。\n\n必须：按现在的画面写这一回合的做法。对话框还开着就先回答，再做别的。\n\n不能：停在对话框上不选、也不结束回合。不能写画面上做不到的事。";
-export function demoStrategy(turn: number) {
-  const i = demoTurns.indexOf(turn);
-  const [title, plan, short, mid, long] = facts[i];
-  const due = [20, 20, 30, 50, 50][i];
-  return `# 第 ${turn} 回合 · ${title}
-## 长期目标
-到第 ${due + 30} 回合：${long}
-## 中期目标
-到第 ${due + 10} 回合：${mid}
-## 短期目标
-到第 ${due} 回合：${[1, 2, 4].includes(i) ? "已完成 " : ""}${short}${i >= 3 ? "（36, 34）" : ""}
-## 本回合做法
-${plan}
-## 法则核对
-- 先看局面再下令：已查看局面，没有待处理的对话框。本条生效，核对通过。`;
-}
-
 function terrain(stage: number) {
   const tiles: TileBrief[] = [];
   const river = new Set([
@@ -242,7 +186,7 @@ export function demoFrame(turn: number): GameView {
 export function demoBook(): Book {
   const rows = demoTurns.map((t, i) => ({
     ...boardRow(demoFrame(t)),
-    label: ["罗马初建", "建立维爱", "南岸建城", "提出东进计划", "东岸建城"][i],
+    label: ["罗马初建", "建立维爱", "南岸建城", "河畔扩张", "东岸建城"][i],
   }));
   return {
     index: {
@@ -251,15 +195,9 @@ export function demoBook(): Book {
       status: "paused",
       turn: 48,
       snapshots: [],
-      strategies: [],
       turns: rows.length,
-      runs: [],
-      versions: [],
-      rule: "basic",
     },
     rows,
     frames: demoTurns,
-    strategies: demoTurns,
-    current: demoStrategy(48),
   };
 }

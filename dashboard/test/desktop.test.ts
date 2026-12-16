@@ -157,13 +157,13 @@ test("no hotkey/watchdog readiness or changed instance between confirmation and 
   }
 });
 
-test("writes, events, strategy, saves and old leases stay fenced through fresh recovery", async t => {
+test("writes, events, saves and old leases stay fenced through fresh recovery", async t => {
   const {lab,gate,request,marker,readback} = fixture(t);
   let workers = 0;
   const prior = String(gate.claim("AI","mcp").lease);
   const blocked = async (lease: string) => {
     for (const source of ["page","mcp"] as const)
-      for (const cmd of ["checkpoint","move","write_notes","write_strategy","events","import_save","close_game","respond"]) {
+      for (const cmd of ["checkpoint","move","rates","end-turn","events","import_save","close_game","respond"]) {
         const response = await runMutation(gate,cmd,lease,source, async () => { workers++; return {ok:true}; });
         assert.equal(response.dispatched,false);
         assert.equal(response.error,"desktop_paused");

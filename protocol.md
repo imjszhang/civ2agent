@@ -49,7 +49,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - 看护必须能独立于宿主终端的 Windows 作业对象运行。宿主限制创建独立进程、无法确认看护身份或心跳丢失时，助手拒绝进入或请求安全返回。不要修改宿主作业策略来强行切换。
 - `read_game.desktop.phase` 的正常顺序为 `background → requested → freezing → foreground → checking → review → recheck → background`。只有本机事先勾选、正常返回且可见局面未变时可以跳过 `review`。变化提示按回合、文明、城市、单位、地图与外交、弹窗和其他状态分组。手动打开文件窗口、存读档、换局或无法读取完整局面时不自动接续。
 - 本机助手确认输入桌面后，`read_game.desktop.visit` 提供最近一次的 `id`、`instance_id`、`game_pid` 和 `enter_ms`。按钮或热键返回后增加 `via=button|hotkey` 和 `return_ms`。两次计时分别从本机确认和返回操作开始，到本机核实输入桌面为止。异常返回标为 `via=forced`，不提供人工返回耗时。记录只保存在网关内存，下一次请求可能覆盖它。无记录表示缺少证据，不能按零耗时计。
-- `freezing` 起，动作、`events`、存档、会话命令、策略和笔记写入均被拒绝。`desktop_paused` 和 `dispatched=false` 表示未派发。`blocked` 时只能在原 Windows 会话重新请求本机复核。重启、确认超时、异常返回或丢失响应都不能代替交还确认。保留暂停文件和 `.active`，切勿手工删锁。
+- `freezing` 起，动作、`events`、存档、会话命令均被拒绝。`desktop_paused` 和 `dispatched=false` 表示未派发。`blocked` 时只能在原 Windows 会话重新请求本机复核。重启、确认超时、异常返回或丢失响应都不能代替交还确认。保留暂停文件和 `.active`，切勿手工删锁。
 - `recheck` 时只允许重新 `claim` 后核对现场。用当前 `id`、`instance_id`、新 `lease` 调用 `recover_game`，已确认回合时可传 `turn`。检查 `ok`、`active`、`running`、`in_game`、`recovery_required` 及实际局面，重新决定下一步。若本机已明确确认进程退出，则不传 `turn`，待核实 `active=true` 且 `running=false` 后另行调用 `recover_exited` 恢复备份并解锁。切换本身不会重放任何旧计划。
 
 `desktop` 是本机网关与 DLL 之间的内部管道操作。`inspect` 只读核对，`freeze` 使旧租约失效，`resume` 必须匹配同一暂停编号和新租约。它不调用桌面切换 API。启动器、DLL、网关和 CLI 应成套升级。本机管道没有身份验证，仅适用于受信任的 Windows 主机。不要把它转发到网络。
@@ -272,23 +272,21 @@ python civ2agent\cli\civ2ctl.py skip-intro
 `cli/civ2session.py` 管理 agent 自己玩的游戏：按用户的要求开一局，每局一个目录 `~/.civ2agent/games/<id>/`（不进 git），以后可以从这个目录接着玩。输出和退出码与 `civ2ctl.py` 相同。游戏里的每一步都通过 `civ2ctl.py` 的玩家操作完成：开局设置在游戏的开局对话框里选，存档走游戏菜单，所以画面上都看得到。
 
 ```text
-python civ2agent\cli\civ2session.py new --spec spec.json [--title 名字] [--request 用户的原话] [--guide jin-yuan]
-python civ2agent\cli\civ2session.py new --request 用户的原话 [--guide jin-yuan]   # 之后写 spec.json，再 setup
+python civ2agent\cli\civ2session.py new --record-mode generic --spec spec.json [--title 名字]
 python civ2agent\cli\civ2session.py setup 目录
-python civ2agent\cli\civ2session.py checkpoint                    # 核实当前回合存档，旧局每回合一次
-python civ2agent\cli\civ2session.py resume 目录 [--guide jin-yuan]
+python civ2agent\cli\civ2session.py checkpoint                    # 核实当前回合存档
+python civ2agent\cli\civ2session.py resume 目录
 python civ2agent\cli\civ2session.py close [--expected-dir DIR] [--status paused|ended] [--keep-running]
 python civ2agent\cli\civ2session.py status [目录]
 python civ2agent\cli\civ2session.py list
-python civ2agent\cli\civ2session.py guides
 ```
 
 - `new --spec`：建目录，备份用户的文件，启动游戏，按 spec 回答开局对话框，进入第一回合。游戏开局时的消息（「在一开始」、初学者指导）按确定，内容记进 `session.json` 的 `setup`；第一个要做选择的对话框（如研究项）留给 agent，返回 `dialog`。spec 没写到、又要做选择的开局对话框返回 `modal_open`：用 `civ2ctl.py respond` 回答，再运行 `setup 目录` 接着开局。
-- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同回合的存盘点保留首份），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。新受管局保留全部回合档，旧局只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
+- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同回合的存盘点保留首份），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。两种模式保留全部回合档。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
 - 只有核准进程与玩家可见的明确胜负弹窗相符时，才自动标记 `ended` 并记录 `end` 和 `outcome`（`victory` 或 `defeat`）。不根据人口、地图或其他文明的消息推断。已开始的同进程对局只回到主菜单时，`checkpoint` 和 `context` 标记 `interrupted`、`interruption="menu"` 和 `progress_gap=true`。进程身份不明时保留现场待核对。`ended` 和 `interrupted` 均拒绝自动续玩。
 - `respond`：这局已经开始（有身份、状态不是 `setup`、`starting`、`failed`），而游戏不在对局里时返回 `session_policy`，不回答主菜单和开局对话框，避免在别的局上点下去。开局阶段的 `respond` 照常。
 - `resume 目录` 对已核实的同一现场保留原 `instance_id`。从暂停档读回则先核验 `latest_save` 的长度、SHA-256、回合及对应的暂停证据，再启用新 `instance_id`。重载期间为 `resuming`，核对文明、领袖和玩家局面后才转 `active`。缺档、损坏、进度缺口或读回不符时停写，禁止改读早期存档。
-- `--guide` 选择资料库攻略。开局时复制，续玩时可显式更换。
+- 新局须显式选择 `--record-mode generic` 或 `--record-mode managed`。自动玩家通过分段授权创建对应模式。接续使用原模式。
 - `close` 默认暂停，保存进度、退出游戏、恢复用户文件并解锁。管理端显式指定 `--status ended` 可终止对局，该选项本身不提供胜负证据。调用方可使用 `--expected-dir DIR` 核对当前锁的目录。目录不符、收尾时锁已更换或无法核实运行中的游戏时，拒绝继续收尾。存盘或校验失败时保留现场和锁。
 - 暂停保留本回合首份 `T####.SAV` 和快照。可见进度有变化，或上次实际存盘后同回合仍有 `dispatched=true` 记录时，另存 `P####.SAV`，已有同名文件时用 `P####-xxxxxxxx.SAV`（8 位小写十六进制）。即使两次可见摘要相同，也要保留可能生效的操作。已读回的 MGE 开局档提供本局地图及基础长度参考，扣除城市和单位表后发现短写即停。
 - `checkpoint` 和 `close` 支持 `--expected-id`、`--expected-instance`、`--expected-turn`。网关调用时三项必填。直接运行旧版本地命令时可以省略预期上下文，无法获得同等的迟到请求保护。检查 `saved`、`exited`、`restored`、`unlocked` 和 `files.verified`。保留进程的 `--keep-running` 只存盘，保留活动锁和当前备份。
@@ -297,11 +295,11 @@ python civ2agent\cli\civ2session.py guides
 
 目录里：
 
-- `session.json`：状态（`setup`、`starting`、`active`、`closing`、`paused`、`resuming`、`interrupted`、`ended`、`failed`）、用户的要求、spec、开局时每个对话框选了什么、文明和领袖、现在的回合、存档列表、agent 运行的段数。
-- `brief.md`：用户的要求和开局设置。`spec.json`：开局设置。
-- `agent/`：agent 的工作目录。`notes.md` 是 agent 的长期笔记；`strategy.md` 由 agent 每回合自己写，末尾有「法则核对」，`checkpoint` 按首行的「第 N 回合」或 `TN`把上一份抄进 `agent/strategy/T####.md`（同一回合已有归档则不覆盖）；`playbook.md`、`brief.md`、`context.md` 由 context 生成，`guide.md` 在选择攻略时复制。`rule.md` 在开局时从选中的法则抄入，默认是 `basic`。这一局里改过的法则留在 `agent/rules/v####.md`，下一段不会把 `rule.md` 盖回模板。`--rule none` 不用法则。
+- `session.json`：状态（`setup`、`starting`、`active`、`closing`、`paused`、`resuming`、`interrupted`、`ended`、`failed`）、spec、开局时每个对话框选了什么、文明和领袖、现在的回合、存档列表、执行记录版本及模式。
+- `spec.json` 为本局的开局参数。
+- `executions/` 保存逐回合执行记录和链头。玩家使用的知识和决定留在玩家设备上。
 - `log.jsonl`：这局里每次 `civ2ctl.py`、`civ2session.py` 调用的请求和响应（`state` 只记概要）。`turns.jsonl`：每回合一行。`runs.jsonl`、`runs/`：每段 agent 运行的结果和记录。`runs.jsonl` 的 `rule_hash` 是该段启动时 `agent/rule.md` 的 SHA-256，未启用时为 `null`。替换前的法则摘要记在 `agent/rules/log.jsonl` 的 `hash`。老记录可缺少这两个字段。
-- `pauses/<uuid>.json.gz` 保存每次受管暂停时去掉租约的玩家局面。`session.json` 的 `pause` 记录 `save`、`turn`、`instance_id`、`snapshot`、压缩文件 `sha256` 及当时决策链的 `seq` 和 `hash`。`saved_seq` 和 `saved_hash` 指向最新原生档实际写入时的决策位置。单独存在 `pause` 无法证明本局已退出，续玩时可以保留上一次的暂停证据。
+- `pauses/<uuid>.json.gz` 保存每次受管暂停时去掉租约的玩家局面。`session.json` 的 `pause` 记录 `save`、`turn`、`instance_id`、`snapshot`、压缩文件 `sha256` 及当时执行链的 `seq` 和 `hash`。`saved_seq` 和 `saved_hash` 指向最新原生档实际写入时的决策位置。单独存在 `pause` 无法证明本局已退出，续玩时可以保留上一次的暂停证据。
 - `saves/`：只放 .SAV，包括游戏自己的自动存档。游戏读档时会把存档所在目录当作覆盖目录（那里有 GAME.TXT 就用它），所以这里不能放别的。
 - `backup/`：每个实例在独立子目录中保存原件。当前实例的 manifest.json 包含安装路径和逐文件哈希，清单哈希写入 session.json。
 
@@ -342,17 +340,17 @@ npm start
 
 ### 玩家与管理员
 
-外部 Agent 仅使用玩家凭据，可选择静态令牌或[分段授权](#跨会话管理同一局)。在启动模型前，由可信客户端携带候选玩家令牌发送 `HEAD /mcp`，不带 `Mcp-Session-Id`。网关鉴权成功返回 HTTP 204，响应头 `X-Civ2-Access` 为 `player` 或 `admin`。仅在收到 `X-Civ2-Access: player` 时向玩家 MCP 客户端配置该令牌。返回管理角色、标记缺失、认证失败或其他响应时停止接入。预检不会创建 MCP 会话、领取租约或操作游戏。禁止把管理凭据交给模型。
+外部 Agent 仅使用玩家凭据，须使用[分段授权](#跨会话管理同一局)。在启动模型前，由可信客户端携带候选玩家令牌发送 `HEAD /mcp`，不带 `Mcp-Session-Id`。网关鉴权成功返回 HTTP 204，响应头 `X-Civ2-Access` 为 `player` 或 `admin`。仅在收到 `X-Civ2-Access: player` 时向玩家 MCP 客户端配置该令牌。返回管理角色、标记缺失、认证失败或其他响应时停止接入。预检不会创建 MCP 会话、领取租约或操作游戏。禁止把管理凭据交给模型。
 
-`DASHBOARD_TOKEN` 供管理端使用。只监听回环地址且未设置令牌时，本地访问拥有管理权限，分段授权不可用。使用静态玩家凭据时，另设 `DASHBOARD_PLAYER_TOKEN` 后重启网关。两个令牌均须非空、不同且无首尾空格。静态玩家凭据的对局绑定只在当前网关进程中有效，重启后原局由管理端处理。玩家与管理员的 MCP 会话不可混用。角色限制独立于写入租约。
+`DASHBOARD_TOKEN` 供管理端使用。只监听回环地址且未设置令牌时，本地访问拥有管理权限，分段授权不可用。玩家凭据限本段使用，不能通过环境变量设置永久玩家令牌。
 
 | 能力 | 玩家 MCP | 管理员 |
 | --- | --- | --- |
-| 接口 | 仅 `/mcp` 的 Bearer 认证。先核对 `server_info.access="player"`、`player_view=1`、`protocol=6`、`turn_records=1` 和本会话工具表 | 管理 MCP、观察页和归档接口。管理端的 `server_info` 不保证提供玩家角色标记 |
+| 接口 | 仅 `/mcp`，先核对 `access="player"`、`player_view=1`、`protocol=6`、`execution_records=2` 和 `record_mode` | 管理 MCP、Web 及归档 |
 | 对局 | 同一段授权的各连接共享一局。无活动锁时 `start_game` 创建新局，顶层和 `spec` 均省略 `id`。可移交这一局 | 可按授权管理已有局、导入存档、接入现场、恢复和归档 |
 | 观察 | `read_game` 返回连接、占用、暂停核查和本局状态摘要。只查本局当前实例已登记的请求。用 `status`、`state`、`dialog` 取现场，`game_status` 只给简要会话字段 | 可查询网关回执、操作摘要和各局管理信息 |
-| 记录 | `list_games` 至多本局。活动期间 `list_saves` 只列不晚于当前回合的回合档名。`read_record` 仅可核对本局玩家范围内已核实的最新笔记或指定回合策略。`get_context` 返回受限内容，可读攻略和法则 | 可查询复盘、日志和历史记录。完整包及原生文件只供可信管理流程 |
-| 写入 | `claim`、`release`、本局动作、`write_notes`、`write_strategy`、`recover_game`、暂停和原局重载。回合档由主机自动创建 | 另有 `checkpoint`、`events`、`recover_exited`、导入、结束和保留进程等能力 |
+| 记录 | `list_games` 限本局，`list_saves` 限已到达的回合档 | 管理复盘、原生档、执行日志和打包 |
+| 写入 | `claim`、`release`、本局动作、`recover_game`、暂停和原局重载。回合档由主机自动创建 | 另有 `checkpoint`、`events`、`recover_exited`、导入、结束和保留进程等能力 |
 
 玩家不能使用 `pack_game`、`import_save`、预设接口、任意文件参数、网页、`/tools`、`/record`、`/events` 或下载路径。客户端不要用管理令牌重试。活动锁、进程、实例、视角或回合不符时停止写入并核查。拒绝可表现为未注册工具、`forbidden` 或 `wrong_game`，不能根据错误猜测外方对象。
 
@@ -368,46 +366,36 @@ npm start
 
 ### 跨会话管理同一局
 
-可信客户端通过管理 MCP 工具 `lifecycle_control` 管理分段授权。此工具要求已配置的 `DASHBOARD_TOKEN`，无需游戏租约。静态玩家令牌可省略。模型只获得本段玩家 Bearer。每次换段都重新预检角色并建立新的 MCP 会话。
+可信客户端通过管理 MCP 工具 `lifecycle_control` 管理分段授权。此工具要求已配置的 `DASHBOARD_TOKEN`，无需游戏租约。模型只获得本段玩家 Bearer。每次换段都重新预检角色并建立新的 MCP 会话。
 
 - `task_id` 是可信客户端持久保存的任务编号，由 1–100 个 ASCII 字母、数字或 `._:-` 组成。任务只在本段玩家成功 `start_game` 后绑定一局。导入目录、对局标题、存档和局号都不能建立授权。
 - `id` 与创建时间、原标题标识同一局。运行实例由 `instance_id` 和 `game_pid` 核对。交接保留现场，暂停重载换实例。执行编号 `runId` 每段更新，只用于标识本段，开局后保留原对局标题。
-- 网关在 `games/.player-lifecycle.json` 保存任务归属、授权代次、已用摘要、请求范围和笔记及策略摘要。它与操作日志一起保管，完整对局包也不携带授权。网关重启后仅保留持久记录。旧凭据和旧连接失效，须核对状态并重新授权。
+- 网关在 `games/.player-lifecycle.json` 保存任务归属、授权代次、已用摘要、请求范围与登记状态。它与操作日志一起保管，完整对局包也不携带授权。网关重启后仅保留持久记录。旧凭据和旧连接失效，须核对状态并重新授权。
 
 每次调用传 `op` 和 `task_id`。除 `status` 外还须提供新的 `request_id`。传入的 `id` 必须与任务已绑定的局号相符。`stop` 和 `revoke` 建议同时传 `generation`，旧段的迟到请求会被拒绝并返回 `wrong_generation`。
 
 | `op` | 行为 |
 | --- | --- |
 | `status` | 查询 `absent`、`new`、`active`、`paused`、`ended` 或 `recovery_required`，以及可用的局号、进程、回合、最新档名、`generation` 和 `grant_request_id`。待核对请求另有 `pending_request_id` 和 `pending_command`。分别检查本任务授权 `granted`、网关持有人 `held`、本任务是否持权 `held_by_task`、执行中 `busy` 和待恢复 `recovery_required`。`verification_required` 提示接手时仍需读取的工具。`plan_authorized` 仅表示授权层允许提交新计划，每次写入仍须核对 DLL 租约和现场。 |
-| `grant` | 首次新建省略 `id`，再次授权已绑定的任务必须传该局 `id`。可信端生成一次性高熵玩家令牌，只提交其小写十六进制 SHA-256 摘要 `token_sha256`。`ttl_seconds` 为 1–86400 秒，默认 2700。校验成功后返回递增的 `generation`。仅对已在运行的同局可传 `protect=true`，限制为核对、记录笔记和安全暂停，禁止游戏动作及新策略。 |
+| `grant` | 每次必须提供 `record_mode`。首次新建省略 `id`，再次授权已绑定的任务必须传该局 `id`。可信端生成一次性高熵玩家令牌，只提交其小写十六进制 SHA-256 摘要 `token_sha256`。`ttl_seconds` 为 1–86400 秒，默认 2700。校验成功后返回递增的 `generation`。仅对已在运行的同局可传 `protect=true`，限制为核对和安全暂停，禁止游戏动作。 |
 | `register` | 仅 v2 受管局的管理端。登记下一条请求并返回 `action_request_id`、`action_digest` 和 `registered`。不调用游戏，不代替玩家租约。 |
-| `stop` | 停止接收新的计划和推进动作。`rotate=true` 请求移交运行中的游戏，默认请求暂停。已派发的动作仍须等回执。当前持有人可以记录笔记、处理匹配窗口并收尾。 |
+| `stop` | 停止接收新的推进动作。`rotate=true` 请求移交运行中的游戏，默认请求暂停。已派发的动作仍须等回执。当前持有人可以处理匹配窗口并收尾。 |
 | `revoke` | 撤销当前任务的本段凭据，忙碌时返回 `busy`。正常交接应先由玩家交回操作权并核对归档回执。撤销不会自动存盘或退出游戏。 |
 
-全网关同一时刻只签发一段有效授权。分段授权占用期间，以及受管活动局或未决归属仍需保护时，静态玩家凭据无法介入。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通计划和行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
+全网关同一时刻只签发一段有效授权。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
 
 #### 独立执行记录 v2
 
-- `server_info.turn_records=1` 保留 v1 能力标记。另查 `execution_records=2`。首次 `grant` 可显式指定 `record_mode` 为 `managed` 或 `generic`。省略仍为 v1。后续授权保持同一模式，玩家用 `server_info.record_mode` 复核。玩家不能选模式、变更登记或自行把受管局转为通用局。
-- 两种 v2 模式都无需主机攻略库。开局只提供游戏参数、标题和授权所需字段。策略、法则、计划、步骤、理由和笔记保留在玩家端，主机不接收 v1 策略字段。游戏动作仍由玩家直接调用 MCP。通用模式无需登记，受管模式执行下面的单次登记。
+- 只接受 `server_info.execution_records=2`。每次 `grant` 都指定原模式 `managed` 或 `generic`，玩家用 `server_info.record_mode` 复核。缺失、跨模式、无版本对局、混用新旧字段一律拒绝。
+- 两种 v2 模式都无需主机攻略库。开局只提供游戏参数、标题和授权所需字段。策略、法则、计划、步骤、理由和笔记保留在玩家端，主机拒绝附带这些字段的请求。游戏动作仍由玩家直接调用 MCP。通用模式无需登记，受管模式执行下面的单次登记。
 - 玩家端先将本次意图与依据持久化。可信端用 `lifecycle_control` 的 `register` 传任务、授权代次 `generation`、局号、实例、回合、动作名 `action`、本次动作的 `action_request_id` 和 `parameters`。参数只含玩家可见的动作参数，如 `unit`、`dialog_id`，不含身份、请求编号、回合或租约。管理调用有自己独立的 `request_id`。网关对 `["mcp",动作名,{...parameters,id,instance_id,turn}]` 逐层按键排序、按紧凑 JSON 的 UTF-8 字节计算 SHA-256。
 - 核实回执并落盘后，玩家在同一授权和租约下调用对应游戏工具，使用登记的动作编号作为 `request_id`，逐项原样提供参数。连续弹窗的每一页、补确认都要独立登记。未登记、错号、参数变化、过期引用或旧租约不能派发。回包不明时先用 `status(action_request_id)` 核对登记、用 `read_game(request_id)` 核对实际写入。登记被消费不等于动作已经生效。禁止换号盲重试。
-- 主机对局以 `session.turn_records=2` 和 `session.record_mode` 标记，在 `executions/TNNNN.jsonl` 和 `executions/head.json` 维护执行记录。记录类型为 `intent`、`result`、`arrival`、`resolution`。受管意图保留 `action_digest`。原生存档和原始日志仍仅供可信端归档。历史和 v1 对局保留原格式，未知版本拒绝加载。
-- 下面的现场核对、领取和交还租约、暂停重载、存档核实仍适用。v2 不执行其中的主机笔记、策略与攻略读写。受管模式从本地核实前一段记忆、决策链头、原请求编号、参数摘要与执行回执。任何一端缺失或未决都不能确认交接或继续推进。
-
-#### 交接与暂停的核对顺序（v1）
-
-1. 每段核对 `server_info`，用本段唯一的 `client` 领取新租约。新局只执行一次 `start_game`。原地接手用 `recover_game` 核对同一实例、进程和回合。暂停后只用 `resume_game(id=原局号)`，核对 `attached=false`、`loaded=latest_save`、新实例、`pause_verified=true` 和 `record_seq`。
-2. 持有新租约后读取不带 `only` 的完整 `state`。接手还要核对 `game_status`、`dialog`、`get_context(compact=true)` 和未截断的 `read_record`，比对交接标记、笔记及已有策略。原地交接核对完整局面。重载时单独记录临时 `notice` 的差异，逐项核对城市、单位、`home` 和 `active_unit` 的对应关系。`move_unit` 是每移动一步的点数，直接比较数值。
-3. 重新读取己方引用并按剩余任务提交本段的 `write_strategy`。普通动作须带当前计划 `plan_id` 和 `step`。必要的 `respond` 或 `close-city` 可用匹配的 `dialog_id` 和非空 `decision`。遇到 `verification_required` 按 `next` 指示补全核对，`plan_required` 表示缺少当前有效计划。旧段的凭据、租约、对象引用和计划不得复用。
-4. 交接前等已派发操作有明确结果，重新读取完整局面并写入带本段标记的 `write_notes`。保留现场时交回租约，检查游戏仍在运行、无人持有。暂停时先调用 `close_game(status="paused")`，核实最新档、退出、文件恢复和解锁，再用 `read_game` 和无局号的 `game_status` 核实进程与活动锁均已消失。`release` 后再次检查持有人。
-5. 可信客户端核对同一局和实例的本地归档版本、回合、决策序号及哈希、交接笔记和策略。确认远端状态一致，再撤销本段授权。只有确认 A 已暂停并解除占用，才能显式新开任务 B。回到 A 时沿用 A 的 `task_id` 和 `id`。
-
-出现 `recovery_required`、`registry_error`、现场冲突或写入回包未知时停止推进。保留原始请求编号并按[断线和写入结果核对](#断线和写入结果核对)处理。重新授权不能替代缺失的证据。
+- 主机对局以 `session.turn_records=2` 和 `session.record_mode` 标记，在 `executions/TNNNN.jsonl` 和 `executions/head.json` 维护执行记录。记录类型为 `intent`、`result`、`arrival`、`resolution`。受管意图保留 `action_digest`。原生存档和原始日志仍仅供可信端归档。所有可玩局都需要完整的执行记录格式。
+- 交接先核实现场和归档，释放租约并撤销授权。原地交接应保持实例、进程和回合不变。重启网关后先查任务归属、未决请求，再重新授权、领取租约并核查现场。暂停重载要验证存档、摘要和新实例。受管玩家还要核实前段记忆、决策链头、请求号和每笔动作的登记、执行回执。遇到未决结果必须停止推进。
 
 ### 观察页与操作权
 
-`GET /events` 通过 SSE 推送现场信息。初始 `snapshot.gateway` 和后续 `gateway` 事件包含操作权来源 `source`（`mcp`、`page` 或无人持有时的 `null`）、持有者名称 `holder`、操作权版本号 `revision` 和执行中的命令 `command`。最近一次操作的来源和名称保存在 `last.source` 和 `last.client`，不会随操作权转移而改变。每次换发或交回租约，版本号都会变化。来源由网关按入口确定。客户端自填的名字和磁盘上的 Agent 分段记录都不能用来判断当前操作权。单独的 `revision` 事件通知浏览器按对局编号刷新存盘与策略。
+`GET /events` 通过 SSE 推送现场信息。初始 `snapshot.gateway` 和后续 `gateway` 事件包含操作权来源 `source`（`mcp`、`page` 或无人持有时的 `null`）、持有者名称 `holder`、操作权版本号 `revision` 和执行中的命令 `command`。最近一次操作的来源和名称保存在 `last.source` 和 `last.client`，不会随操作权转移而改变。每次换发或交回租约，版本号都会变化。来源由网关按入口确定。客户端自填的名字和磁盘上的 Agent 分段记录都不能用来判断当前操作权。单独的 `revision` 事件通知浏览器按对局编号刷新存盘和回合。
 
 `snapshot.game` 和后续 `game` 事件带局号 `id`、运行实例 `instance_id`、游戏进程 `process_id`、画面版本 `state_version` 和窗口编号 `dialog_id`。画面版本只用于同一网关进程内比较，独立于操作权版本。写入、切局、换进程和读档都会使旧读失效。已确认关局退出时立刻清空画面并报告 `running=false`。无法确认进程时为 `null`。若 `busy=true` 或 `fresh=false`，旧画面只能作参考。
 
@@ -423,14 +411,12 @@ npm start
 
 观察页显示写入暂停时，持有人先确认当前局号，再点「核对现场并解除暂停」。核对失败时仍可交回操作权。接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
 
-`GET /rules` 返回 `civ2session.py rules` 的结果。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。保存法则只修改本局文件。管理 MCP 客户端可通过 `read_record` 读取 `part=rule`。
-
 ### MCP 客户端
 
 以下列出管理端的完整流程与工具。玩家客户端只使用[获准的子集](#玩家与管理员)，以当前角色的 `server_info.tools` 为准。
 
 1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。续领和交回都要提交手里的租约，同名客户端无法取得或释放已有租约。
-2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。对启用逐回合记录的新局检查自动存盘回执，旧局在回合开始且没有对话框和城市窗口时调用 `checkpoint`。
+2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。每个回合都检查自动存盘回执。
 3. 暂停或结束时调用 `close_game`，核对存盘、进程、文件和活动锁的结果，随后用 `release` 交回租约。只移交现场时直接 `release`。
 
 网关一次只执行一条变更。执行期间第二条变更、交回和接管都立即返回 `busy`，不会排队。其他调用方领取已有租约时返回 `busy`、`holder` 和 `source`，不返回租约号。页面和 MCP 的租约不能互用，来源或租约号不匹配的写入返回 `illegal`。游戏断线不会转移操作权。没有命令在执行时，租约空闲满 10 分钟后自动失效（`GATE_LEASE_IDLE_MS`）。交回或到期只影响操作权，游戏局的 `.active` 锁仍由 Python 管理。
@@ -452,16 +438,16 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 持有人调用 `recover_game(lease,id,instance_id,turn?,resolve_request_id?)` 时网关独占写入通道，核对活动锁、实例、进程和现场。进入地图后比对文明、领袖、玩家、难度和回合下界。传入 turn 时须等于现场回合。成功返回活动局标记、进程状态、实时局面、窗口信息和上一条写入摘要，不消费事件，也不执行原命令。未进入地图时核对 dialog 和进程。只在已确认无锁且已退出时用空 id 并省略 instance_id 与 turn。
 
-开局、续局、存盘、笔记、策略或导入中断时，可将原编号作为 resolve_request_id 传入。只有对应的命令记录与当前实例及现场一致，或对应文件校验通过，才可解除该项暂停。回答无关窗口或推进回合不能证明已经存盘。resolved 为真表示未决限制已解除，原始结果仍保留供核查。
+开局、续局、存盘或导入中断时，可将原编号作为 resolve_request_id 传入。只有对应的命令记录与当前实例及现场一致，或对应文件校验通过，才可解除该项暂停。回答无关窗口或推进回合不能证明已经存盘。resolved 为真表示未决限制已解除，原始结果仍保留供核查。
 
 `ok=true` 只表明本次核对完成，另查 `recovery_required` 与 `unresolved`。核对没有确认原操作的效果时仍须暂停。暂停期间可只读或交回操作权。若 `pending_dialog=true`，可传当前 `dialog_id` 处理同一实例必须应答的窗口，限 `respond`、`close-city` 和 `rates`。仍有活动锁且已确认游戏与启动器退出时，核对原局 id、instance_id 并省略 turn，再按授权调用 `recover_exited`。断管本身不能证明退出。
 
-交接使用 `get_context(id, compact=true)` 获取当前身份、存盘回合、笔记和策略，省略 brief、guide、rule 三段长文。默认调用仍返回完整内容。另读 `read_record` 的 notes 和指定回合 strategy，再用 dialog、state 核对实际现场。不要沿用旧租约或先前缓存的单位编号。
+交接使用 `game_status`、`read_game`、`dialog` 和 `state` 核对当前局面。新实例重新取得对象引用，禁止沿用之前的编号。
 
 管理工具：
 
-- `list_games`、`game_status`、`read_game`、`read_record`、`pack_game`：不需要租约。`read_game` 是观察页内存里的局面（连接、回合、年份、文明、对话框、城市窗口、税率窗口），同时返回当前操作权的 `source` 和 `holder`，不连管道。`read_record` 读一局目录里的复盘材料，不连游戏。`part` 为 `index`（目录和各段摘要）、`turns`（每回合一行）、`notes`、`strategy`（当前或某一回合）、`snapshot`（某一回合的快照）、`runs`、`run`（一段的 `result.json`）、`log`（命令摘要）、`brief`、`rule`。存档只列名字。`log` 每次最多 100 行，不带完整局面。`pack_game` 返回下载路径。`GET /record?id=<id>&part=index|turns|notes|strategy|snapshot|brief|rule` 为网页提供只读切片。`index` 返回回合数、快照与策略文件名、法则版本和分段摘要，不读取命令日志。`turns` 支持 `offset` 和 `limit`，每页最多 200 行。网页的 `index` 还返回 `turnPageSize` 和各页摘要 `turnPages`，同一局里摘要相同的页可以复用。`snapshot` 要带 `turn`，自动解压并核对回合。旧局只有稀疏快照时，页面使用所选回合之前最近的地图并标明来源。`strategy` 可选 `turn`，`rule` 可选 `version`。`GET /pack/<id>` 下载这一局的 zip，`POST /pack` 上传同一个格式的包，请求体就是 zip，`Content-Type` 为 `application/zip`。两条都要和页面一样登录。包是这一局的目录，不含 `backup/`。已经存在的局，以及正在进行的局，拒绝覆盖。`game_status`、`read_record`、`pack_game` 和 `resume_game` 的 `id` 只能是 `games/` 下的一层目录名。
-- `start_game` 传 `lease`、`request_id` 和 `spec`（对象，键与上面的 spec.json 相同），可选 `title`、`request`、`id`。交给 `civ2session.py new --spec`，可能要数分钟，开始时发一条进度「正在开局」。
+- `list_games`、`game_status`、`read_game`、`read_record`、`pack_game` 不需要租约。`read_game` 给出观察页局面与操作权。管理端的 `read_record` 接受 `index`、`turns`、`snapshot`、`log`，仅列存档名，日志最多 100 行。`pack_game` 返回下载路径。
+- 管理端 `start_game` 传 `lease`、`request_id`、`spec` 和 `record_mode="generic"`。分段玩家只能使用授权的模式，开局不能自选。
 - `resume_game` 需要 `lease`、`request_id` 和 `id`。它接入同局现场或读取最近存档。客户端自行管理 Agent 的会话上下文。
 - `checkpoint` 和 `close_game` 都需要 `lease`、`request_id`、`id`、`instance_id`、`turn`。`close_game` 的 `status` 为 `paused` 或 `ended`，可选 `keep_running`。分别核对 `saved`、`exited`、`restored`、`unlocked` 和 `latest_save`。保留进程时仍持有活动锁。
 - `recover_exited` 传 `lease`、`request_id`、`id`、`instance_id`。仅在确认进程退出且备份与本局匹配后恢复文件，核实恢复结果再解锁，不承诺最后一次有效存盘之后的进度。
@@ -483,42 +469,13 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 - `op=lease` 的 `hold` 和 `release` 在管道线程上执行。`hold` 还带 `client` 和 `idle_ms`（默认 600000）。同一租约再次 `hold` 会刷新空闲计时并记下 `client`。具名登记可以替换仅从写请求接续的无名租约。已有其他具名持有人时，`hold` 返回 `busy`。`release` 必须匹配当前租约，否则返回 `illegal`。空闲达到 `idle_ms` 后租约失效。
 - 网关在领取和交回时发送这两条命令，转移操作权时先释放原租约再同步新租约。每次向运行中的游戏派发写操作前须确认 DLL 接受租约，否则返回 `lease_unsynced`。游戏尚未启动时，网关先记录租约，此时没有 DLL 阻止其他进程抢先开局。若启动后 `hello` 或 `snapshot` 里的 `lease` 仍为 `null`，网关会补发 `hold`。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
-## 自动存盘与决策记录 v1
+## 回合记录与复盘
 
-`server_info.turn_records=1` 表示网关支持，新建受管局自动启用。管理端可核对 `session.turn_records=1`。玩家端核对开局和动作中的 `checkpoint` 回执，精简会话不保证返回 `turn_records`。局内 `snapshot` 必须有 `human_turn` 和 `player_view=1`。旧局和单个 SAV 导入仍由管理端按原方式存盘。
+到达新回合后核对 `checkpoint`。如果窗口阻挡存档，先完成当前交互再核对存盘回执和执行记录。重复确认不会增加推进次数。暂停时先核实存档，再核对退出、用户文件还原和锁释放。
 
-- 开局、续局和受管动作在写入保护内核对游戏身份、现场回合与可操作状态。首次安全时点保存完整玩家可见局面、摘要与原生档。首次重载后重新采集。核对返回的 `checkpoint.verified`、`turn` 与 `latest_save`。同回合已存时普通动作可省略 checkpoint。先有窗口时记录必要应答前的可见局面，处理后再存。保存未完成时回传 `checkpoint.pending` 与错误，动作效果仍以原回执为准。读请求不存盘，不为记档消费 events。
-- `write_strategy` 在原参数上增加实际 `turn` 和非空字符串数组 `steps`（1–128 步），可带简短 `reason`。返回的 `plan_id` 等于本次 `request_id`。改策时给出新顺序，`skipped` 与 `cancelled` 为上一版互不重复的步骤编号。未传这些字段的旧调用只替换文本。
-- 局内动作可附 `plan_id`、`step`（从 1 开始），只引用当前局、实例、回合的最新计划。静态玩家和管理端的临时决定可直接附 `decision`。分段玩家须依照[交接与暂停的核对顺序](#交接与暂停的核对顺序)提交当前计划或必要应答。旧调用不传时标为未关联，禁止事后从命令猜测意图。决策参数只进私人档案，不进游戏管道。回执 `record_seq` 表示本局记录进度，`record_error` 表示记录未核实。先查原编号和现场，勿重发。
-- `agent/decisions/T####.jsonl` 按局连续编号。计划 plan、派发前 intent、原始结果 result、到达新回合 arrival、后续证据 resolution 通过 request_id 对应。intent 包含来源和游戏参数，result 分别保留派发、效果、弹窗及前后回合。补确认引用前一操作，未知结果不推定为成功。对每行除 hash 外的字段按键排序、紧凑 UTF-8 JSON 编码求 SHA-256，prev 为前一行哈希，首行为空串。`head.json` 保存最后的 seq 和 hash。历史版本逐字节核对追加前缀。
-- 记录仅涵盖经受管入口观测到的游戏动作。网关准入前拒绝、人工桌面上的输入、模型内部推理均不作为已执行动作。前台及交还冻结期间不接管、不写入。原生档全量保留增加磁盘需求，完整包仍受大小与文件数限制。
+管理员可通过 `list_presets`、`read_preset` 查询开局预设，通过 `list_saves`、`export_save` 管理原生档。`import_save` 仅在显式指定 `record_mode="generic"` 时把原生 SAV 导入一局新游戏，不继承任何任务或授权。完整包必须是可核验的 v2 局，且不含玩家私有文件。分享包单独标有 `review_only=true` 和 `review_format=2`，只可复盘，不可接管、续玩或充当完整档案。
 
-## 复盘与旧记录
-
-`read_record` 的快照、网页复盘和 `review=true` 分享包只保留允许的字段。已验证的快照移除现场进程、桌面、弹窗和窗口控制信息，城市与单位编号在每帧内重新分配。跨回合核对必须结合位置、名称和类型，不要合并同名城市或把这些编号用于实玩。分享包只含筛选后的会话摘要、回合及快照，标为 `review_only=true`，不能续玩。摘要仍可包含对局名、文明和领袖名，分享前检查内容。
-
-缺少有效 `player_view=1` 的历史快照标为 `visibility="legacy-limited"`。只提供有限的己方记录和外交摘要，省略地图、外方城市和单位、精确科研进度、控制编号及未核实的报告。旧回合摘要也不能补这些字段。不要给旧文件补写版本号。原文件没有因此重写。管理员迁移的完整包仍可能含旧字段、私人文本、原生存档和日志，不能把整包、旧会话或本机离线回放直接提供给玩家模型。
-
-## 资料与交接
-
-下列为管理端能力。玩家端只使用[玩家与管理员](#玩家与管理员)所列的本局资料范围。
-
-`server_info` 列出当前工具及游戏协议版本。攻略、法则和开局预设分别通过 `list_guides`、`list_rules`、`list_presets` 列出，用 `read_guide`、`read_rule`、`read_preset` 传 name 读取 text。将预设 JSON 解析为 spec。start_game 可同时传 guide、rule 和 request。
-
-`get_context` 传 id 获取已记录的回合、身份、目标、开局参数、攻略、法则、策略、笔记。另读 state 核实实时画面。`write_notes` 和 `write_strategy` 传 id、instance_id、lease、request_id 和 text，全文替换当前活动局文件，正文不超过 500 KB。用户法则由人编辑，Agent 读取并记录核对结果。
-
-`list_saves` 传 id 列出原生存档。用 `import_save` 传 lease、request_id、新 id 和 base64 的 data 导入，原始上限 16 MiB。首次 resume_game 时读取身份，已有游戏现场时拒绝接入无身份的存档。pack_game 默认导出完整包，review=true 仅分享回合与快照。下载路径使用同一令牌。上传包不能覆盖任何现有目录，saves 下只允许 SAV。只从可信来源导入。
-
-`python cli/civ2library.py 操作` 从标准输入读取一个 UTF-8 JSON 对象，输出一行 JSON。观察页 POST /library 将操作名放在 op 字段，支持下表前两行。
-
-| 操作 | 字段 |
-|---|---|
-| list、read、put、history | kind 为 guides、rules 或 presets。除 list 外传 name。read 可选 version。put 传 text，更新需另带上次读取的 previous。 |
-| saves、import_save、export_save | id，导入另传 data，导出另传 name，文件数据采用 base64。 |
-| get_context、write_notes、write_strategy | id，写操作另传 text。仅供本机独占时直接使用。 |
-| migrate | 无需输入，只复制旧版数据，要求先关闭现场。 |
-
-数据根目录默认 ~/.civ2agent，支持 CIV2AGENT_HOME。library 存放可复用资料，games 保存独立对局。主机 CLI 负责数据规则，网关负责来源隔离和租约。直接在主机上运行命令有本机文件权限，不属于远程认证边界。
+切换版本前先暂停并核实无未决写入、活动锁或进程，备份用户数据和原配置。新服务使用独立目录，旧资料留在原处封存。不能给旧记录补版本号，也不提供旧局迁移入口。
 
 ## 调试
 
@@ -563,10 +520,10 @@ python3 cli/civ2archive.py replay "$ID" --root "$HOME/civ2-archive" --turn 3
 ```
 
 - sync 只读下载完整包。可用 `--sha256` 指定 pack_game 版本。默认按 URL 区分来源，确认多个地址属于同一台设备时可统一指定 `--host-id`。
-- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者默认输出配置、回合、策略路径、决策记录数和命令计数。指定 `--turn 3` 才会输出私人档案中该回合的原始 `snapshot` 和私人决策流水 `decisions`。若新回合已有应答记录且仍在等待首次安全存盘，该回合的 `snapshot`、`save` 均为空。
-- 三个命令的顶层 `decisions` 给出记录格式 `format`、已核验的全局序号 `seq`、末条摘要 `hash` 和未见对应结果的意图数 `pending`。已有结果但效果未知时查看原始 `effect` 与后续核查记录。旧局显示 `format=legacy`，不会从策略或命令日志推测决策。
-- 首次存盘后，在决策更新、后续存盘、交接和退出时同步。允许合并下载并按序号核对进度。记录按局形成 SHA-256 链，逐回合文件只能追加。序号缺失、重排或历史冲突时保留上次有效版本。
-- 要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足旧局的远端裁剪。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。
+- verify 与 replay 仅读本地文件。前者列出文件大小、SHA-256 和来源。后者指定 `--turn 3` 时给出第 3 回合的玩家可见快照和执行记录。
+- `executions` 给出格式、末条序号、摘要和未决状态。先查动作效果及核查记录，再决定能否交接。
+- 首次存盘后，在执行更新、后续存盘、交接和退出时同步。允许合并下载并按序号核对进度。记录按局形成 SHA-256 链，逐回合文件只能追加。序号缺失、重排或历史冲突时保留上次有效版本。
+- 要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足远端裁剪的部分。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。
 - 当前版本为 `<root>/games/<id>`，校验后原子切换。保留 `games/.versions` 下的独立版本，备份整个 games 目录，注意磁盘用量。失败不会重放游戏操作。归档含私人文件，请勿提交到 Git。
 
 ### Mac 任务与归档回执
@@ -578,9 +535,9 @@ printf '%s\n' '{"op":"status","task_id":"example-task"}' |
   python3 cli/civ2lifecycle.py control --url "$GATEWAY" --credential "$TOKEN_FILE" --root "$HOME/civ2-archive"
 ```
 
-- `runTask({dir,name,op,...})` 使用本机独立的 `<dir>/<name>/`。`name` 可用 1–64 个 ASCII 字母、数字、下划线或连字符。`new` 创建任务，`resume` 继续已核实的 `active` 或 `paused` 任务。`target` 指目标回合，`timeMs` 指本次执行总时限（毫秒），新建时至少给一个。`budget` 是每段最多推进的回合数，默认 9999。`segmentMs` 默认 42 分钟，`graceMs` 默认 3 分钟用于安全收尾。分段预算耗尽可移交现场，达到总目标则请求暂停。可选 `changeAt` 指定早于 `target` 的回合，要求本回合内完成可核实的变更并以 P 档暂停。超过宽限期仍无完整证据时保留 `recovery_required`。
+- `runTask({dir,name,op,recordMode,...})` 使用本机独立的 `<dir>/<name>/`。`name` 可用 1–64 个 ASCII 字母、数字、下划线或连字符。`new` 创建任务，`resume` 继续已核实的 `active` 或 `paused` 任务。`target` 指目标回合，`timeMs` 指本次执行总时限（毫秒），新建时至少给一个。`budget` 是每段最多推进的回合数，默认 9999。`segmentMs` 默认 42 分钟，`graceMs` 默认 3 分钟用于安全收尾。分段预算耗尽可移交现场，达到总目标则请求暂停。可选 `changeAt` 指定早于 `target` 的回合，要求本回合内完成可核实的变更并以 P 档暂停。超过宽限期仍无完整证据时保留 `recovery_required`。 必须显式指定模式。传 `yieldOnHandoff=true` 时，在原地交接核验通过后返回，由可信调用方决定何时重新接续。
 - `inspectTask({dir,name,op,control})` 支持 `status`、`pause` 和 `stop`。后两项对运行中的任务写入本次执行的请求，并在已授权时通知网关停止推进。请求送达后仍需等任务及远端核对完成。两者均保留可接续进度。
 - `execute` 接收本段凭据、`signal` 和执行期限。上报真实会话编号 `onSession(nativeId)` 及每次工具调用的 `onTool(name,phase,value)`，阶段为 `started` 和 `completed`。`stateDigest` 应对玩家可见局面作稳定摘要，保留实体关系。模型的总结不能代替工具回执。请将管理凭据、任务目录、原生档和完整归档与模型工作区隔离。
-- `task.json` 保存任务目标、原始身份、各段与最后核实的进度。`events.jsonl` 和 `archive.jsonl` 记录操作摘要与当时的归档结果。`sync` 接收 `id`、原标题 `title`、`turn`、`sequence` 和 `phase`，可带 `marker` 及 `planTurn`。返回本机版本、决策链位置、暂停证据和交接文本核验结果。保持同一 `--host-id` 或相同的网关基础 URL。
-- 完整归档核对原始局号、标题、创建时间和来源。已保存的 T 档、P 档、回合快照和暂停快照按原字节保留，已有回合行及决策链只可追加。不可用缺失的远端历史覆盖本地档案。记录阶段允许归档尚待窗口处理的进度。交接、暂停和接续核对还要拒绝未来回合记录、缺失结果及仍未解决的 `effect=unknown`。单独的 `decisions.pending=0` 只说明没有缺失结果行。
-- 断网、磁盘不足或校验冲突时停止继续推进，保留上次已核实的归档版本。排除故障后可只读补传。`runTask` 的 `reconcile` 在同一任务和授权代次下核对远端、归档和先前实测证据，必要时撤销匹配的旧授权。授权回包丢失时核对持久化的 `grant_request_id`。确认尚未绑定对局的授权请求可记录为 `not_started`。仍在运行的同局可用 `protect` 尝试只核对、记笔记和安全暂停，禁止游戏行动及新策略。恢复报告另记入 `recovery.jsonl`。补传和复核不改写此前未通过的实时回执，不重发动作，不自动创建新局。
+- `task.json` 保存任务目标、原始身份、各段与最后核实的进度。`events.jsonl` 和 `archive.jsonl` 记录操作摘要与当时的归档结果。`sync` 接收 `id`、原标题 `title`、`turn`、`sequence`、`record_mode`、阶段和运行标识。返回本机版本、执行链进度及暂停证据。来源身份须保持一致。
+- 完整归档核对原始局号、标题、创建时间和来源。已保存的 T 档、P 档、回合快照和暂停快照按原字节保留，已有回合行及执行链只可追加。不可用缺失的远端历史覆盖本地档案。记录阶段允许归档尚待窗口处理的进度。交接、暂停和接续核对还要拒绝未来回合记录、缺失结果及仍未解决的 `effect=unknown`。单独的 `executions.pending=0` 只说明没有缺失结果行。
+- 断网、磁盘不足或校验冲突时停止继续推进，保留上次已核实的归档版本。排除故障后可只读补传。`runTask` 的 `reconcile` 在同一任务和授权代次下核对远端、归档和先前实测证据，必要时撤销匹配的旧授权。授权回包丢失时核对持久化的 `grant_request_id`。确认尚未绑定对局的授权请求可记录为 `not_started`。仍在运行的同局可用 `protect` 尝试只核对和安全暂停，禁止游戏行动。恢复报告另记入 `recovery.jsonl`。补传和复核不改写此前未通过的实时回执，不重发动作，不自动创建新局。

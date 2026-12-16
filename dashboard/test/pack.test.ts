@@ -20,12 +20,10 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
   const id = "kept";
   await mkdir(path.join(source, "backup"), { recursive: true });
   await mkdir(path.join(source, "saves"), { recursive: true });
-  await mkdir(path.join(source, "agent", "decisions"), { recursive: true });
-  const log = path.join("agent", "decisions", "T0001.jsonl");
-  await writeFile(path.join(source, log), '{"decision":"private plan"}\n');
+  await mkdir(path.join(source, "executions"));
+  await writeFile(path.join(source,"executions/head.json"), JSON.stringify({seq:0,hash:""}));
   await mkdir(games, { recursive: true });
-  await writeFile(path.join(source, "session.json"), JSON.stringify({ id, title: "样例", status: "paused" }));
-  await writeFile(path.join(source, "agent-note.txt"), "笔记");
+  await writeFile(path.join(source, "session.json"), JSON.stringify({ id, title: "样例", status: "paused", lifecycle:1, turn_records:2, record_mode:"generic" }));
   await writeFile(path.join(source, "saves", "T0001.SAV"), Buffer.from("save"));
   await writeFile(path.join(source, "backup", "secret.txt"), "用户的");
   try {
@@ -34,19 +32,16 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
     assert.equal(JSON.parse(review[0].data.toString()).review_only, true);
     const pending = path.join(root, ".turn-from.pending");
     await writeFile(pending, "interrupted");
-    await assert.rejects(packGame(source), /决策记录/);
+    await assert.rejects(packGame(source), /执行记录/);
     await rm(pending);
     await mkdir(path.join(games, "exists"));
     const clash = zipFiles([{name:"session.json",data:Buffer.from('{"id":"exists"}')}]);
     assert.equal((await unpackGame(games, clash, null)).ok, false);
     const packed = await packGame(source);
-    assert.equal(packed.files, 4);
-    assert.equal(unzipFiles(packed.zip).find(file => file.name === "agent/decisions/T0001.jsonl")
-      ?.data.toString(), '{"decision":"private plan"}\n');
+    assert.equal(packed.files, 3);
     const imported = await unpackGame(games, packed.zip, null);
     assert.equal(imported.ok, true);
     assert.equal(imported.id, id);
-    assert.equal(await readFile(path.join(games, id, "agent-note.txt"), "utf8"), "笔记");
     assert.equal((await readFile(path.join(games, id, "saves", "T0001.SAV"))).toString(), "save");
     await assert.rejects(() => readFile(path.join(games, id, "backup", "secret.txt")));
     assert.equal((await unpackGame(games, packed.zip, null)).ok, false);
@@ -86,15 +81,29 @@ test("v2 archives retain execution evidence, isolate public reviews and reject m
   await mkdir(path.join(dir, "agent"));
   await writeFile(path.join(dir, "agent/strategy.md"), "private");
   await assert.rejects(packGame(dir), /混入/);
+  await assert.rejects(packGame(dir,true),/混入/);
+  assert.equal((await readRecord(root,{id})).ok,false);
+  await rm(path.join(dir,"agent"),{recursive:true});
   const index = await readRecord(root, {id}, true);
   assert.equal(index.turn_records, 2);
   assert.equal(index.record_mode, "managed");
-  assert.equal(index.currentStrategy, false);
-  assert.deepEqual(index.strategies, []);
+  assert.equal("currentStrategy" in index, false);
+  assert.equal("strategies" in index, false);
   assert.equal((await readRecord(root, {id, part:"strategy"})).ok, false);
   const review = unzipFiles((await packGame(dir, true)).zip);
   assert.deepEqual(review.map(file => file.name), ["session.json"]);
   const publicSession = JSON.parse(review[0]!.data.toString());
   assert.equal(publicSession.review_only, true);
   assert.equal(publicSession.record_mode, undefined);
+  assert.equal(publicSession.review_format,2);
+  assert.equal("turn_records" in publicSession,false);
+  const destination = path.join(root,"review");
+  assert.ok((await unpackGame(destination,zipFiles(review),null)).ok);
+  const index2 = await readRecord(destination,{id},true);
+  assert.equal(index2.review_only,true);
+  await assert.rejects(packGame(path.join(destination,id)), /复盘包/);
+  for (const patch of [{review_format:undefined},{turn_records:2},{record_mode:"generic"},{review_only:false}]) {
+    const malformed = zipFiles([{name:"session.json",data:Buffer.from(JSON.stringify({...publicSession,id:"other",...patch}))}]);
+    assert.equal((await unpackGame(destination,malformed,null)).ok,false);
+  }
 });

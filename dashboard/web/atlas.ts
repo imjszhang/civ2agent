@@ -2,13 +2,12 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import type { GameView } from "../src/types";
 import { boardRow, changes, emptyGame, position, uniqueNamed, type Book, type Point, type Row } from "./model";
-import { loadBook, loadFrame, loadStrategy, message } from "./api";
+import { loadBook, loadFrame, message } from "./api";
 import { useLive } from "./live";
-import { plannedSites, parseStrategy, strategyTurn } from "./strategy";
-import { demoBook, demoFrame, demoStrategy } from "./demo";
+import { demoBook, demoFrame } from "./demo";
 
-export type Page = "map" | "games" | "assets" | "rules" | "lab";
-export type Panel = "journal" | "cities" | "tile" | "goals" | "checks" | "run" | "source" | "recap";
+export type Page = "map" | "games" | "assets" | "lab";
+export type Panel = "journal" | "cities" | "tile" | "run" | "recap";
 export type Mode = "demo" | "live" | "record";
 export type Source = { mode: Mode; id: string };
 
@@ -24,7 +23,6 @@ export function lastSeen(id: string) {
 
 export const useAtlas = defineStore("atlas", () => {
   const live = useLive();
-  const ruleDrafts = new Map<string, { base: string; text: string }>();
   const page = ref<Page>("map"),
     panel = ref<Panel>("journal"),
     source = ref<Source>({ mode: "live", id: "" });
@@ -43,8 +41,7 @@ export const useAtlas = defineStore("atlas", () => {
     chosen = ref<Point>(),
     target = ref<Point>();
   const notice = ref(""),
-    film = ref(false),
-    ruleSource = ref<Source>(source.value);
+    film = ref(false);
   const demo = computed(() => source.value.mode === "demo");
   const atLive = computed(() => source.value.mode === "live");
   const now = computed(() =>
@@ -72,11 +69,10 @@ export const useAtlas = defineStore("atlas", () => {
     if (pinned.value != null && pinned.value < t) return pinned.value;
     const frames = book.value?.frames || [];
     const earlier = frames.filter((n) => n < t);
-    // Old games keep only sparse maps. Default to the preceding full keyframe.
-    return earlier.filter((n) => n % 10 === 0).at(-1) ?? earlier.at(-1) ?? rows.value[index.value - 1]?.turn;
+    return earlier.at(-1) ?? rows.value[index.value - 1]?.turn;
   });
 
-  type Chapter = { board?: GameView; text: string; turn: number; warning?: string };
+  type Chapter = { board?: GameView; turn: number; warning?: string };
   const main = shallowRef<Chapter>(),
     base = shallowRef<Chapter>();
   const shown = computed(() => (comparing.value ? previous.value : turn.value));
@@ -97,20 +93,11 @@ export const useAtlas = defineStore("atlas", () => {
       : rows.value.find((r) => r.turn === previous.value)
   );
   const deltas = computed(() => changes(comparing.value ? undefined : baseRow.value, row.value));
-  const strategy = computed(() =>
-    parseStrategy(chapter.value?.turn === shown.value ? (chapter.value?.text ?? "") : "")
-  );
-  const priorStrategy = computed(() =>
-    parseStrategy(base.value?.turn === previous.value ? base.value?.text || "" : "")
-  );
-  const markers = computed(() =>
-    board.value.turn === shown.value ? plannedSites(strategy.value, board.value) : []
-  );
   const featured = computed(() => {
     const boardNow = board.value;
     if (chosen.value) return chosen.value;
     const fresh = deltas.value.find((c) => c.kind === "cityAdded");
-    return position(uniqueNamed(boardNow.cities, fresh?.city)) ?? markers.value[0];
+    return position(uniqueNamed(boardNow.cities, fresh?.city));
   });
   const recap = computed(() => {
     if (beforeVisit.value == null || latest.value == null || latest.value <= beforeVisit.value) return [];
@@ -156,7 +143,7 @@ export const useAtlas = defineStore("atlas", () => {
   function selectPanel(next: Panel) {
     panel.value = next;
     focus.value = false;
-    if (next !== "tile" && next !== "goals") chosen.value = undefined;
+    if (next !== "tile") chosen.value = undefined;
   }
   function locate(point: Partial<Point>, move = true, detail = true) {
     const p = position(point);
@@ -187,29 +174,12 @@ export const useAtlas = defineStore("atlas", () => {
     panel.value = "journal";
     if (t != null && latest.value === t && !history.value && !document.hidden) remember();
   }
-  function comparePlan(t?: number) {
-    if (t == null || latest.value == null || t >= latest.value) return;
-    pinned.value = t;
-    go();
-    selectPanel("goals");
-  }
   function navigate(next: Page) {
     if (!document.hidden) remember();
     page.value = next;
     controls.value = focus.value = film.value = comparing.value = false;
     if (next === "assets" || next === "games" || next === "lab") void live.refreshGames();
   }
-  function rules(s?: Source) {
-    ruleSource.value =
-      s ||
-      (page.value === "map" && (demo.value || history.value)
-        ? { mode: demo.value ? "demo" : "record", id: source.value.id }
-        : live.session
-          ? { mode: "live", id: live.session.id }
-          : source.value);
-    navigate("rules");
-  }
-
   let ticket = 0,
     fetchTicket = 0;
   const frameCache = new Map<number, Promise<GameView>>();
@@ -250,9 +220,9 @@ export const useAtlas = defineStore("atlas", () => {
     void open("live", live.session?.id);
   }
   async function chapterAt(t: number, liveNow = false): Promise<Chapter> {
-    if (demo.value) return { turn: t, board: demoFrame(t), text: demoStrategy(t) };
+    if (demo.value) return { turn: t, board: demoFrame(t) };
     const b = book.value;
-    if (!b) return { turn: t, text: "" };
+    if (!b) return { turn: t };
     const frame = b.frames.filter((n) => n <= t).at(-1);
     let pendingFrame: Promise<GameView> | undefined;
     if (!liveNow && frame != null) {
@@ -264,19 +234,12 @@ export const useAtlas = defineStore("atlas", () => {
       }
     }
     let warning = "";
-    const [board, raw] = await Promise.all([
-      pendingFrame?.catch((e) => {
+    const board = await pendingFrame?.catch((e) => {
         if (frame != null && frameCache.get(frame) === pendingFrame) frameCache.delete(frame);
         warning = message(e);
         return undefined;
-      }),
-      loadStrategy(b, t).catch((e) => {
-        warning = message(e);
-        return "";
-      }),
-    ]);
-    const text = liveNow && b.current && strategyTurn(b.current) === t ? b.current : raw;
-    return { turn: t, board, text, warning };
+    });
+    return { turn: t, board, warning };
   }
   watch([book, turn, previous, current, scrubbing], async () => {
     const stamp = ++fetchTicket;
@@ -344,8 +307,6 @@ export const useAtlas = defineStore("atlas", () => {
     page,
     panel,
     source,
-    ruleSource,
-    ruleDrafts,
     history,
     atLive,
     demo,
@@ -358,15 +319,12 @@ export const useAtlas = defineStore("atlas", () => {
     pinned,
     chapter,
     comparison,
-    strategy,
-    priorStrategy,
     board,
     current,
     shown,
     row,
     baseRow,
     deltas,
-    markers,
     featured,
     pending,
     loading,
@@ -383,14 +341,12 @@ export const useAtlas = defineStore("atlas", () => {
     target,
     film,
     navigate,
-    rules,
     locate,
     selectPanel,
     refresh,
     open,
     watchLive,
     go,
-    comparePlan,
     toast,
     leave,
     visibility,

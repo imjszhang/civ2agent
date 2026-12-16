@@ -11,7 +11,7 @@ function simulated(t) {
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const tasks = new Map(), calls = [], tokens = new Set();
   let current, segmentCount = 0, archiveNumber = 0;
-  const config = {dir,name:'A',op:'new',target:6,budget:2,changeAt:3,
+  const config = {dir,recordMode:'generic',name:'A',op:'new',target:6,budget:2,changeAt:3,
     stateDigest:({turn,city})=>digest(JSON.stringify({turn,city})),
     verifyPrivate(task) {
       assert.equal(task.recordMode,'managed');
@@ -52,17 +52,16 @@ function simulated(t) {
       if (op==='revoke') { r.granted = false; r.held = false; current = undefined; }
       return {...r};
     },
-    async sync({id,title,marker,planTurn,phase}) {
+    async sync({id,title,phase}) {
       const r = tasks.get(title);
       if (phase===config.fault) throw Error('private data');
       return {id,status:r.status,version:'v'+ ++archiveNumber,turn:r.turn,latest_save:r.latest_save,
-        created:r.created,instance_id:r.instance_id,notes_verified:marker===r.marker,
-        strategy_sha256:planTurn ? digest('plan'+planTurn) : null,
+        created:r.created,instance_id:r.instance_id,
         outcome:r.outcome,
         pause_state_sha256:config.stateDigest(r),
         pause:r.status==='paused' ? {save:r.latest_save,turn:r.turn,instance_id:r.instance_id,
           seq:r.seq,hash:r.seq?digest(String(r.seq)):''} : null,
-        record_mode:r.record_mode,decisions:{format:r.record_mode?'v2':'v1',seq:r.seq,hash:r.seq?digest(String(r.seq)):'',pending:0}};
+        record_mode:r.record_mode,executions:{format:'v2',seq:r.seq,hash:r.seq?digest(String(r.seq)):'',pending:0}};
     },
     async execute(input) {
       const {token,task,segment:s,onSession,onTool} = input;
@@ -77,7 +76,7 @@ function simulated(t) {
         onTool(name,'completed',{ok:true,...fields});
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,turn_records:1,execution_records:2,record_mode:s.recordMode});
+      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});
@@ -100,40 +99,27 @@ function simulated(t) {
         dialog:null,state:{game_pid:r.game_pid,player_view:1}});
       if (s.mode!=='new') {
         await emit('game_status',{active:true,game:{running:true,in_game:true},session:{...identity(),status:'active'}});
-        if(!s.recordMode) await emit('get_context',{compact:true,...identity(),status:'active',notes:r.marker});
-        if(!s.recordMode) await emit('read_record',{notes:r.marker,truncated:false});
-        if (task.planTurn) await emit('read_record',{strategy:'plan'+task.planTurn,truncated:false});
         await emit('dialog',{in_game:true,dialog:null,city_window:null,tax_window:null});
       }
       await state();
-      const plan = async () => {
-        if (s.recordMode) return;
-        const id = rid();
-        await emit('write_strategy',{request_id:id,plan_id:id,turn:r.turn,record_seq:++r.seq,steps_count:1});
-        return id;
-      };
       while (r.turn<s.limit && !r.stopping) {
-        const plan_id = await plan();
         if (r.stopping) break;
         const request_id=rid();
         if(input.register && !config.skipRegister)
           await input.register({...identity(),action:'end-turn',parameters:{},action_request_id:request_id});
         r.turn++;
-        await emit('end-turn',{plan_id,step:1,turn_before:r.turn-1,turn_after:r.turn,request_id,
+        await emit('end-turn',{turn_before:r.turn-1,turn_after:r.turn,request_id,
           dispatched:true,turn_advanced:true,record_seq:++r.seq,checkpoint:save()});
         await state();
         if (config.afterTurn) await config.afterTurn(input);
       }
       if (s.finish==='change' && !r.stopping) {
-        const plan_id = await plan();
         r.city = 'warrior';
-        await emit('produce',{plan_id,step:1,turn_before:r.turn,turn_after:r.turn,request_id:rid(),dispatched:true,
+        await emit('produce',{turn_before:r.turn,turn_after:r.turn,request_id:rid(),dispatched:true,
           record_seq:++r.seq,action_applied:true});
         await state();
       }
       if (r.stopping) await emit('read_game',{stopping:true,rotating:r.rotating});
-      r.marker = s.marker;
-      if(!s.recordMode) await emit('write_notes',{request_id:rid()});
       if(s.recordMode==='managed' && !config.skipHead) s.privateHead={seq:i,hash:digest(s.runId)};
       const close = r.stopping ? !r.rotating : s.finish!=='handoff';
       const idle = {running:!close,connected:!close,inGame:!close,busy:false,holder:null,source:null,recovery_required:false};
@@ -297,7 +283,6 @@ for (const complete of [false,true]) test('first-turn crash, verified initial bo
   tasks.get(first.task_id).held = false;
   if (complete) {
     const found = await runTask({...config,op:'reconcile'});
-    assert.equal(found.bootstrap,true);
     assert.equal(found.status,'active');
     assert.equal(calls.filter(op=>op==='grant').length,1);
   } else await assert.rejects(runTask({...config,op:'reconcile'}),/missing_observation/);
@@ -346,7 +331,7 @@ test('a command without its completion never qualifies as a verified pause',asyn
   const {config} = simulated(t);
   const execute = config.execute;
   config.execute = async input=>execute({...input,onTool(name,phase,value) {
-    if (name==='write_strategy' && phase==='completed') return;
+    if (name==='end-turn' && phase==='completed') return;
     input.onTool(name,phase,value);
   }});
   const task = await runTask(config);
@@ -355,7 +340,7 @@ test('a command without its completion never qualifies as a verified pause',asyn
   assert.equal(task.segments.length,1);
 });
 
-test('a pause archive must match the decision head as well as the turn',async t=>{
+test('a pause archive must match the execution head as well as the turn',async t=>{
   const {config} = simulated(t);
   const sync = config.sync;
   config.sync = async args=>{
@@ -602,4 +587,37 @@ test('a final pause with bad private evidence stays unverified, generic requires
   const generic=await runTask({...config,name:'B',recordMode:'generic',verifyPrivate:undefined});
   assert.equal(generic.status,'paused');
   assert.equal(calls.filter(c=>c==='register').length,1);
+});
+
+test('mode is mandatory, no registration or task is created for a missing mode',async t=>{
+  const {config,calls}=simulated(t);
+  for (const mode of [null,undefined,'legacy','']) {
+    await assert.rejects(runTask({...config,recordMode:mode}),/invalid_record_mode/);
+    assert.deepEqual(calls,[]);
+  }
+});
+
+test('a supervisor may yield on a verified live handoff without restarting the game',async t=>{
+  const {config,calls}=simulated(t);
+  const a=await runTask({...config,yieldOnHandoff:true});
+  assert.equal(a.status,'active');
+  assert.equal(a.segments.length,1);
+  assert.equal(a.segments[0].status,'verified');
+  assert.equal(calls.at(-1),'revoke');
+  const b=await runTask({...config,op:'resume'});
+  assert.equal(b.status,'paused');
+  assert.equal(b.instance_id,a.instance_id);
+  assert.notEqual(b.invocation,a.invocation);
+});
+
+test('mixed manifests and mixed server versions stop the task',async t=>{
+  for(const fault of ['manifest','role']){
+    const {config}=simulated(t);
+    const {sync,execute}=config;
+    if(fault==='manifest')config.sync=async a=>({...await sync(a),decisions:{}});
+    else config.execute=i=>execute({...i,onTool:(n,p,v)=>i.onTool(n,p,n==='server_info' && v?{...v,turn_records:1}:v)});
+    const result=await runTask(config);
+    assert.equal(result.status,'recovery_required');
+    assert.equal(result.reason,fault==='manifest'?'sync_failed':'invalid_player_scope');
+  }
 });

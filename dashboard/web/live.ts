@@ -1,7 +1,7 @@
 import { computed, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
-import type { GameView, GatewayView, SessionView, RunView, Snapshot, TokenCount, Piece } from "../src/types";
-import { retainActions, retainCommands, retainThoughts } from "../src/retain";
+import type { GameView, GatewayView, SessionView, CommandView, Snapshot } from "../src/types";
+import { retainCommands } from "../src/retain";
 import { api, message } from "./api";
 import { emptyGame, type Game } from "./model";
 
@@ -30,16 +30,13 @@ function requestId() {
 }
 
 const REQUEST_KEY = "atlas.pending.request";
-type Choice = { name: string; title: string };
 export const useLive = defineStore("live", () => {
   const connected = ref(false),
     ready = ref(false),
     holding = ref(false),
     pending = ref(false);
   const game = shallowRef<GameView>(emptyGame());
-  const session = ref<SessionView>(null),
-    run = ref<RunView | null>(null),
-    earlier = ref<TokenCount | null>(null);
+  const session = ref<SessionView>(null);
   const gateway = ref<GatewayView>({
     lan: false,
     command: null,
@@ -51,14 +48,10 @@ export const useLive = defineStore("live", () => {
     holder: null,
     since: null,
   });
-  const prompt = ref(""),
-    thoughts = ref<Snapshot["thoughts"]>([]),
-    actions = ref<Snapshot["actions"]>([]),
-    commands = ref<Snapshot["commands"]>([]);
+  const commands = ref<Snapshot["commands"]>([]);
   const revision = ref(0),
     games = ref<Game[]>([]),
-    gamesError = ref(""),
-    rules = ref<Choice[]>([{ name: "basic", title: "基本" }]);
+    gamesError = ref("");
   const busy = computed(() => Boolean(gateway.value.command || pending.value));
   const present = computed(() => Boolean(session.value || game.value.inGame || game.value.dialog));
   const owner = computed(() => {
@@ -150,39 +143,6 @@ export const useLive = defineStore("live", () => {
       pending.value = false;
     }
   }
-  function reset(all: boolean) {
-    run.value = null;
-    prompt.value = "";
-    thoughts.value = [];
-    actions.value = [];
-    if (all) {
-      commands.value = [];
-      earlier.value = null;
-    }
-  }
-  function push(piece: Piece) {
-    switch (piece.event) {
-      case "action":
-        actions.value.push(piece.data);
-        retainActions(actions.value);
-        break;
-      case "command":
-        commands.value.push(piece.data);
-        retainCommands(commands.value);
-        break;
-      case "prompt":
-        prompt.value ||= piece.data.text;
-        break;
-      case "thought": {
-        const last = thoughts.value.at(-1);
-        if (piece.data.done) {
-          if (last) last.done = true;
-        } else if (last && !last.done) last.text += piece.data.text;
-        else thoughts.value.push(piece.data);
-        retainThoughts(thoughts.value);
-      }
-    }
-  }
   function connect() {
     const stream = new EventSource("/events");
     stream.onerror = () => {
@@ -196,11 +156,6 @@ export const useLive = defineStore("live", () => {
       game.value = s.game;
       session.value = s.session;
       gateway.value = s.gateway;
-      run.value = s.run;
-      earlier.value = s.earlier;
-      prompt.value = s.prompt;
-      thoughts.value = s.thoughts;
-      actions.value = s.actions;
       commands.value = s.commands;
       const reconnecting = ready.value;
       connected.value = ready.value = true;
@@ -224,23 +179,14 @@ export const useLive = defineStore("live", () => {
         if (data.source === "page") void checkLease();
       }
     });
-    listen<RunView>("run", (data) => {
-      run.value = data;
+    listen("reset", () => { commands.value = []; });
+    listen<CommandView>("command", (command) => {
+      commands.value.push(command);
+      retainCommands(commands.value);
     });
-    listen<TokenCount | null>("earlier", (data) => {
-      earlier.value = data;
-    });
-    listen<{ scope: string }>("reset", (data) => reset(data.scope === "session"));
     listen<{ id: string }>("revision", (data) => {
       if (session.value?.id === data.id) revision.value++;
     });
-    for (const event of ["action", "command", "thought", "prompt"])
-      listen(event, (data) => push({ event, data } as Piece));
-    void api<{ rules: Choice[] }>("/rules")
-      .then((v) => {
-        if (v.rules?.length) rules.value = v.rules;
-      })
-      .catch(() => {});
     return () => stream.close();
   }
   return {
@@ -255,15 +201,9 @@ export const useLive = defineStore("live", () => {
     holding,
     pending,
     game,
-    run,
-    earlier,
-    thoughts,
-    actions,
     commands,
-    prompt,
     games,
     gamesError,
-    rules,
     checkLease,
     play,
     readReceipt,

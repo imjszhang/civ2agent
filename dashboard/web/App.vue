@@ -5,7 +5,6 @@ import { useLive } from "./live";
 import Icon from "./Icon.vue";
 import Watch from "./Watch.vue";
 import Library from "./Library.vue";
-import Rules from "./Rules.vue";
 import Assets from "./Assets.vue";
 import Lab from "./Lab.vue";
 import Controls from "./Controls.vue";
@@ -16,12 +15,8 @@ const nav = [
   { key: "map", text: "观战", icon: "map", click: a.watchLive },
   { key: "games", text: "复盘", icon: "history", click: () => a.navigate("games") },
   { key: "assets", text: "资料库", icon: "scroll", click: () => a.navigate("assets") },
-  { key: "rules", text: "法则", icon: "book", click: () => a.rules() },
   { key: "lab", text: "对局比较", icon: "trend", click: () => a.navigate("lab") },
 ] as const;
-const visibleNav = computed(() =>
-  live.session?.turn_records === 2 || a.book?.index.turn_records === 2 ? nav.filter(item => item.key !== "rules") : nav
-);
 const active = computed(() => (a.page === "map" && a.history ? "games" : a.page));
 const sample = computed(() => a.page === "map" && a.demo);
 const waiting = computed(() => a.atLive && !a.history && !live.present);
@@ -81,7 +76,7 @@ onBeforeUnmount(() => {
     <div class="brand"><Icon name="temple" :size="31" /><span>civ2agent</span></div>
     <nav aria-label="主导航">
       <button
-        v-for="item in visibleNav"
+        v-for="item in nav"
         :key="item.key"
         :aria-current="active === item.key ? 'page' : undefined"
         @click="item.click()"
@@ -116,7 +111,6 @@ onBeforeUnmount(() => {
   <main>
     <Watch v-if="a.page === 'map'" />
     <Library v-else-if="a.page === 'games'" />
-    <Rules v-else-if="a.page === 'rules'" />
     <Assets v-else-if="a.page === 'assets'" />
     <Lab v-else />
   </main>

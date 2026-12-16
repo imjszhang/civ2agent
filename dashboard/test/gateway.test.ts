@@ -251,36 +251,31 @@ test("play tools omit saves, loads, quits and launch commands", () => {
   assert.match(toolDescription(respond), /后台应答，不接管系统鼠标/);
 });
 
-test("turn plans are typed, scoped to actions and never sent to the DLL or public receipts", async () => {
+test("actions publish no plan fields, and only scoped operation metadata reaches the host", async () => {
   const tools = mcpTools(fixture);
-  const plan = shapeFrom(tools.find(t => t.name === "write_strategy")!.input_schema);
-  assert.deepEqual(plan.steps.parse(["建城", "结束回合"]), ["建城", "结束回合"]);
-  assert.deepEqual(plan.cancelled.parse([1]), [1]);
-  assert.throws(() => plan.skipped.parse(["1"]));
-  assert.ok(inputShape(fixture[0]).plan_id);
-  assert.equal(tools.find(t => t.name === "events")!.input_schema.properties.decision, undefined);
-  const args = { id:"match", lease:"private", request_id:"r1", turn:1, instance_id:"i1",
-    plan_id:"p1", step:1, decision:"explore", unit:1, x:2, y:2 };
+  for (const tool of tools) {
+    for (const key of ["plan_id", "step", "decision", "guide", "rule"])
+      assert.equal(key in tool.input_schema.properties, false);
+  }
+  const args = { id:"match", lease:"private", request_id:"r1", turn:1, instance_id:"i1", unit:1, x:2, y:2 };
   assert.deepEqual(JSON.parse(callArgs("move", args, 10).at(-1)!), {unit:1, x:2, y:2});
-  const env = sessionEnv(".", args.lease, args, "mcp");
-  assert.deepEqual(JSON.parse(env.CIV2_DECISION!), {plan_id:"p1", step:1, decision:"explore"});
-  assert.equal(sessionEnv(".", args.lease, args, "page").CIV2_DECISION, undefined);
+  for (const source of ["mcp","page"] as const)
+    assert.equal(sessionEnv(".", args.lease, args, source).CIV2_DECISION, undefined);
   assert.equal(sessionEnv(".").CIV2_ACTION_SOURCE, undefined);
   const gate = new Gate(60_000);
   const lease = String(gate.claim("A", "mcp").lease);
   const send = async () => ({ok:true, record_seq:3, checkpoint:{turn:2, verified:true}});
   const result = await runMutation(gate,"move",lease,"mcp",send,undefined,"r1",args);
   assert.equal(result.record_seq, 3);
-  assert.equal(JSON.stringify(gate.writeStatus()).includes("explore"), false);
-  assert.equal(gate.begin("move",lease,"mcp","r1",{...args, step:2}).error, "request_conflict");
+  assert.equal(JSON.stringify(gate.writeStatus()).includes("private"), false);
+  assert.equal(gate.begin("move",lease,"mcp","r1",{...args, x:3}).error, "request_conflict");
 });
 
 test("the MCP catalog documents every registered tool and hides the session commands", () => {
   const tools = mcpTools(fixture);
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names.slice(0, 26), [
-    "server_info", "lifecycle_control", "get_context", "list_guides", "read_guide", "list_rules", "read_rule",
-    "list_presets", "read_preset", "write_notes", "write_strategy", "list_saves", "import_save",
+  assert.deepEqual(names.slice(0, 19), [
+    "server_info", "lifecycle_control", "list_presets", "read_preset", "list_saves", "import_save",
     "claim", "release", "recover_exited", "list_games", "game_status", "read_game", "recover_game", "read_record",
     "pack_game", "start_game", "resume_game", "checkpoint", "close_game",
   ]);
@@ -399,7 +394,10 @@ test("MCP drives the match through leased session and play commands, while reads
   const dir = await mkdtemp(path.join(tmpdir(), "civ2-mcp-play-"));
   const script = path.join(dir, "fake.mjs");
   await mkdir(path.join(dir, "match"));
-  await writeFile(path.join(dir, "match", "session.json"), "{}");
+  await writeFile(path.join(dir, "match", "session.json"),
+    JSON.stringify({id:"match",status:"paused",lifecycle:1,turn_records:2,record_mode:"generic"}));
+  await mkdir(path.join(dir,"match","executions"));
+  await writeFile(path.join(dir,"match","executions","head.json"), JSON.stringify({seq:0,hash:""}));
   await writeFile(script, `const args = process.argv.slice(2);
 console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.stringify(fixture)} }
   : { ok: true, args, received: process.env.CIV2AGENT_LEASE }));
@@ -420,14 +418,18 @@ console.log(JSON.stringify(args[0] === "tools" ? { ok: true, tools: ${JSON.strin
     assert.equal(download.status, 200);
     assert.equal(download.headers.get("etag"), headers["If-Match"]);
     assert.equal(createHash("sha256").update(Buffer.from(await download.arrayBuffer())).digest("hex"), pack.sha256);
-    await writeFile(path.join(dir, "match", "brief.md"), "changed");
+    await writeFile(path.join(dir, "match", "log.jsonl"), "changed");
     assert.equal((await fetch(url, { headers })).status, 412);
     assert.notEqual((await call("pack_game", { id: "match" })).sha256, pack.sha256);
     const { lease } = await call("claim", { client: "player" });
     assert.equal(typeof lease, "string");
     const spec = { tribe: "罗马" };
-    const start = await call("start_game", { lease, spec, request_id: "start" });
-    assert.deepEqual(start.args, ["new", "--spec", JSON.stringify(spec)]);
+    for (const patch of [{record_mode:undefined},{record_mode:"managed"},{guide:"test"},{request:"old"}]) {
+      const bad = await client.callTool({name:"start_game", arguments:{lease,spec,record_mode:"generic",request_id:"start",...patch}});
+      assert.equal(bad.isError, true);
+    }
+    const start = await call("start_game", { lease, spec, record_mode:"generic", request_id: "start" });
+    assert.deepEqual(start.args, ["new", "--spec", JSON.stringify(spec), "--record-mode", "generic"]);
     assert.equal(start.received, lease);
     assert.equal((await call("status", {})).received, undefined);
     const move = await call("move", { ...context, lease, unit: 2, x: 4, y: 6, request_id: "step-2" });
@@ -454,11 +456,6 @@ test("a lost reply can be checked from a new MCP transport, and timeouts require
   const script = path.join(dir, "fake.mjs");
   const mode = path.join(dir, "mode");
   await writeFile(mode, "live");
-  await writeFile(path.join(dir, "civ2library.py"), `let text = "";
-process.stdin.on("data", chunk => { text += chunk; });
-process.stdin.on("end", () => console.log(JSON.stringify({ ok: true, input: JSON.parse(text),
-  brief: "goal", guide: "guide", rule: "rule", notes: "note", strategy: "plan" })));
-`);
   await writeFile(script, `import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const mode = readFileSync(${JSON.stringify(mode)}, "utf8");
@@ -495,19 +492,14 @@ console.log(JSON.stringify(run()));
   try {
     await first.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
     const { lease } = await call("claim", { client: "player" }, first);
-    const full = await call("get_context", { id: "match" }, first);
-    assert.equal(full.guide, "guide");
-    assert.deepEqual(await call("get_context", { id: "match", compact: true }, first),
-      { ok: true, input: { id: "match" }, compact: true, notes: "note", strategy: "plan" });
-    const input = { id: "match", instance_id: context.instance_id, text: "secret" };
-    const write = { ...input, lease, request_id: "note-1" };
-    assert.deepEqual((await call("write_notes", write, first)).input, input);
+    const write = {...context, lease, request_id:"cp-1"};
+    assert.equal((await call("checkpoint", write, first)).ok,true);
     await first.close();
     await second.connect(new StreamableHTTPClientTransport(new URL("/mcp", dash.url)));
     assert.equal((await call("read_game", { request_id: "?" })).error, "usage");
     const move = { ...context, lease, unit: 2, x: 4, y: 6, request_id: "move-2" };
     assert.equal((await call("move", move)).error, "timeout");
-    const view = await call("read_game", { request_id: "note-1" });
+    const view = await call("read_game", { request_id: "cp-1" });
     assert.equal(view.requested_write.status, "completed");
     assert.equal(view.requested_write.ok, true);
     assert.equal(view.last_write.status, "unknown");
@@ -519,7 +511,7 @@ console.log(JSON.stringify(run()));
     assert.equal((await call("checkpoint", { ...context, lease, request_id: "cp" })).error, "recovery_required");
     const page = await play(dash.url, "", { op: "takeover", revision: view.revision });
     assert.equal(page.ok, true);
-    assert.equal((await call("write_notes", write)).error, "illegal");
+    assert.equal((await call("checkpoint", write)).error, "illegal");
     assert.equal((await call("recover_game", { lease, id: "match" })).error, "illegal");
     const cookie = "civ2agent_lease=" + page.lease;
     assert.equal((await play(dash.url, cookie, { op: "act", tool: "checkpoint" })).ok, false);
@@ -545,7 +537,7 @@ console.log(JSON.stringify(run()));
     assert.equal(JSON.stringify(result).includes("secret"), false);
     assert.equal((await call("move", { ...move, lease: next })).error, "duplicate_request");
     assert.equal((await call("checkpoint", { ...context, turn: 8, lease: next, request_id: "cp2" })).ok, true);
-    assert.equal((await call("write_notes", { ...write, lease: next })).error, "duplicate_request");
+    assert.equal((await call("checkpoint", { ...write, lease: next })).error, "duplicate_request");
     for (const command of ["checkpoint"]) {
       await writeFile(mode, "down");
       assert.equal((await call(command, { ...context, turn: 8, lease: next, request_id: command })).error, "timeout");
@@ -719,7 +711,7 @@ test("the page cannot run or stop an agent even when it holds a lease", async ()
   }
 });
 
-test("GET /record reads a saved rule and refuses the command log", async () => {
+test("GET /record only exposes game data, and removed library endpoints stay closed", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ2-record-http-"));
   const script = path.join(dir, "fake.mjs");
   await writeFile(script, `const args = process.argv.slice(2);
@@ -727,14 +719,22 @@ if (args[0] === "tools") console.log(JSON.stringify({ ok: true, tools: [] }));
 else console.log(JSON.stringify({ ok: true }));
 `);
   const id = "kept";
-  await mkdir(path.join(dir, id, "agent"), { recursive: true });
-  await writeFile(path.join(dir, id, "session.json"), JSON.stringify({ id, title: "样例" }));
-  await writeFile(path.join(dir, id, "agent", "rule.md"), "法则正文");
+  await mkdir(path.join(dir,id,"executions"),{recursive:true});
+  await writeFile(path.join(dir,id,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
+  await writeFile(path.join(dir, id, "session.json"), JSON.stringify({ id, title: "样例", turn_records:2,lifecycle:1,record_mode:"managed" }));
   const dash = await startDashboard(options("127.0.0.1", "", script, dir));
   try {
-    const allowed = await fetch(`${dash.url}/record?id=${id}&part=rule`);
+    const allowed = await fetch(`${dash.url}/record?id=${id}&part=index`);
     assert.equal(allowed.status, 200);
-    assert.equal((await allowed.json()).rule, "法则正文");
+    assert.equal((await allowed.json()).title, "样例");
+    for(const part of ["rule","strategy","notes","brief","runs"]) {
+      assert.equal((await fetch(dash.url+"/record?id="+id+"&part="+part)).status,400);
+    }
+    for(const kind of ["rules","guides"]) {
+      const post = await fetch(dash.url+"/library",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({op:"list",kind})});
+      assert.equal(post.status,400);
+    }
     const refused = await fetch(`${dash.url}/record?id=${id}&part=log`);
     assert.equal(refused.status, 400);
   } finally {
@@ -766,7 +766,7 @@ test("a write from another page, a foreign Host without a token, and a non-JSON 
     const simple = await fetch(`${dash.url}/play`, { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ op: "release" }) });
     assert.equal(simple.status, 415);
     const rule = await fetch(`${dash.url}/rule`, { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" });
-    assert.equal(rule.status, 415);
+    assert.equal(rule.status, 404);
     const pack = await fetch(`${dash.url}/pack`, { method: "POST", headers: { "content-type": "text/plain" }, body: "PK" });
     assert.equal(pack.status, 415);
     assert.equal(await rawStatus(dash.url, "/tools", "rebound.example:4732"), 403);

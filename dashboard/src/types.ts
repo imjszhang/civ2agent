@@ -1,16 +1,4 @@
-/** Fields this page reads from a js-agent-runtime RuntimeEvent. */
-export type RuntimeEvent = {
-  schemaVersion: 1;
-  runId: string;
-  sequence: number;
-  time: string;
-  type: "started" | "message" | "tool" | "usage" | "raw" | "diagnostic" | "completed" | "failed" | "cancelled" | "timed_out";
-  data: unknown;
-};
-
 export type GameView = {
-  /** Historical frames lacking a verified player view have limited detail. */
-  visibility?: "legacy-limited";
   human?: number;
   id?: string | null;
   instance_id?: string | null;
@@ -133,8 +121,8 @@ export type DialogBrief = {
 };
 
 export type SessionView = {
-  turn_records?: number;
-  record_mode?: "managed" | "generic";
+  turn_records: 2;
+  record_mode: "managed" | "generic";
   instance_id?: string;
   game_pid?: number;
   id: string;
@@ -144,62 +132,12 @@ export type SessionView = {
   status: string;
 } | null;
 
-export type TokenCount = {
-  input: number;
-  output: number;
-  cached: number | null;
-  cacheWrite: number | null;
-  reasoning: number | null;
-  total: number;
-};
-
-export type RunView = {
-  runId: string;
-  status: "running" | "completed" | "failed" | "cancelled" | "timed_out";
-  adapter: string;
-  target: string;
-  /** Model the harness reported. Empty until an init or response event names one. */
-  model: string;
-  /** Model asked for in the run plan. May be a sentinel such as auto or configured. */
-  requestedModel: string;
-  /** Reasoning effort from the plan or a harness event. Empty means the harness did not set one. */
-  effort: string;
-  usage: TokenCount | null;
-};
-
-export type RunPatch = {
-  runId?: string;
-  status?: RunView["status"];
-  adapter?: string;
-  target?: string;
-  model?: string;
-  requestedModel?: string;
-  effort?: string;
-};
-
-export type ActionView = { kind: "tool" | "say"; text: string; time: string };
 export type CommandView = { time: string; command: string; ok: boolean; error: string; reason: string };
-export type ThoughtView = { text: string; done: boolean };
-
 export type GatewayView = import("./gate.js").GateView & { lan: boolean };
 
 export type Snapshot = {
   game: GameView;
   session: SessionView;
   gateway: GatewayView;
-  run: RunView | null;
-  /** Token totals from earlier segments of this session, excluding the open run. */
-  earlier: TokenCount | null;
-  prompt: string;
-  thoughts: ThoughtView[];
-  actions: ActionView[];
   commands: CommandView[];
 };
-
-export type Piece =
-  | { event: "thought"; data: { text: string; done: boolean } }
-  | { event: "action"; data: ActionView }
-  | { event: "prompt"; data: { text: string } }
-  | { event: "run"; data: RunPatch }
-  | { event: "usage"; data: TokenCount }
-  | { event: "command"; data: CommandView };

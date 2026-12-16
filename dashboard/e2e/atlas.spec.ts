@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { startDashboard, type RunningDashboard } from "../src/server";
-import { demoBook, demoFrame, demoStrategy } from "../web/demo";
+import { demoBook, demoFrame } from "../web/demo";
 import { zipFiles } from "../src/pack";
 
 let dir: string, gamesDir: string, dash: RunningDashboard, board: ReturnType<typeof snapshot> | undefined;
@@ -55,7 +55,8 @@ function snapshot(t: number) {
 async function fixture(live = false) {
   const folder = path.join(gamesDir, "test");
   await mkdir(path.join(folder, "snapshots"), { recursive: true });
-  await mkdir(path.join(folder, "agent", "strategy"), { recursive: true });
+  await mkdir(path.join(folder, "executions"));
+  await writeFile(path.join(folder,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
   await writeFile(
     path.join(folder, "session.json"),
     JSON.stringify({
@@ -64,36 +65,19 @@ async function fixture(live = false) {
       turn: 48,
       created: "2026-01-01",
       status: live ? "active" : "paused",
-      rule: "basic",
+      lifecycle:1,turn_records:2,record_mode:"generic",
       identity: { civ: "测试文明", leader: "玩家" },
     })
   );
   await writeFile(
     path.join(folder, "turns.jsonl"),
     demoBook()
-      .rows.map((r) => JSON.stringify(r))
+      .rows.map((r) => JSON.stringify({...r,player_view:1}))
       .join("\n") + "\n"
-  );
-  await writeFile(
-    path.join(folder, "runs.jsonl"),
-    JSON.stringify({
-      segment: 1,
-      model: "test-model",
-      target: "agent1",
-      turn_before: 10,
-      turn_after: 48,
-      status: "completed",
-      summary: "发展四城",
-      usage: { inputTokens: 1600, outputTokens: 300, totalTokens: 1900 },
-    }) + "\n"
   );
   await writeFile(path.join(folder, "snapshots", "T0010.json"), JSON.stringify(snapshot(10)));
   await writeFile(path.join(folder, "snapshots", "T0040.json"), JSON.stringify(snapshot(40)));
   await writeFile(path.join(folder, "snapshots", "T0048.json.gz"), gzipSync(JSON.stringify(snapshot(48))));
-  await writeFile(path.join(folder, "agent", "strategy", "T0040.md"), demoStrategy(40));
-  await writeFile(path.join(folder, "agent", "strategy.md"), demoStrategy(48));
-  await writeFile(path.join(folder, "agent", "notes.md"), "实地笔记");
-  await writeFile(path.join(folder, "agent", "rule.md"), "第一条法则");
   if (live) {
     board = snapshot(48);
     await writeFile(
@@ -105,7 +89,7 @@ async function fixture(live = false) {
 }
 
 // A private pipe and stub CLI isolate all game mutations. The page, gateway,
-// session list, rule editor, stored records and SSE are the production code.
+// session list, preset editor, stored records and SSE are the production code.
 test.beforeEach(async ({ page }, info) => {
   errors.length = 0;
   page.on("pageerror", (e) => errors.push(e.message));
@@ -196,11 +180,11 @@ test.afterEach(async ({ page }) => {
 
 test("tour, hold comparison, map hits, zoom, layers, focus and mobile sheet", async ({ page }) => {
   await page.goto(dash.url + "/#demo");
-  await expect(page.getByRole("heading", { name: "奥斯蒂亚建城" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "新增城市 奥斯蒂亚" })).toBeVisible();
   await page.keyboard.down("Space");
-  await expect(page.locator(".story h2")).toHaveText("沿河去东岸建城");
+  await expect(page.locator(".identity")).toContainText("第 40 回合");
   await page.keyboard.up("Space");
-  await expect(page.locator(".story h2")).toHaveText("奥斯蒂亚建城");
+  await expect(page.locator(".story h2")).toHaveText("新增城市 奥斯蒂亚");
   const box = (await page.locator(".map-canvas").boundingBox())!;
   await page.mouse.click(box.x + box.width * 0.6875, box.y + box.height * 0.5);
   await expect(page.locator(".pages h2")).toHaveText("奥斯蒂亚");
@@ -223,12 +207,8 @@ test("tour, hold comparison, map hits, zoom, layers, focus and mobile sheet", as
   await nav(page, "专注地图");
   await expect(page.locator(".journal")).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await nav(page, "决策手记");
-  await page.locator(".goal-card").click();
-  await expect(page.locator(".pages")).toContainText("长期目标");
-  await nav(page, "决策手记");
-  await page.locator(".audit").click();
-  await expect(page.locator(".pages")).toContainText("先看局面再下令");
+  await nav(page, "游戏纪事");
+  await expect(page.locator(".changes")).toContainText("局面变化");
   await page.setViewportSize({ width: 390, height: 844 });
   const grip = page.locator(".grip"),
     rect = (await grip.boundingBox())!;
@@ -250,14 +230,12 @@ test("unverified historical records never disclose hidden fields or substitute z
   await page.goto(dash.url);
   await nav(page, "复盘");
   await page.locator(".record-title").click();
-  await expect(page.locator(".nothing")).toContainText("旧版快照缺少可见性验证");
+  await expect(page.locator(".map-note")).toContainText("快照缺少玩家视角标记");
   await expect(page.locator(".science")).toContainText("进度未知");
   await expect(page.locator(".science i")).toHaveCount(0);
   await nav(page, "城市");
   await expect(page.locator(".pages")).not.toContainText("海港");
   await expect(page.locator(".pages")).toContainText("本回合的科技名称未核实");
-  await page.locator(".city-row").first().click();
-  await expect(page.locator(".pages")).toContainText("产出未核实");
   await expect(page.locator(".pages")).not.toContainText("谷仓、神殿");
   await expect(page.locator(".yields")).toHaveCount(0);
 });
@@ -283,27 +261,24 @@ test("verified records keep last-seen size without guessing a city name or owner
   await expect(page.locator(".pages")).not.toContainText("每回合产出");
 });
 
-test("legacy turns name the exact map source, archived rules are read only and packs import", async ({ page }) => {
+test("history names the exact map source and accepts explicit review-only packs", async ({ page }) => {
   await fixture();
   await page.goto(dash.url);
   await nav(page, "复盘");
   await page.locator(".record-title").click();
   await expect(page.locator(".identity")).toContainText("测试文明");
   await page.keyboard.press("ArrowLeft");
-  await expect(page.locator(".story h2")).toHaveText("沿河去东岸建城");
+  await expect(page.locator(".identity")).toContainText("第 40 回合");
   await page.keyboard.press("ArrowLeft");
   await expect(page.locator(".map-source")).toContainText("T10 快照");
   await expect(page.locator(".identity")).toContainText("第 30 回合");
-  await nav(page, "笔记");
-  await expect(page.locator(".pages pre")).toContainText("实地笔记");
-  await nav(page, "法则");
-  await expect(page.locator(".rule-text")).toHaveText("第一条法则");
-  await expect(page.locator("textarea")).toHaveCount(0);
+  await expect(btn(page, "法则")).toHaveCount(0);
+  await expect(btn(page, "笔记")).toHaveCount(0);
   await nav(page, "复盘");
   const zip = zipFiles([
     {
       name: "session.json",
-      data: Buffer.from(JSON.stringify({ id: "second", title: "第二局", status: "paused" })),
+      data: Buffer.from(JSON.stringify({ id: "second", title: "第二局", status: "paused", review_only:true, review_format:2 })),
     },
   ]);
   await page
@@ -311,8 +286,7 @@ test("legacy turns name the exact map source, archived rules are read only and p
     .setInputFiles({ name: "second.zip", mimeType: "application/zip", buffer: zip });
   await expect(page.locator(".record")).toHaveCount(2);
   await nav(page, "对局比较");
-  await expect(page.locator("tbody")).toContainText("test-model");
-  await expect(page.locator("tbody")).toContainText("1,900");
+  await expect(page.locator("tbody")).toContainText("沿海开拓");
   await expect(page.locator("tbody tr")).toHaveCount(2);
   const chart = page.getByRole("slider");
   await chart.click({ position: { x: 250, y: 95 } });
@@ -346,7 +320,7 @@ test("controls block old desktop input and use indices for equal list labels", a
   expect(await (await request.response())?.json()).toMatchObject({ ok: true });
 });
 
-test("live stream, recap, strategy edits, rule versions and leased commands", async ({ page }) => {
+test("live stream, recap, command stream and leased commands", async ({ page }) => {
   const folder = await fixture(true);
   await page.addInitScript(() => localStorage.setItem("atlas.turn.test", "40"));
   await page.goto(dash.url);
@@ -355,15 +329,15 @@ test("live stream, recap, strategy edits, rule versions and leased commands", as
   await expect(page.locator(".recap")).toContainText("8 回合");
   await page.locator(".recap").click();
   await expect(page.locator(".pages")).toContainText("新增城市 1 座");
-  await nav(page, "对照离开时的计划");
-  await expect(page.locator(".comparison").first()).toContainText("现有己方城市奥斯蒂亚");
-  await nav(page, "决策手记");
-  await page.locator(".recap").click();
   await nav(page, "标为已读");
   await expect(page.locator(".recap")).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.getItem("atlas.turn.test"))).toBe("48");
-  await writeFile(path.join(folder, "agent/strategy.md"), "# 第 48 回合 · 新的策略\n## 本回合做法\n更新计划");
-  await expect(page.locator(".story h2")).toHaveText("新的策略");
+  await appendFile(path.join(folder, "log.jsonl"), JSON.stringify({
+    time:"2026-12-01T08:00:00",command:"state",response:{ok:true},private:"hidden-content",
+  })+"\n");
+  await nav(page,"运行记录");
+  await expect(page.locator(".stream")).toContainText("state ✓");
+  await expect(page.locator(".stream")).not.toContainText("hidden-content");
   await nav(page, "操作台");
   await nav(page, "取得操作权");
   await expect(btn(page, "大学")).toBeDisabled();
@@ -389,35 +363,14 @@ test("live stream, recap, strategy edits, rule versions and leased commands", as
     .toEqual(["72", "108"]);
   await nav(page, "交回操作权");
   await nav(page, "关闭操作台");
-  await nav(page, "法则");
-  const editor = page.getByRole("textbox", { name: "法则全文" });
-  await expect(editor).toHaveValue("第一条法则");
-  await editor.fill("第二条法则");
-  await nav(page, "观战");
-  await nav(page, "法则");
-  await expect(editor).toHaveValue("第二条法则");
-  await nav(page, "保存修改");
-  await page.getByRole("button", { name: /第 1 版/ }).click();
-  await nav(page, "与最新版对比");
-  await expect(page.locator(".del")).toHaveText("第一条法则");
-  await expect(page.locator(".ins")).toHaveText("第二条法则");
-  await nav(page, "现在生效");
-  await editor.fill("本地草稿");
-  const other = await page.request.post(dash.url + "/rule", { data: { id: "test", text: "来自另一台设备" } });
-  expect(other.ok()).toBeTruthy();
-  await nav(page, "保存修改");
-  await expect(page.getByRole("alert")).toContainText("法则已被修改");
-  await nav(page, "重新载入");
-  await expect(page.locator(".del")).toHaveText("来自另一台设备");
-  await expect(page.locator(".ins")).toHaveText("本地草稿");
-  await nav(page, "放弃草稿");
-  await expect(editor).toHaveValue("来自另一台设备");
+  await expect(btn(page,"法则")).toHaveCount(0);
+  for(const endpoint of ["/rules","/rule"]) expect((await page.request.get(dash.url+endpoint)).status()).toBe(404);
 });
 
 test("a long game reuses unchanged pages and re-reads only the changed turns", async ({ page }) => {
   const folder = await fixture(true);
   const file = path.join(folder, "turns.jsonl");
-  const rows = Array.from({ length: 490 }, (_, i) => JSON.stringify({ turn: i + 1, gold: i }));
+  const rows = Array.from({ length: 490 }, (_, i) => JSON.stringify({ player_view:1, turn: i + 1, gold: i }));
   const save = () => writeFile(file, rows.join("\n") + "\n");
   await save();
   board!.turn = 491;
@@ -431,10 +384,11 @@ test("a long game reuses unchanged pages and re-reads only the changed turns", a
   await expect(page.getByRole("slider", { name: "选择回合" })).toHaveAttribute("max", "490");
   expect(offsets.slice(-3)).toEqual([0, 200, 400]);
   offsets.length = 0;
-  await writeFile(path.join(folder, "agent/strategy.md"), "# 第 491 回合 · 沿海扩张");
-  await expect(page.locator(".story h2")).toHaveText("沿海扩张");
+  const refreshed = page.waitForResponse(r=>r.url().includes("part=index"));
+  await writeFile(path.join(folder, "executions/head.json"), JSON.stringify({seq:0,hash:""}));
+  await refreshed;
   expect(offsets).toEqual([]);
-  rows[231] = JSON.stringify({ turn: 232, gold: 9090 });
+  rows[231] = JSON.stringify({ player_view:1, turn: 232, gold: 9090 });
   await save();
   await expect.poll(() => offsets).toEqual([200]);
   await page.getByRole("slider", { name: "选择回合" }).evaluate((input: HTMLInputElement) => {
@@ -471,30 +425,21 @@ test("closing a background tab keeps the last visible turn for a later visit", a
   await expect(page.locator(".pages h2")).toHaveText("奥斯蒂亚");
 });
 
-test("a live comparison refreshes turn and token totals without moving its cursor", async ({ page }) => {
+test("a live comparison refreshes turn and map totals without moving its cursor", async ({ page }) => {
   const folder = await fixture(true);
   await page.goto(dash.url);
   await expect(page.locator(".watermark")).toContainText("现场");
   await nav(page, "对局比较");
   const row = page.locator("tbody tr").first();
-  await expect(row).toContainText("1,900");
+  await expect(row.locator("td").nth(3)).toHaveText("3");
   const plot = page.getByRole("slider");
   await plot.click({ position: { x: 207, y: 97 } });
   const selected = await plot.getAttribute("aria-valuenow");
   await page.mouse.move(0, 0);
-  await appendFile(path.join(folder, "turns.jsonl"), JSON.stringify({ turn: 49, cities: [], gold: 65 }) + "\n");
-  await appendFile(
-    path.join(folder, "runs.jsonl"),
-    JSON.stringify({
-      segment: 2,
-      turn_before: 48,
-      turn_after: 49,
-      status: "completed",
-      usage: { inputTokens: 200, outputTokens: 30 },
-    }) + "\n"
-  );
-  await expect(row).toContainText("2,130");
-  await expect(row.locator("td").nth(4)).toHaveText("49");
+  await appendFile(path.join(folder, "turns.jsonl"), JSON.stringify({ player_view:1,turn: 49, cities: [], gold: 65 }) + "\n");
+  await writeFile(path.join(folder,"snapshots","T0049.json"),JSON.stringify({...snapshot(48),turn:49}));
+  await expect(row.locator("td").nth(3)).toHaveText("4");
+  await expect(row.locator("td").nth(2)).toHaveText("49");
   await expect(plot).toHaveAttribute("aria-valuenow", selected!);
 });
 
@@ -701,8 +646,6 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     await page.goto(dash.url);
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await fixture(true);
-    expect((await call("write_notes", { ...expected, request_id: randomUUID(), text: "交接记录", lease: first.lease })).ok).toBe(true);
-    expect((await call("write_strategy", { ...expected, request_id: randomUUID(), text: "# 第 48 回合 · 计划", lease: first.lease })).ok).toBe(true);
     await expect(page.locator(".watermark")).toContainText("现场");
     await nav(page, "操作台");
     await expect(btn(page, "贸易")).toBeDisabled();
@@ -732,7 +675,6 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
     const next = await call("claim", { client: "观察页" });
     expect(next.ok).toBe(true);
     expect(next.lease).not.toEqual(second.lease);
-    expect(await call("get_context", {id:"test"})).toMatchObject({notes:"交接记录", strategy:"# 第 48 回合 · 计划"});
     await expect(page.locator(".state")).toHaveText("MCP 客户端 · 观察页");
     await expect(btn(page, "贸易")).toBeDisabled();
     await expect(page.locator(".drawer")).toContainText("手动 · respond · 操作完成");
@@ -741,11 +683,11 @@ test("MCP controls play until explicit manual takeover, then must reclaim", asyn
   }
 });
 
-test("timeline dragging, touch comparison and pinned plan evidence stay on the selected turns", async ({
+test("timeline dragging, touch comparison and historical map changes stay on the selected turns", async ({
   page,
 }) => {
   await page.goto(dash.url + "/#demo");
-  await expect(page.locator(".story h2")).toHaveText("奥斯蒂亚建城");
+  await expect(page.locator(".story h2")).toHaveText("新增城市 奥斯蒂亚");
   const rail = (await page.locator(".rail").boundingBox())!;
   await page.mouse.move(rail.x + rail.width, rail.y + rail.height / 2);
   await page.mouse.down();
@@ -753,13 +695,7 @@ test("timeline dragging, touch comparison and pinned plan evidence stay on the s
   await page.mouse.up();
   await expect(page.locator(".identity")).toContainText("第 20 回合");
   await nav(page, "第 40 回合");
-  await nav(page, "对照 T48 的结果");
-  await expect(page.locator(".comparison").first()).toContainText("现有己方城市奥斯蒂亚");
-  await expect(page.locator(".comparison").nth(1)).toContainText("正在生产图书馆");
-  await expect(page.locator(".comparison").last()).toContainText("按可见道路推算");
-  await nav(page, "T40 策略原文");
-  await expect(page.locator(".pages pre")).toContainText("沿河去东岸建城");
-  await nav(page, "决策手记");
+  await expect(page.locator(".identity")).toContainText("第 40 回合");
   await nav(page, "第 30 回合");
   await page.setViewportSize({ width: 320, height: 568 });
   const compare = page.locator(".compare");
@@ -783,21 +719,20 @@ test("live observation follows successive games without mixing maps at the same 
   board = snapshot(48);
   await writeFile(active, JSON.stringify({ ...expected, dir: folder, since: "2026-04-01" }));
   await expect(page.locator(".watermark")).toContainText("现场");
-  await expect(page.locator(".story h2")).toHaveText("奥斯蒂亚建城");
+  await expect(page.locator(".story h2")).toHaveText("新增城市 奥斯蒂亚");
   board = undefined;
   await rm(active);
   await expect(page.locator(".standby")).toContainText("等待对局");
   const next = path.join(gamesDir, "next");
-  await mkdir(path.join(next, "agent"), { recursive: true });
+  await mkdir(path.join(next,"executions"),{recursive:true});
+  await writeFile(path.join(next,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
   await writeFile(
     path.join(next, "session.json"),
-    JSON.stringify({ id: "next", instance_id: "b".repeat(32), game_pid, status: "active", title: "第二局", turn: 48 })
+    JSON.stringify({ id:"next", lifecycle:1,turn_records:2,record_mode:"managed",instance_id:"b".repeat(32),game_pid, status: "active", title: "第二局", turn: 48 })
   );
-  await writeFile(path.join(next, "agent", "strategy.md"), "# 第 48 回合 · 在北岸建城\n本回合做法：沿海开拓");
   board = { ...snapshot(48), tiles: [{ x: 20, y: 38, t: 2, f: 2 }] };
   board.civ.name = "第二文明";
   await writeFile(active, JSON.stringify({ id: "next", instance_id: "b".repeat(32), dir: next, since: "2026-04-02" }));
-  await expect(page.locator(".story h2")).toHaveText("在北岸建城");
   await expect(page.locator(".identity")).toContainText("第二文明");
   await expect(page.locator(".watermark")).toContainText("1 格");
   board = undefined;
@@ -853,24 +788,29 @@ test("library snapshots edits, copies and round-trips a native save", async ({ p
   await nav(page, "资料库");
   const name = page.getByPlaceholder("小写英文、数字、短横线或下划线");
   const body = page.getByLabel("资料正文");
-  await name.fill("my-guide");
-  await body.fill("原攻略");
+  await name.fill("my-preset");
+  await body.fill(JSON.stringify({leader:"JS"}));
   await nav(page, "保存到资料库");
   await expect(page.getByRole("status")).toContainText("已保存");
-  await body.fill("新攻略");
+  await body.fill(JSON.stringify({leader:"Test"}));
   await nav(page, "保存到资料库");
   await nav(page, "载入版本 000001");
-  await expect(body).toHaveValue("原攻略");
-  await name.fill("guide-copy");
+  await expect(body).toHaveValue(JSON.stringify({leader:"JS"}));
+  await name.fill("preset-copy");
   await nav(page, "保存到资料库");
-  await expect(btn(page,"guide-copy")).toBeVisible();
+  await expect(btn(page,"preset-copy")).toBeVisible();
   await nav(page, "原生存档");
   await name.fill("imported");
-  await page.locator("input[type=file]").setInputFiles({name:"rome.SAV",mimeType:"application/octet-stream",buffer:Buffer.from("sav")});
+  const data = Buffer.alloc(32);
+  data.write("CIVILIZE\x00\x1a","binary");
+  data.writeUInt16LE(3,28);
+  await page.locator("input[type=file]").setInputFiles({name:"rome.SAV",mimeType:"application/octet-stream",buffer:data});
   await nav(page, "imported");
   const file = page.waitForEvent("download");
   await nav(page, "下载 import.SAV");
-  expect(await readFile(await (await file).path(), "utf8")).toBe("sav");
+  expect(await readFile(await (await file).path())).toEqual(data);
+  const session = JSON.parse(await readFile(path.join(gamesDir,"imported","session.json"),"utf8"));
+  expect(session).toMatchObject({imported:true,turn_records:2,record_mode:"generic",status:"paused"});
 });
 
 test("desktop consent is a local question, with no browser approval or takeover", async ({ page }) => {
@@ -936,19 +876,20 @@ else:
   await expect(btn(page, "结束回合")).toBeEnabled();
 });
 
-test("v2 live observation shows game facts and ignores stale private strategy files", async ({ page }) => {
+test("mixed history is unavailable to the page and the review exporter", async ({ page }) => {
   const folder = await fixture(true);
   const file = path.join(folder, "session.json");
   const session = JSON.parse(await readFile(file, "utf8"));
-  delete session.rule;
+  await mkdir(path.join(folder,"agent"));
+  await writeFile(path.join(folder,"agent","rule.md"),"第一条法则");
   await writeFile(file, JSON.stringify({ ...session, turn_records: 2, lifecycle: 1, record_mode: "managed" }));
   await page.goto(dash.url);
-  await expect(page.locator(".identity")).toContainText("测试文明");
-  await expect(btn(page, "游戏纪事")).toBeVisible();
-  await expect(page.locator(".story")).toContainText("游戏现场与回合变化");
+  await expect(page.locator(".standby")).toContainText("等待对局");
+  for(const endpoint of ["/record?id=test&part=index","/pack/test","/pack/test?mode=review"])
+    expect((await page.request.get(dash.url+endpoint)).status()).toBe(400);
   await expect(btn(page, "法则")).toHaveCount(0);
   await expect(btn(page, "笔记")).toHaveCount(0);
   await expect(page.locator(".audit")).toHaveCount(0);
-  await expect(page.locator(".provenance")).not.toContainText("策略原文");
+  await expect(page.locator("body")).not.toContainText("策略原文");
   await expect(page.locator("body")).not.toContainText("第一条法则");
 });

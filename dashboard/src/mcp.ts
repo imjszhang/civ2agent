@@ -1,4 +1,4 @@
-import { PlayerScope, playerTools, validatePlayerToken } from "./player.js";
+import { PlayerScope, playerTools } from "./player.js";
 import { PlayerLifecycle } from "./player-lifecycle.js";
 import { GAME_PROTOCOL } from "./game.js";
 import { library } from "./library.js";
@@ -161,7 +161,7 @@ function toolDoc(name: string, description: string, lease: boolean, properties: 
       properties.instance_id = { type: "string", description: "当前运行实例，来自 game_status.session 或开局回执" };
       if (!required.includes("id")) required.push("id");
       required.push("instance_id");
-      if (!["write_notes", "write_strategy", "recover_exited"].includes(name)) {
+      if (name !== "recover_exited") {
         properties.turn = { type: "integer", description: "预期现场回合" };
         required.push("turn");
       }
@@ -181,7 +181,7 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("lifecycle_control", "仅管理端。status 查看任务；grant 给新任务或已绑定的指定局授予一段新的玩家权限；stop 停止推进；revoke 注销本段。除 status 外均需新的 request_id。", false, {
       op: { type: "string", enum: ["status", "grant", "stop", "revoke", "register"] },
       task_id: { type: "string", description: "可信客户端持久保存的任务编号" },
-      record_mode: { type: "string", enum: ["managed", "generic"], description: "授权 v2 游戏时选择，不传为 v1。续玩时须与原模式一致。" },
+      record_mode: { type: "string", enum: ["managed", "generic"], description: "grant 时必须指定。续玩时须与原模式一致。" },
       action: { type: "string", description: "register 时传入获准派发的游戏工具名" },
       action_request_id: REQUEST_PROP,
       parameters: { type: "object", description: "动作的玩家视角参数，不含凭据、操作编号、局号、实例和回合" },
@@ -194,28 +194,14 @@ export function sessionTools(): McpToolDoc[] {
       turn_limit: { type: "integer", description: "从此回合起仅允许核对与收尾" },
       action_turn_limit: { type: "integer", description: "从此回合起不可结束回合" },
       rotate: { type: "boolean", description: "stop 时为 true 表示交接，不退出游戏" },
-      protect: { type: "boolean", description: "grant 时为 true 仅允许核实本局、保全笔记、暂停退出" },
+      protect: { type: "boolean", description: "grant 时为 true 仅允许核实本局、暂停退出" },
       generation: { type: "integer", description: "stop/revoke 时核对授权代次，拒绝迟到的旧段请求" },
     }, ["op", "task_id"]),
-    toolDoc("get_context", "读取对局目标、最近存盘状态、攻略、法则、策略与笔记。实时局面另读 state。", false,
-      { id: { type: "string" }, compact: { type: "boolean", description: "接续用精简版，省去 brief、guide、rule 长文，保留策略与笔记。" } }, ["id"]),
-    ...["guides", "rules", "presets"].flatMap(kind => [
-      toolDoc("list_" + kind, "列出资料库 " + kind, false, {}, []),
-      toolDoc("read_" + kind.slice(0, -1), "按名称读取 " + kind, false, { name: { type: "string" } }, ["name"]),
-    ]),
-    toolDoc("write_notes", "全文替换当前局的笔记。先核对 id。", true,
-      { id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP }, ["id", "text", "lease"]),
-    toolDoc("write_strategy", "写入本回合策略。新局请同时给 turn、steps，返回 plan_id。改策时提交完整新顺序，保留旧版本。", true, {
-      id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP,
-      turn: { type: "integer", description: "已核验的当前回合" },
-      steps: { type: "array", items: {type:"string"}, description: "按计划先后排列的非空步骤" },
-      reason: { type: "string", description: "简述本次目标依据或修改原因" },
-      skipped: { type: "array", items: {type:"integer"}, description: "本次跳过的上一版步骤编号，从 1 开始" },
-      cancelled: { type: "array", items: {type:"integer"}, description: "本次取消的上一版步骤编号，从 1 开始" },
-    }, ["id", "text", "lease"]),
+    toolDoc("list_presets", "列出开局预设", false, {}, []),
+    toolDoc("read_preset", "读取开局预设", false, {name:{type:"string"}}, ["name"]),
     toolDoc("list_saves", "列出原生存档。", false, { id: { type: "string" } }, ["id"]),
     toolDoc("import_save", "导入用户提供的 base64 SAV 为独立新局，不启动游戏。", true,
-      { id: { type: "string" }, data: { type: "string" }, lease: LEASE_PROP }, ["id", "data", "lease"]),
+      { id: { type: "string" }, data: { type: "string" }, record_mode: {type:"string", enum:["generic"]}, lease: LEASE_PROP }, ["id", "data", "record_mode", "lease"]),
     toolDoc("claim", "领取这台机器上的游戏租约。变更工具都要带返回的 lease。请使用唯一的 client 名字。续领须带原租约。别人持有时返回 busy。观察页手动接管后，请暂停操作，等对方交回后重新 claim 并核对局面。desktop_paused 时停止操作。desktop.phase 为 recheck 时，重新 claim 后先 recover_game。", false, {
       lease: LEASE_PROP,
       client: { type: "string", description: "调用方的唯一名称，最多 80 个字符，显示在观察页上" },
@@ -231,34 +217,31 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("recover_game", "持当前租约只读核对现场，检查 recovery_required 判断能否继续。核对结果再决定下一步，勿重放原命令。", true, {
       lease: LEASE_PROP, id: { type: "string", description: "预期当前局的 id，仅确认无活动局时用空字符串" },
       instance_id: { type: "string", description: "存在活动局时必填" },
-      resolve_request_id: { type: "string", description: "核对中断前的开局、续局、存盘、导入、策略或笔记，传原编号" },
+      resolve_request_id: { type: "string", description: "核对中断前的开局、续局、存盘或导入，传原编号" },
       turn: { type: "integer", description: "预期的现场回合" },
     }, ["lease", "id"]),
     toolDoc("read_record", "读取一局目录里的复盘材料，不连游戏，也不需要租约。part 默认 index。存档只列名字，不读 .SAV。log 是命令摘要，每次最多 100 行。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
       part: {
         type: "string",
-        enum: ["index", "turns", "notes", "strategy", "snapshot", "runs", "run", "log", "brief", "rule"],
-        description: "index 目录，turns 每回合一行，notes 笔记，strategy 策略，snapshot 快照，runs 各段总结，run 一段的 result.json，log 命令摘要，brief 要求，rule 法则",
+        enum: ["index", "turns", "snapshot", "log"],
+        description: "index 目录，turns 每回合一行，snapshot 快照，log 命令摘要",
       },
-      turn: { type: "integer", description: "strategy 或 snapshot 的回合。不给 turn 时 strategy 读当前 strategy.md" },
-      run: { type: "string", description: "runs 下的一段目录名" },
+      turn: { type: "integer", description: "快照的回合" },
       offset: { type: "integer", description: "turns 或 log 从第几行开始，从 0 计。不给则取末尾" },
       limit: { type: "integer", description: "turns 最多 200 行，log 最多 100 行" },
     }, ["id"]),
-    toolDoc("pack_game", "默认完整包含私人记录和存档。分享请用 review=true。返回下载路径，用同一令牌 GET。不含开局前备份的用户文件。不需要租约。", false, {
+    toolDoc("pack_game", "默认包含执行记录和存档。分享请用 review=true。返回下载路径，用同一令牌 GET。不含开局前备份的用户文件。不需要租约。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
       review: { type: "boolean", description: "只导出对局摘要、回合和快照" },
     }, ["id"]),
     toolDoc("start_game", "按 spec 建一局并启动游戏、走完开局对话框。spec 的键与 civ2session 的 spec.json 相同。可能要数分钟。", true, {
       lease: LEASE_PROP,
-      guide: { type: "string", description: "攻略名" },
-      rule: { type: "string", description: "法则名或 none" },
+      record_mode: { type: "string", enum:["generic"], description:"管理端独立开局使用通用模式" },
       spec: { type: "object", description: "开局设置" },
       title: { type: "string", description: "这局的名字" },
-      request: { type: "string", description: "用户的原话，记进 brief.md" },
       id: { type: "string", description: "目录名里的英文标识" },
-    }, ["lease", "spec"]),
+    }, ["lease", "spec", "record_mode"]),
     toolDoc("resume_game", "接入同局现场，或启动游戏并读最近存档。后续操作由 MCP 客户端逐步发出。id 是 games 下的一层目录名。", true, {
       lease: LEASE_PROP,
       id: { type: "string", description: "games 目录下的一层目录名" },
@@ -280,11 +263,6 @@ export function mcpTools(playTools: CtlTool[]): McpToolDoc[] {
     const properties = { ...(tool.input_schema.properties ?? {}) };
     const required = [...(tool.input_schema.required ?? [])];
     const lease = needsLease(tool);
-    if (tool.kind === "act") {
-      properties.plan_id = { type: "string", description: "本回合最新版 write_strategy 返回的 plan_id，搭配 step" };
-      properties.step = { type: "integer", description: "对应计划步骤，从 1 开始" };
-      properties.decision = { type: "string", description: "临时应答或计划外动作时简述目标与依据，或补充计划步骤" };
-    }
     if (lease && !required.includes("lease")) {
       properties.lease = LEASE_PROP;
       required.push("lease");
@@ -315,53 +293,37 @@ function leaseOf(args: Record<string, unknown>): string {
 }
 
 export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?: PlayerLifecycle): McpServer {
-  const mcp = new McpServer({ name: "civ2agent", version: "1" });
+  const mcp = new McpServer({ name: "civ2agent", version: "2" });
   const env = (lease?: string) => sessionEnv(deps.gamesDir, lease);
   const session = (args: string[], ms: number, lease?: string, request_id?: unknown) =>
     runSession(deps.python, deps.session, deps.gamesDir, args, ms, lease, { request_id });
 
   const mutate = (command: string, args: Record<string, unknown>, run: (owned: string) => Promise<CliResult>) => {
     const lease = leaseOf(args);
-    return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id), args,
-      player?.needsLiveLease(command));
+    return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id), args);
   };
 
   const docs = mcpTools(deps.playTools);
-  const documented = new Map((player ? playerTools(docs, player.recordMode) : docs).map(tool => [tool.name, tool]));
+  const documented = new Map((player ? playerTools(docs) : docs).map(tool => [tool.name, tool]));
   const on = (name: string, handler: (args: CliResult, extra: Extra) => Promise<CliResult>) => {
     const tool = documented.get(name);
     if (!tool) return;
     mcp.registerTool(name, {
       description: tool.description,
-      inputSchema: player?.recordMode ? z.strictObject(shapeFrom(tool.input_schema)) : shapeFrom(tool.input_schema),
+      inputSchema: z.strictObject(shapeFrom(tool.input_schema)),
     }, async (args: CliResult, extra: Extra) => asTool(player
       ? await player.call(name, args, forwarded => handler(forwarded, extra))
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, execution_records: 2, ...(player?.recordMode && { record_mode: player.recordMode }), tools: [...documented.keys()], ...(player && { access: "player", player_view: 1 }) }));
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, tools: [...documented.keys()],
+    ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
   on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });
-  on("get_context", async args => {
-    const result = await library(deps, "get_context", { id: args.id });
-    if (args.compact !== true || result.ok !== true) return result;
-    // Keep handoff evidence readable even when the client clips long guides.
-    const { brief, guide, rule, ...context } = result;
-    return { ...context, compact: true };
-  });
-  for (const kind of ["guides", "rules", "presets"]) {
-    on("list_" + kind, async () => await library(deps, "list", { kind }));
-    on("read_" + kind.slice(0, -1), async args => library(deps, "read", { kind, name: args.name }));
-  }
-  for (const op of ["write_notes", "write_strategy"]) {
-    on(op, async args => mutate(op, args, () => library(deps, op, {
-      id: args.id, instance_id: args.instance_id, text: args.text,
-      ...(op === "write_strategy" && { request_id: args.request_id, source: "mcp", turn: args.turn,
-        steps: args.steps, reason: args.reason, skipped: args.skipped, cancelled: args.cancelled }),
-    })));
-  }
+  on("list_presets", async () => library(deps, "list", {kind:"presets"}));
+  on("read_preset", async args => library(deps, "read", {kind:"presets",name:args.name}));
   on("list_saves", async args => library(deps, "saves", { id: args.id }));
   on("import_save", async args =>
-    mutate("import_save", args, () => library(deps, "import_save", { id: args.id, data: args.data })));
+    mutate("import_save", args, () => library(deps, "import_save", { id: args.id, data: args.data, record_mode: args.record_mode })));
 
   on("claim", async args => {
     const client = text(args.client);
@@ -412,7 +374,6 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
     id: text(args.id),
     part: optText(args.part),
     turn: optInt(args.turn),
-    run: optText(args.run),
     offset: optInt(args.offset),
     limit: optInt(args.limit),
   }));
@@ -438,12 +399,11 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       const found = resolveGameDir(deps.gamesDir, id);
       if (found.ok !== true) return found;
     }
+    const mode = player ? player.recordMode : args.record_mode;
+    if (mode !== "managed" && mode !== "generic") return {ok:false,error:"usage"};
     const result = await mutate("start_game", args, async lease => {
       await notify(extra, "正在开局");
-      const argv = startArgs(recordValue(args.spec), optText(args.title), optText(args.request), id);
-      if (player?.recordMode) argv.push("--record-mode", player.recordMode);
-      if (args.guide) argv.push("--guide", text(args.guide));
-      if (args.rule) argv.push("--rule", text(args.rule));
+      const argv = startArgs(recordValue(args.spec), mode, optText(args.title), id);
       return session(argv, SESSION_MS, lease, args.request_id);
     });
     return result;
@@ -477,7 +437,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       const connect = tool.kind === "act" ? 10 : 2;
       return mutate(tool.name, args, lease => {
         const actionEnv = sessionEnv(deps.gamesDir, lease, args, "mcp");
-        if (player?.recordMode) {
+        if (player) {
           // The lease synchronization can yield. Recheck before launching the worker.
           const auth = lifecycle?.dispatchAuthorization(player, tool.name, args);
           if (!auth?.ok) return Promise.resolve({ ok: false, error: "forbidden", dispatched: false });
@@ -497,7 +457,7 @@ type Session = { transport: StreamableHTTPServerTransport; seen: number; player?
 export const MCP_SESSION_LIMIT = 32;
 export const MCP_SESSION_IDLE_MS = 30 * 60_000;
 
-export type McpHandlerLimits = { playerToken?: string; maxSessions?: number; idleMs?: number; now?: () => number };
+export type McpHandlerLimits = { maxSessions?: number; idleMs?: number; now?: () => number };
 
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
@@ -535,8 +495,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 
 /** Streamable HTTP at /mcp. One MCP session per client; the game lease is separate. */
 export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandlerLimits = {}) {
-  validatePlayerToken(token, limits.playerToken);
-  const lifecycle = new PlayerLifecycle(deps, token, limits.playerToken, limits.now);
+  const lifecycle = new PlayerLifecycle(deps, token, limits.now);
   const credential = (auth?: string) => auth?.startsWith("Bearer ") ? auth.slice(7) : "";
   // Even a stale or unknown player token must never inherit an admin cookie.
   const isPlayerBearer = (auth?: string) => !!auth && !bearerOk(auth, token);

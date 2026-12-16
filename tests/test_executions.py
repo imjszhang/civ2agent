@@ -1,4 +1,5 @@
 """V2 end-to-end Python boundary with a simulated Civ2 installation and game pipe."""
+import base64
 import json
 import os
 import tempfile
@@ -17,14 +18,9 @@ class ExecutionHistory(unittest.TestCase):
         self.host = fixture.MatchIdentity()
         self.host.setUp()
         self.addCleanup(self.host.tearDown)
-        # The fixture's stock v1 game isn't active in these tests.
         store.lock_path().unlink()
         self.board = fixture.recording_board(1)
         self.path = None
-        for name in ("chosen_guide", "chosen_rule", "write_brief", "place_guide", "place_rules"):
-            guard = patch.object(fixture.session, name, side_effect=AssertionError(name))
-            guard.start()
-            self.addCleanup(guard.stop)
 
     def start(self, mode="managed"):
         playing = dict(ok=True, game_pid=4242, in_game=True)
@@ -50,7 +46,7 @@ class ExecutionHistory(unittest.TestCase):
 
     def act(self, rid, source="mcp", digest="a"*64, dispatch=None, name="move", private=None):
         with patch.dict(os.environ, CIV2_REQUEST_ID=rid, CIV2_ACTION_SOURCE=source, CIV2_ACTION_DIGEST=digest,
-                        CIV2_DECISION=json.dumps(private or {})):
+                        **({"CIV2_DECISION": json.dumps(private)} if private else {})):
             return turn_records.act(name, {"unit": 2, "x": 5, "y": 3},
                                     dispatch or (lambda: receipts.receipt(name, {"ok": True}, self.board,
                                                                          self.board, "unchanged", True)),
@@ -70,10 +66,8 @@ class ExecutionHistory(unittest.TestCase):
         s = self.start()
         self.assertEqual(archive.inspect(self.files(), s["id"], None)["saved_seq"], 0)
         with self.host.game(dict(ok=True, in_game=True), self.board):
-            for command in ("context", "status"):
-                self.assertEqual(fixture.run([command, str(self.path)])[0], 0)
-        self.assertEqual(civ2library.execute("get_context", dict(id=s["id"]))["turn"], 1)
-        for op in ("write_strategy", "write_notes"):
+            self.assertEqual(fixture.run(["status", str(self.path)])[0], 0)
+        for op in ("get_context", "write_strategy", "write_notes"):
             with self.assertRaises(ValueError):
                 civ2library.execute(op, dict(id=s["id"], text="do-not-copy"))
         for args in [["resume", str(self.path), "--guide", "private"], ["rule", str(self.path), "--use", "none"],
@@ -95,7 +89,7 @@ class ExecutionHistory(unittest.TestCase):
         self.assertNotIn(b"do-not-copy", b"".join(files.values()))
         saved, meta = archive._inspect(files, s["id"], None)
         self.assertEqual((meta["format"], saved["saved_hash"]), ("v2", meta["hash"]))
-        rows = record_check.ordered_rows(files, s["id"], v=2)
+        rows = record_check.ordered_rows(files, s["id"], v=2, mode="managed")
         self.assertEqual(rows[0]["action_digest"], "a"*64)
         self.assertEqual(rows[0]["args"], dict(unit=2, x=5, y=3))
         self.assertEqual([r["source"] for r in rows[::2]], ["mcp", "page", "cli"])
@@ -109,6 +103,67 @@ class ExecutionHistory(unittest.TestCase):
         self.assertEqual(reply["record_seq"], 6)
         self.assertNotEqual(reply["instance_id"], s["instance_id"])
         self.assertFalse((self.path / "agent").exists())
+
+    def native_import(self):
+        name = "native266"
+        self.path = self.host.folder.resolve().parent / name
+        self.board = fixture.recording_board(266)
+        civ2library.execute("import_save", dict(id=name, record_mode="generic",
+                                              data=base64.b64encode(fixture.native(266)).decode()))
+        self.assertFalse((self.path / "agent").exists())
+
+    def load_import(self):
+        hello = dict(ok=True, in_game=False)
+
+        def load(file):
+            hello["in_game"] = True
+            return dict(ok=True, file=str(file))
+
+        with self.host.game(hello, self.board), patch.object(fixture.session, "ensure_menu"), \
+                patch.object(fixture.session, "autosave_prefix", return_value="JS"), \
+                patch.object(fixture.session, "load_game", side_effect=load):
+            return fixture.run(["resume", str(self.path)])
+
+    def test_native_import_then_pause_resume_and_archive(self):
+        self.native_import()
+        code, reply = self.load_import()
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["checkpoint"]["latest_save"], "T0266.SAV")
+        self.assertEqual(reply["record_seq"], 0)
+        original = reply["instance_id"]
+        self.assertEqual(self.act("m1", digest="")["record_seq"], 2)
+        paused = self.pause()
+        self.assertEqual(paused["latest_save"], "P0266.SAV")
+        files = self.files()
+        self.assertEqual(files["saves/import.SAV"], fixture.native(266))
+        saved = archive.inspect(files, self.path.name, None)
+        self.assertTrue(saved["imported"])
+        self.assertEqual(saved["record_mode"], "generic")
+        self.assertEqual(saved["identity"]["leader"], self.board["civ"]["leader"])
+        code, reply = self.load_import()
+        self.assertEqual(code, 0, reply)
+        self.assertTrue(reply["pause_verified"])
+        self.assertEqual(reply["record_seq"], 2)
+        self.assertNotEqual(reply["instance_id"], original)
+        self.assertEqual(self.pause()["latest_save"], "P0266.SAV")
+
+    def test_native_import_never_falls_back_after_tampering(self):
+        self.native_import()
+        (self.path / "saves/import.SAV").write_bytes(fixture.native(265))
+        code, reply = self.load_import()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(reply["error"], "game_fault")
+        self.assertFalse(store.lock_path().exists())
+        self.assertFalse((self.path / "backup").exists())
+
+    def test_native_import_rejects_loaded_turn_mismatch(self):
+        self.native_import()
+        self.board = fixture.recording_board(267)
+        code, reply = self.load_import()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(reply["error"], "wrong_game")
+        self.assertNotIn("checkpoint", reply)
+        self.assertFalse((self.path / "turns.jsonl").exists())
 
     def test_generic_action_advances_without_registration_or_plan(self):
         s = self.start("generic")
@@ -140,13 +195,13 @@ class ExecutionHistory(unittest.TestCase):
             data = json.loads(files["session.json"])
             del data[field]
             rejected({**files, "session.json": json.dumps(data).encode()})
-        for updates in ({"turn_records": 1}, {"turn_records": 3}, {"record_mode": "generic"}, {"saved_seq": 0}):
+        for updates in ({"turn_records": 1}, {"turn_records": 3}, {"review_only": False}, {"review_format": 2}, {"record_mode": "generic"}, {"saved_seq": 0}):
             data = {**json.loads(files["session.json"]), **updates}
             rejected({**files, "session.json": json.dumps(data).encode()})
         rejected({k: v for k,v in files.items() if k != record_check.EXECUTION_HEAD})
         for updates in (dict(kind="plan"), dict(plan_id="A"), dict(decision="private"),
-                        dict(args=dict(reason="private")), dict(action_digest=None)):
-            first = {**record_check.ordered_rows(files, s["id"], v=2)[0], **updates}
+                        dict(args=dict(reason="private")), dict(context=dict(decision="private")), dict(action_digest=None)):
+            first = {**record_check.ordered_rows(files, s["id"], v=2, mode="managed")[0], **updates}
             first["hash"] = record_check.digest(first)
             one = {record_check.EXECUTION_HEAD: json.dumps(dict(seq=1, hash=first["hash"])).encode(),
                    "executions/T0001.jsonl": (json.dumps(first)+"\n").encode()}
@@ -169,9 +224,9 @@ class ExecutionHistory(unittest.TestCase):
         self.assertEqual(next(g for g in fixture.run(["list"])[1]["games"]
                               if g["id"] == s["id"])["record_mode"], "managed")
         secret = "private-test-lease"
-        result = dict(ok=True, effect="applied", dispatched=True, dialog={"lease": secret},
+        result = dict(ok=True, effect="applied", dispatched=True, dialog=dict(fixture.dialog("研究"), lease=secret),
                       lease={"id": secret})
-        self.board["lease"] = {"id": secret}
+        self.board["lease"] = {"client": secret, "idle_s": 0}
         with patch.dict(os.environ, CIV2AGENT_LEASE=secret):
             self.assertEqual(self.act("A", dispatch=lambda: result)["record_seq"], 2)
             pipe.log_session("move", {"lease": secret}, result)

@@ -247,7 +247,11 @@ class Sessions(unittest.TestCase):
         root = Path(self.games.name)
         self.session = root / "20261024-0000-test"
         (self.session / "saves").mkdir(parents=True)
-        (root / ".active").write_text(json.dumps({"id": self.session.name, "dir": str(self.session)}), encoding="utf-8")
+        from civ2lib.store import create
+        self.record = dict(id=self.session.name, instance_id="abc", game_pid=125, record_mode="generic",
+                           lifecycle=1, turn_records=2, status="active", identity={"human": 1})
+        create(self.session, self.record)
+        (root / ".active").write_text(json.dumps(dict(id=self.session.name, dir=str(self.session), instance_id="abc")))
         os.environ["CIV2AGENT_GAMES_DIR"] = self.games.name
 
     def tearDown(self):
@@ -265,12 +269,32 @@ class Sessions(unittest.TestCase):
                 self.assertEqual((code, out[0]["error"]), (1, "session_policy"))
         self.assertEqual([e["command"] for e in self.log()], ["load-game", "quit-game"])
 
+    def test_locked_old_and_mixed_records_are_never_touched(self):
+        session = self.session / "session.json"
+        with mock.patch.object(ctlcommands, "transact") as pipe, \
+                mock.patch.object(ctlcommands, "save_game") as save:
+            for change in (dict(turn_records=1), dict(record_mode=None), dict(review_only=False),
+                           dict(decisions={}), dict(strategy="private"), dict(request="private")):
+                session.write_text(json.dumps({**self.record, **change}))
+                before = session.read_bytes()
+                for argv in (["end-turn"], ["save-game", "--file", "new.SAV"]):
+                    code, result = run_cli(argv)
+                    self.assertNotEqual(code, 0, result)
+                self.assertEqual(session.read_bytes(), before)
+                self.assertEqual(self.log(), [])
+            session.write_text(json.dumps(self.record))
+            (self.session / "agent").mkdir()
+            self.assertNotEqual(run_cli(["end-turn"])[0], 0)
+            self.assertEqual(self.log(), [])
+            pipe.assert_not_called()
+            save.assert_not_called()
+
     def test_saves_stay_in_the_session(self):
         code, out = run_cli(["save-game", "--file", os.path.join(self.games.name, "elsewhere.SAV")])
         self.assertEqual((code, out[0]["error"]), (1, "session_policy"))
 
     def test_respond_outside_a_started_match_is_refused(self):
-        record = {"id": self.session.name, "status": "failed", "identity": None}
+        record = dict(self.record, status="failed", identity=None)
         (self.session / "session.json").write_text(json.dumps(record), encoding="utf-8")
         answered = []
 
@@ -287,8 +311,9 @@ class Sessions(unittest.TestCase):
         record.update(status="active", identity={"civ": "罗马人", "leader": "凯撒", "human": 1, "difficulty": 5})
         (self.session / "session.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         menu = {"title": "文明 II 多人游戏黄金版", "options": [{"index": 0, "text": "开始新游戏"}]}
-        screens = iter([{"ok": True, "in_game": False, "dialog": menu}, {"ok": True, "in_game": True, "dialog": None}])
+        screens = iter([{"ok": True, "in_game": False, "dialog": menu}, {"ok": True, "in_game": True, "game_pid": 125, "dialog": None}])
         with mock.patch.object(ctlcommands, "choose", answer), \
+                mock.patch.object(ctlcommands.turn_records, "act", lambda n, r, dispatch, p: dispatch()), \
                 mock.patch.object(ctlcommands, "transact", lambda payload, connect_s=10.0: next(screens)):
             code, out = run_cli(["respond", "--option", "0"])
             self.assertEqual((code, out[0]["error"]), (1, "session_policy"))
@@ -301,10 +326,11 @@ class Sessions(unittest.TestCase):
         instance = "f" * 32
         lock = {"id": self.session.name, "dir": str(self.session), "instance_id": instance}
         (self.session.parent / ".active").write_text(json.dumps(lock), encoding="utf-8")
-        (self.session / "session.json").write_text(json.dumps(dict(lock, game_pid=125)), encoding="utf-8")
+        (self.session / "session.json").write_text(json.dumps(dict(self.record, **lock)), encoding="utf-8")
         args = ["end-turn", "--expected-id", self.session.name, "--expected-instance", instance, "--expected-turn", "4"]
         state = {"ok": True, "in_game": True, "game_pid": 125, "turn": 4}
         with mock.patch.dict(os.environ, {"CIV2_REQUEST_ID": "test:4.1", "CIV2AGENT_LEASE": "keep-secret"}), \
+                mock.patch.object(ctlcommands.turn_records, "act", lambda n, r, dispatch, p: dispatch()), \
                 mock.patch.object(ctlcommands, "transact", side_effect=[state, {"ok": True}, dict(state, turn=5)]) as pipe:
             code, rows = run_cli(args)
         self.assertEqual(code, 0, rows)
@@ -323,9 +349,9 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("request_id", self.log()[-1])
 
     def test_stale_dialog_fails_before_dispatch(self):
-        lock = {"id": self.session.name, "status": "active", "identity": {"human": 1}}
+        lock = self.record
         (self.session / "session.json").write_text(json.dumps(lock), encoding="utf-8")
-        current = {"ok": True, "in_game": True, "dialog": {"title": "确认"}, "dialog_id": "101-2"}
+        current = {"ok": True, "in_game": True, "game_pid": 125, "dialog": {"title": "确认"}, "dialog_id": "101-2"}
         with mock.patch.object(ctlcommands, "choose") as choose, \
                 mock.patch.object(ctlcommands, "transact", side_effect=[current, {"ok": False, "error": "timeout"}]):
             for error in ("stale_dialog", "timeout"):

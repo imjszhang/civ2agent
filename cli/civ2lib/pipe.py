@@ -3,10 +3,8 @@ import json
 import os
 import re
 import time
-from pathlib import Path
 
 from civ2lib.board import player_read, without_lease
-from civ2lib.config import active_session
 
 PIPE = r"\\.\pipe\civ2agent-v6-player1"
 PROTOCOL = 6
@@ -42,8 +40,10 @@ def summarize(name, response):
 
 
 def log_session(name, req, response):
-    session = active_session()
-    if not session:
+    from civ2lib.store import SessionError, require_active
+    try:
+        folder, session = require_active()
+    except SessionError:
         return
     entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "command": name, "request": req,
              "response": summarize(name, response), "session_id": session.get("id"),
@@ -52,7 +52,7 @@ def log_session(name, req, response):
     if re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", request_id):
         entry["request_id"] = request_id
     try:
-        with open(Path(session["dir"]) / "log.jsonl", "a", encoding="utf-8") as handle:
+        with open(folder / "log.jsonl", "a", encoding="utf-8") as handle:
             handle.write(json.dumps(without_lease(entry), ensure_ascii=False) + "\n")
     except OSError:
         pass  # the log must not change the command's outcome

@@ -27,7 +27,7 @@ civ2agent 让程序像人一样玩《席德·梅尔的文明 II》多人黄金�
 
 ## 版本
 
-产品版本是 **0.3.1**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；0.x 期间，不兼容的改动升次版本号。一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
+产品版本是 **0.3.1**，变更记在 [CHANGELOG.md](CHANGELOG.md)。版本号遵循语义化版本；一次发布是 git 标签 `vX.Y.Z`，以及同名的 GitHub Release。
 
 DLL 与命令行使用 **协议 6** 和 **玩家视角 `player_view=1`**。协议号相同仍需核对玩家视角版本。升级时一起更新启动器、DLL、命令行和观察页。
 
@@ -44,7 +44,7 @@ DLL 与命令行使用 **协议 6** 和 **玩家视角 `player_view=1`**。协�
 | `protocol.md` | 命令说明：参数、局面、对话框、错误码。 |
 | `protocol/schema.json` | 协议的 op 和字段名清单，测试拿它核对 DLL、命令行和观察页。 |
 | `skills/civ2agent/` | 可独立安装的游戏技能。 |
-| `cli/civ2library.py` | 资料库与对局记忆。 |
+| `cli/civ2library.py` | 开局预设与原生存档。 |
 | `dashboard/` | 本机观察页，以及 `/mcp` 上的 MCP 网关。 |
 | `~/.civ2agent/games/` | 各局的目录。不进 git。可用 `CIV2AGENT_GAMES_DIR` 换地方。 |
 | `game.example.json` | 安装路径的样例。复制成 `game.json`（不进 git）。 |
@@ -133,26 +133,7 @@ python cli\civ2ctl.py end-turn
 
 ## 一局
 
-一局是 `~/.civ2agent/games/` 下的一个目录。里面有用户的要求、开局设置、笔记、每次调用的记录、每回合一行、快照和存档。收尾之后可以从这个目录接着玩。
-
-```text
-python cli\civ2session.py guides
-python cli\civ2session.py new --spec spec.json --title "罗马"
-python cli\civ2session.py new --request "罗马人，国王，大地图"
-python cli\civ2session.py setup <match-directory>
-python cli\civ2session.py checkpoint
-python cli\civ2session.py resume <match-directory>
-python cli\civ2session.py close --status paused
-python cli\civ2session.py list
-```
-
-`new --spec` 会备份用户的 `.SAV`、`CIV2.DAT` 和 `HALLFAME.DAT`，启动游戏，并回答开局对话框。第一个真正要选择的对话框（通常是研究项）留给玩家。`new --request` 只建目录；下一步是写 `spec.json`，再运行 `setup`。
-
-新建受管对局在首次可操作时自动运行 `checkpoint`，如有弹窗则先处理。旧局继续手动调用。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每回合在 `snapshots/` 保存玩家可见的局面。同一回合再次执行 `checkpoint` 时保留首份回合档和快照。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
-
-同回合有已派发操作后暂停，即使可见局面一致，也可能另存 `P0042.SAV`。再次发生变化时文件名会有唯一后缀。接续时核对 `latest_save` 指定的原档、决策记录和玩家局面。证据缺失或损坏时停止，不回退到更早的存档。
-
-同时只有一局在进行（`~/.civ2agent/games/.active`）。锁还在别的局上时，`new`、`setup`、`resume` 会拒绝。
+命令行独占游戏时用 `python cli/civ2session.py new --spec spec.json --record-mode generic`。自动玩家经网关取得分段授权。每回合在需要的窗口处理后自动存档，同回合变更暂停时可另存 P 档。退出时核实游戏进程、用户文件还原和活动锁释放。
 
 `spec.json` 里没写的键用游戏的默认值。用户没指定世界大小时写 `"map_size": "large"`（75×120）。
 
@@ -174,29 +155,12 @@ python cli\civ2session.py list
 | 路径 | 内容 |
 | --- | --- |
 | `session.json` | 状态、spec、文明和领袖、回合、存档列表。 |
-| `brief.md`、`spec.json` | 用户的要求和开局设置。 |
-| `agent/` | agent 的工作目录。`notes.md` 和 `strategy.md` 由 agent 写。每段会刷新 `playbook.md`、`context.md` 和所选 `guide.md`。`rule.md` 保留玩家的修改。 |
-| `agent/strategy/T####.md` | 本回合最新结构化策略，旧局按原逻辑归档。 |
-| `agent/decisions/T####.jsonl` | 本回合按序追加的计划、改策、动作、回执与跨回合引用，仅随私人完整包导出。 |
+| `spec.json` | 开局参数 |
+| `executions/` | 每回合执行流水和链头 |
 | `snapshots/` | 首回合和每十回合为 `T####.json`，其余回合为 `T####.json.gz`。快照不含操作租约。 |
-| `pauses/` | 暂停时的玩家快照，仅供私人归档。`session.json` 记录对应的原生档、实例、快照摘要及决策位置。 |
+| `pauses/` | 暂停时的玩家快照，仅供私人归档。`session.json` 记录对应的原生档、实例、快照摘要及执行位置。 |
 | `saves/` | 只放 `.SAV`。游戏会把存档所在目录当成场景目录（里面有 `GAME.TXT` 就用它），所以这里不能放别的。 |
-| `turns.jsonl`、`log.jsonl`、`runs.jsonl` | 每回合一行、每次命令、每一段 agent。 |
 | `backup/` | 开局前用户的文件，带 SHA-256。 |
-
-## 数据与独立 Skill
-
-游戏主机提供 CLI、MCP 和观察页，外部 Agent 自行选择模型和执行环境。将 [skills/civ2agent](skills/civ2agent) 整个目录复制进目标项目的 Skill 搜索路径，例如 Codex 项目的 `.agents/skills/civ2agent`。外部 Agent 使用 Streamable HTTP 的 `/mcp` 地址和独立的静态或分段玩家令牌。由可信启动程序先[核对角色](#玩家与管理员)。不向模型提供管理凭据 `DASHBOARD_TOKEN`、网页登录信息、主机源码或游戏目录。
-
-默认数据根目录是 `%USERPROFILE%/.civ2agent`。用绝对路径 `CIV2AGENT_HOME` 更换。进程环境、仓库 .env、数据根目录 .env 依次补充未设置的变量。建议将安装路径、端口、令牌放到用户 .env。单独指定 `CIV2AGENT_GAMES_DIR` 只改变对局目录。
-
-升级旧版时先收尾并停止服务。运行 `python cli/civ2library.py migrate` 从原仓库复制旧 games 和本地攻略与法则，遇到活动锁或同名目标即拒绝。原文件不删除。也可直接指向已有游戏目录。旧版 Runner 已移出，模型配置不迁移。
-
-观察页的「资料库」支持 Markdown 攻略、法则和 JSON 开局预设。修改名称即可另存，编辑保留历史版本。内置 basic 只能复制。开局时复制选中的攻略和法则，后续资料库编辑不改变本局。原生 SAV 导入为新编号，首次续玩由游戏确认身份。仅导入可信存档。
-
-完整包用于管理员迁移和独立归档，含存档、日志、笔记等私有信息，不含备份目录。分享包仅含筛选后的对局摘要、回合与快照，无法续玩。分享前核对标题与名称。
-
-复盘快照使用单帧编号。缺少 `player_view=1` 的旧快照标为 `visibility="legacy-limited"`，不展示地形、外方城市和单位、精确科研进度或未核实报告。旧文件保留原样，不能直接交给游戏模型。详见[复盘与旧记录](protocol.md#复盘与旧记录)。
 
 ## 观察页和 MCP
 
@@ -210,26 +174,11 @@ npm start
 
 `npm start` 会先用 Vite 构建前端。升级旧版后先运行一次 `npm ci`。打开[文明观测台](http://127.0.0.1:4732/)等待现场，或浏览[只读示例](http://127.0.0.1:4732/#demo)。
 
-| 页面 | 可以做什么 |
-| --- | --- |
-| 观战 | 拖动和缩放地图，点选城市、单位或地块。图层菜单可切换世界、地区、城市视角。点右上角操作台查看租约或接管游戏。手机可拖动手记上沿。 |
-| 复盘 | 拖动年表，按住空格或对照按钮查看之前的局面。选定历史计划后对照最新回合。旧局缺图时标出地图的实际回合。点「播放纪事」自动选取关键回合，浏览器支持录制时可导出视频。 |
-| 法则 | 编辑现场法则、比较草稿、查看旧版和恢复草稿。生效记录按分段开始时的文件摘要匹配。历史对局只读。 |
-| 对局比较 | 同时比较最多四局的城市数、城市规模合计、国库、科技、单位和 Token。 |
-
-在示例里先选 T40，再点「对照 T48 的结果」。手记区分 Agent 自述、可见局面和推算。地图上的建筑轮廓随年份、城市规模和可确认的设施数量变化，仅为示意。外国标记的颜色和名册中的文明编号对应，地图不推测国界。点地图后可用 `G` 切换格网、`Home` 复位，方向键左右切换回合。观战时切走页面会在本机浏览器记下回合，回来可以查看离开期间的变化。
-
 ### 玩家与管理员
 
-默认只监听 `127.0.0.1:4732`，用 `DASHBOARD_PORT` 改端口。局域网需设置 `DASHBOARD_HOST=0.0.0.0` 和 `DASHBOARD_TOKEN`，端口需在 Windows 防火墙放行。未设令牌时只允许回环地址访问，本地客户端具有管理权限。
+配置独立的管理凭据 `DASHBOARD_TOKEN`。可信端通过管理 MCP 调用 `lifecycle_control`，为每段动态签发玩家凭据。授权明确选择 `managed` 或 `generic`。无模式、旧凭据和无版本局均不可使用。受管玩家应在本地保存决定并在每次游戏动作前登记，通用玩家无需登记。玩家只持有本段短期权限。主机无须攻略资料。观察页用于观战、回放、原生存档和手动操作。
 
-- **管理员** 使用 `DASHBOARD_TOKEN` 登录[观察页](http://127.0.0.1:4732/)、管理 MCP 或独立归档程序。浏览器通过 `/login` 提交管理令牌，登录 cookie 有效期 180 天，`/logout` 清除。管理员可查看 `GET /tools`、下载 `GET /pack/<id>`、上传 `POST /pack` 和恢复旧局。上传不能覆盖现有局。
-- **静态玩家** 另设 `DASHBOARD_PLAYER_TOKEN` 并重启网关。两个令牌必须不同且无首尾空格。同一令牌的多个 MCP 连接在当前网关进程内共享一局新游戏。重启网关会清除该绑定，原局由管理员处理。
-- **分段授权玩家** 由可信客户端通过管理 MCP 工具 `lifecycle_control` 为每段签发新的限时玩家凭据。需配置 `DASHBOARD_TOKEN`，静态玩家令牌可省略。网关重启后保留任务与对局的绑定，核对原任务并重新授权后才可接续。
-
-**连接前预检**　启动模型之前，可信客户端用候选玩家令牌发送带 Bearer 头的 `HEAD /mcp`，不带 `Mcp-Session-Id`。只接受 HTTP 204 和 `X-Civ2-Access: player`。若返回 `admin`、缺少标记或请求失败，停止接入。预检不建立 MCP 会话，不操作游戏。管理凭据始终由可信程序单独保管。
-
-两种模式都只把玩家令牌存到模型的 MCP 客户端密钥配置中。向 `http://127.0.0.1:4732/mcp` 或相应局域网地址发送 `Authorization: Bearer <玩家令牌>`。核对 `server_info` 返回 `access="player"`、`player_view=1`、`protocol=6`、`turn_records=1` 和本会话工具表。玩家凭据无法访问网页、私人对局包、原生存档或管理会话。不要给模型挂载游戏文件、管理令牌、网页登录信息和归档工具。详见[角色限制](protocol.md#玩家与管理员)。
+详见[操作手册](skills/civ2agent/SKILL.md)与[控制协议](protocol.md#跨会话管理同一局)。发布前完整备份，使用新游戏目录。保留防重复操作日志和已用授权摘要。历史数据封存于运行目录之外，不能用旧包恢复或接管。
 
 ### 在 Windows 本机查看游戏
 
@@ -241,27 +190,11 @@ npm start
 
 锁屏、热键冲突、游戏最小化或操作结果未决时，切换可能被拒绝。如果 Windows 无法启动独立于宿主终端的看护进程，助手也会拒绝进入。异常返回或网关重启后，在原 Windows 会话请求本机复核。手动存读档或换局不支持自动接续。确认进程已退出后，按[恢复流程](protocol.md#人工切换游戏桌面)处理，保留备份和活动锁。
 
-### 在 MCP 客户端自动玩
-
-1. 用分配的玩家令牌完成 `HEAD /mcp` 预检，确认 HTTP 204 和 `X-Civ2-Access: player` 后连接 MCP。先查 `server_info`、`read_game` 和 `list_games`。获准操作后用唯一的 `client` 名称调用 `claim`，保管好 `lease`。业务写入还需全局唯一的 `request_id`。
-2. 新局用 `start_game` 传入 `spec`，顶层和 `spec` 都省略 `id`。接手同一局的现场时先核对实例，领取后用 `recover_game`。只用 `resume_game` 重载获准接续的同一局暂停档。
-3. 核实 `id`、`instance_id`、`game_pid` 和 `turn`。读 `status`、`state`、`dialog`。动作传局号、实例和当前回合，回答窗口还需最新 `dialog_id`。先读己方城市和单位，再使用当前 `index` 引用。重载或换段后重新获取，对话框选项编号只用于当前窗口。
-4. 新局核实开局或动作回执中的 `checkpoint.verified` 和回合，由主机自动存盘。用 `write_strategy` 提交 `turn`、`text`、有序 `steps`。动作附 `plan_id` 和从 1 开始的 `step`。静态玩家的临时选择可单传 `decision`。分段玩家须使用当前计划，仅 `respond` 和 `close-city` 在有匹配的 `dialog_id` 和 `decision` 时可例外。详见[操作参考](skills/civ2agent/references/play.md)。
-5. 暂停用 `close_game(status="paused")`，核对 `saved`、`exited`、`restored`、`unlocked` 和 `latest_save`，再用 `release`。移交现场时先写接续笔记，`release` 后核对游戏仍在运行且无人持有。结束游戏和异常退出恢复由管理员处理。
-
-玩家的 `read_game` 只给受限摘要，用 `state` 读取实际局面。`read_record` 仅用于核实本局玩家权限范围内的笔记和策略。遇到繁忙、过期或身份不一致时先停下核查，禁止换管理凭据重试。
-
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-1.1.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.0.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
-### 独立执行记录（v2）
-
-可信调度程序为新任务显式设置 `recordMode` 为 `managed` 或 `generic`。预检时传 `record_mode`，确认网关返回 `execution_records: 2`。续玩保持原模式，省略模式沿用 v1。各模式均保留游戏规则、操作授权、期限和回合预算。
-
-v2 主机不依赖攻略库，在 `executions/` 保存游戏执行事实。计划、理由和交接笔记由玩家保存在本地。受管玩家先持久化决定，再通过可信端提供的 `register` 登记请求编号、玩家视角参数、局号、实例和回合。登记不会操作游戏。随后用同一个编号和参数直调玩家 MCP。每次登记仅可消费一次。通用模式无需登记。结果不明时先核对原请求，禁止换号重试。
-
-受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 适用于 v1。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
+受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
 ```js
 import { createClient, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
@@ -269,15 +202,9 @@ const client = createClient({ url, credential, root, hostId });
 const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
-`url` 是不带 `/mcp` 的网关源地址，`credential` 是管理员令牌普通文件的绝对路径，`root` 是本地归档根目录的绝对路径，`hostId` 是稳定的来源标识。只读预检检查管理角色、协议、工具、按需指定的资料及占用状态，不授予玩家权限。每段另行确认玩家角色。禁止把管理凭据、客户端对象或归档交给模型。
+`url` 是不带 `/mcp` 的网关源地址，`credential` 是管理员令牌普通文件的绝对路径，`root` 是本地归档根目录的绝对路径，`hostId` 是稳定的来源标识。只读预检检查管理角色、协议、工具、执行记录能力及占用状态，不授予玩家权限。每段另行确认玩家角色。禁止把管理凭据、客户端对象或归档交给模型。
 
-向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和运行时适配函数 `execute`。v1 用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
-
-1. 每段重新授权。原地交接保留进程和实例。下一段领取新租约，调用 `recover_game`，读取不带 `only` 的完整 `state`。核对 `game_status`、`dialog`、精简上下文、笔记和策略，重新读取实体引用，再提交剩余步骤的计划。
-2. 暂停时确认存档、退出、恢复文件和解锁。重载时核对原局号、新实例、`pause_verified=true`、完整存档名和 `record_seq`。确认 A 已暂停后可明确新开 B。之后要回到 A，选择 A 的原任务。
-3. 下一段开始前核对客户端本机的私人归档。回包丢失、断网或磁盘不足可能使任务进入 `recovery_required`。可用 `reconcile` 复核已有证据，或用 `protect` 尝试安全暂停且不推进游戏。后续补传保留首次失败记录。仅回菜单或进程消失不能判定胜负。
-
-详见[管理接口](protocol.md#跨会话管理同一局)和 [Mac 任务与归档回执](protocol.md#mac-任务与归档回执)。
+向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和运行时适配函数 `execute`。用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
 
 ### 在观察页手动干预
 
@@ -318,6 +245,5 @@ ctest --test-dir build -C Release
 | `DASHBOARD_HOST` | 监听地址。默认 `127.0.0.1`。 |
 | `DASHBOARD_PORT` | 默认 `4732`。 |
 | `DASHBOARD_TOKEN` | 管理令牌。开放非回环监听或启用玩家角色时必须设置。 |
-| `DASHBOARD_PLAYER_TOKEN` | 可选的静态玩家令牌，仅限 MCP 在当前网关进程内开一局并接续本局。 |
 | `CIV2AGENT_DESKTOP` | 设为 `1` 开启游戏桌面切换请求。默认关闭，须本机确认。 |
 | `GATE_LEASE_IDLE_MS` | 网关保留空闲租约的毫秒数，默认 600000。 |

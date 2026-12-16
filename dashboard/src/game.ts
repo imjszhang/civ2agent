@@ -1,4 +1,4 @@
-import { visibleBoard } from "./visible.js";
+import { visibleBoard, visibleDialog } from "./visible.js";
 import { pipeRequest } from "./pipe.js";
 import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief, ForeignUnitBrief, GameView, TileBrief, UnitBrief } from "./types.js";
 
@@ -48,7 +48,10 @@ function held(previous: GameView | null, reason: string, cursor: ReadCursor): Re
 }
 
 function fromBody(body: Record<string, unknown>, tiles: TileBrief[], busy: boolean, reason: string): GameView {
-  body = visibleBoard(body);
+  // The main menu has no board and therefore no player_view marker.
+  body = body.in_game === true ? visibleBoard(body) : {
+    game_pid: body.game_pid, dialog_id: body.dialog_id, dialog: visibleDialog(body.dialog)
+  };
   return {
     human: typeof body.human === "number" ? body.human : undefined,
     fresh: !busy, running: true, process_id: typeof body.game_pid === "number" ? body.game_pid : null,

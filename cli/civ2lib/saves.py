@@ -17,7 +17,6 @@ from civ2lib.store import (
     SessionError, append_jsonl, now, read_jsonl, require_active, save, started, write_json,
 )
 
-KEEP_RECENT = 10  # turn saves kept besides every tenth turn
 SNAPSHOT_EVERY = 10
 
 def validate_native(path, turn=None, expected=None):
@@ -52,7 +51,7 @@ def latest_file(path, session):
         raise SessionError("game_fault", "没有可核实的最新存档")
     file = path / "saves" / name
     expected = session.get("save_receipts", {}).get(name)
-    if "save_receipts" in session and not expected:
+    if not expected:
         raise SessionError("game_fault", "最新存档缺少写入回执")
     validate_native(file, session.get("saved_turn", session.get("turn")), expected)
     return file
@@ -86,16 +85,19 @@ def save_pause(path, session, state, head):
 
 
 def paused_board(path, session):
-    """Check the exact native file, last decision and player evidence before starting a new instance."""
+    """Check the exact native file, last execution and player evidence before starting a new instance."""
     latest = latest_file(path, session)
-    if "pause" not in session and session.get("lifecycle") != 1:
-        return None  # Legacy games and imports lack a pause receipt.
+    if (session.get("imported") is True and latest.name == "import.SAV" and session.get("turn") is None
+            and not session.get("instance_id") and not session.get("identity") and not session.get("segments")
+            and session.get("saves") == [latest.name] and "pause" not in session
+            and not turn_records.Records(path.resolve(), session).rows):
+        return None
     pause = session.get("pause")
     turn = session.get("saved_turn")
     try:
         if (not isinstance(pause, dict) or pause["save"] != latest.name or pause["turn"] != turn
                 or pause["instance_id"] != session["instance_id"] or turn != session["turn"]
-                or session.get("turn_records") not in (1, 2) or "saved_seq" not in session or "saved_hash" not in session
+                or "saved_seq" not in session or "saved_hash" not in session
                 or not session.get("saves") or session["saves"][-1] != latest.name
                 or not session.get("save_receipts", {}).get(latest.name)
                 or not re.fullmatch(r"pauses/[a-f0-9]{32}\.json\.gz", pause["snapshot"])):
@@ -105,7 +107,7 @@ def paused_board(path, session):
         validate_native(path / "saves" / original, turn, session["save_receipts"][original])
         head, changed, pending = turn_records.position(path, session, turn)
         if pending or changed or head != {"seq": pause["seq"], "hash": pause["hash"]}:
-            raise ValueError("wrong decision position")
+            raise ValueError("wrong execution position")
         target = path.resolve() / pause["snapshot"]
         if target.resolve() != target or not target.is_file():
             raise ValueError("invalid pause snapshot path")
@@ -119,7 +121,7 @@ def paused_board(path, session):
         check_same_game(session, state)
         return continuation_state(state)
     except (OSError, KeyError, TypeError, EOFError, ValueError) as exc:
-        raise SessionError("game_fault", "暂停现场、最新档与决策位置无法核实，未尝试其他文件") from exc
+        raise SessionError("game_fault", "暂停现场、最新档与执行记录位置无法核实，未尝试其他文件") from exc
 
 
 def mge_layout(file):
@@ -167,48 +169,10 @@ def turn_line(state):
             "foreign_cities": len(state.get("foreign_cities") or []), "diplomacy": state.get("diplomacy")}
 
 
-def prune(path, session):
-    """The old thinning policy is only for games predating per-turn records."""
-    # A successful local save says nothing about the client's last download.
-    if session.get("turn_records") in (1, 2):
-        return []
-    mine = sorted(n for n in session.get("saves", []) if re.fullmatch(r"T\d{4}\.SAV", n))
-    keep = set(mine[-KEEP_RECENT:]) | {n for n in mine if int(n[1:5]) % 10 == 0}
-    removed = [n for n in mine if n not in keep]
-    for name in removed:
-        (path / "saves" / name).unlink(missing_ok=True)
-    session["saves"] = [n for n in session.get("saves", []) if n not in removed]
-    return removed
-
-
-def archive_strategy(path):
-    """Keep the strategy the agent wrote for one turn. checkpoint runs at the
-    start of the next turn, while strategy.md still holds the previous turn."""
-    src = path / "agent" / "strategy.md"
-    if not src.is_file():
-        return None
-    text = src.read_text(encoding="utf-8")
-    if not text.strip():
-        return None
-    # Never file a plan under the date of a goal ("到第 50 回合").
-    first = text.strip().splitlines()[0].lstrip("\ufeff# *>_`")
-    found = re.match(r"(?:第\s*(\d+)\s*回合|T\s*(\d+)\b)", first, re.IGNORECASE)
-    if not found:
-        return None
-    name = f"T{int(found.group(1) or found.group(2)):04d}.md"
-    folder = path / "agent" / "strategy"
-    folder.mkdir(exist_ok=True)
-    dest = folder / name
-    if dest.exists():
-        return None
-    dest.write_text(text, encoding="utf-8")
-    return name
-
-
 def ended_error(session):
     end = session.get("end") or {}
     return SessionError("game_over", "这局已经结束：" + (end.get("reason") or "状态是 ended"), end=end,
-                        next="不要在游戏里开新局或读档；在 notes.md 写下结局，然后停下")
+                        next="不要在游戏里开新局或读档，请停止操作")
 
 
 def note_game_over(path, session, status):
@@ -300,7 +264,7 @@ def _check_ready(session, state):
         raise SessionError("modal_open", "先处理对话框、城市或税率窗口，再存盘")
     if state.get("human_turn") is False:
         raise SessionError("not_your_turn", "尚未轮到玩家，暂缓存盘")
-    if session.get("turn_records") in (1, 2) and state.get("human_turn") is not True:
+    if state.get("human_turn") is not True:
         raise SessionError("protocol_mismatch", "游戏端未提供玩家行动阶段，请核对 DLL 版本")
 
 
@@ -309,7 +273,7 @@ def _checkpoint_state(session, expected_turn):
     state = transact({"op": "snapshot"}, connect_s=10)
     _check_turn(session, state, expected_turn)
     _check_ready(session, state)
-    if session.get("turn_records") in (1, 2) and not complete_snapshot(state):
+    if not complete_snapshot(state):
         raise SessionError("game_fault", "局面字段不完整，不能作为本回合快照")
     return state
 
@@ -333,8 +297,6 @@ def auto_checkpoint(path, session, state):
     may handle a pending window, but must wait for a verified baseline before
     dispatching ordinary play. This function is never invoked by a read.
     """
-    if session.get("turn_records") not in (1, 2):
-        return None
     turn = state.get("turn")
     try:
         if session.get("status") != "active":
@@ -398,16 +360,12 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         require_active(session["id"], session["instance_id"])
 
     guard()
-    head, changed = None, False
-    if session.get("turn_records") in (1, 2):
-        _check_history(path, session, turn)
-        head, changed, pending = turn_records.position(path, session, turn)
-        if pending:
-            raise SessionError("record_error", "操作结果未核实，保留现场", pending_records=len(pending))
+    _check_history(path, session, turn)
+    head, changed, pending = turn_records.position(path, session, turn)
+    if pending:
+        raise SessionError("record_error", "操作结果未核实，保留现场", pending_records=len(pending))
     result = {"ok": True, "turn": turn, "year": state.get("year"),
               "id": session["id"], "instance_id": session["instance_id"], "game_pid": pid}
-    if session.get("turn_records") != 2:
-        result["strategy"] = archive_strategy(path)
     if not session.get("redirected"):
         start = path / "saves" / "start.SAV"
         saved = save_game(start, overwrite=True)
@@ -432,13 +390,12 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         result["root_files"] = session["root_files"]
     target = path / "saves" / f"T{turn:04d}.SAV"
     result["saved"] = None
-    legacy = "save_receipts" not in session
     receipts = session.setdefault("save_receipts", {})
     stamp = progress(state)
     if not target.exists() and (target.name in receipts or target.name in session.get("saves", [])):
         raise SessionError("game_fault", "已记录的回合文件缺失，未覆盖")
     if target.exists():
-        if target.name not in receipts and not (legacy and target.name in session.get("saves", [])):
+        if not receipts.get(target.name):
             raise SessionError("game_fault", "已有未确认的回合文件，保留现场供核对")
         receipts[target.name] = validate_native(target, turn, receipts.get(target.name))
         if turn == session.get("turn") and session.get("latest_save"):
@@ -453,20 +410,16 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         receipts[target.name] = write_save(target, turn, guard, session.get("save_layout"))
         session.setdefault("saves", []).append(target.name)
         session["saved_progress"] = stamp
-        if head is not None:
-            session.update(saved_seq=head["seq"], saved_hash=head["hash"])
+        session.update(saved_seq=head["seq"], saved_hash=head["hash"])
         result["saved"] = target.name
     guard()
     turns = path / "turns.jsonl"
     if not any(t.get("turn") == turn for t in read_jsonl(turns)[-3:]):
         append_jsonl(turns, turn_line(state))
     save_snapshot(path, state)
-    result["pruned"] = prune(path, session)
-    for name in result["pruned"]:
-        receipts.pop(name, None)
     session.update(turn=turn, year=state.get("year"), saved_turn=turn, saved_year=state.get("year"),
                    latest_save=target.name, updated=now())
-    if pause and head is not None:
+    if pause:
         session["pause"] = save_pause(path, session, state, head)
         session["lifecycle"] = 1
         result.update(record_seq=head["seq"], pause_verified=True)

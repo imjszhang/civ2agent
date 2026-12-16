@@ -30,11 +30,9 @@ class DesktopPause(unittest.TestCase):
     def test_guard_precedes_game_pipe_and_any_local_mutation(self):
         for args in (("civ2ctl", "end-turn"), ("civ2ctl", "events"), ("civ2ctl", "skip-intro"),
                      ("civ2ctl", "call", "respond", '{"option":1}'), ("civ2ctl", "replay", "missing"),
-                     ("civ2session", "new", "--request", "test"), ("civ2session", "resume", "missing"),
-                     ("civ2session", "rule", "--use", "basic"), ("civ2session", "close"),
-                     ("civ2session", "checkpoint"), ("civ2library", "write_notes"),
-                     ("civ2library", "write_strategy"), ("civ2library", "import_save"),
-                     ("civ2library", "put"), ("civ2library", "migrate")):
+                     ("civ2session", "new", "--spec", "{}", "--record-mode", "generic"),
+                     ("civ2session", "resume", "missing"), ("civ2session", "close"),
+                     ("civ2session", "checkpoint"), ("civ2library", "import_save"), ("civ2library", "put")):
             with self.subTest(args=args):
                 result = self.invoke(*args, body={})
                 self.assertEqual(result.get("error"), "desktop_paused", result)

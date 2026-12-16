@@ -1,4 +1,4 @@
-import type { DiplomacyBrief, GameView, TokenCount, UnitBrief, ForeignUnitBrief } from "../src/types.js";
+import type { DiplomacyBrief, GameView, UnitBrief, ForeignUnitBrief } from "../src/types.js";
 
 export type Point = { x: number; y: number };
 export const position = (p: Partial<Point> | undefined): Point | undefined =>
@@ -61,7 +61,7 @@ export function unitText(u: UnitBrief & ForeignUnitBrief, move?: number | null) 
 }
 
 export type Game = {
-  turn_records?: number;
+  turn_records?: 2;
   record_mode?: "managed" | "generic";
   review_only?: boolean;
   id: string;
@@ -72,35 +72,13 @@ export type Game = {
   civ?: string;
   active?: boolean;
 };
-export type RecordRun = {
-  segment: number;
-  target?: string;
-  status?: string;
-  model?: string;
-  adapter?: string;
-  usage?: TokenCount;
-  summary?: string;
-  turn_before?: number;
-  turn_after?: number;
-  duration?: number;
-  ruleHash?: string | null;
-};
-export type Version = { version: number; time?: string; hash?: string };
 export type Index = Game & {
   leader?: string;
-  guide?: string;
-  rule?: string;
-  request?: string;
   spec?: Record<string, unknown>;
-  currentStrategy?: boolean;
   snapshots: string[];
-  strategies: string[];
   turns: number;
   turnPages?: string[];
   turnPageSize?: number;
-  runs: RecordRun[];
-  versions: Version[];
-  ruleHash?: string | null;
 };
 export type Row = {
   turn: number;
@@ -124,8 +102,6 @@ export type Book = {
   rows: Row[];
   pages?: Row[][];
   frames: number[];
-  strategies: number[];
-  current: string;
 };
 export const emptyGame = (): GameView => ({
   connected: false,

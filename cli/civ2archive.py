@@ -90,13 +90,10 @@ def unpack(raw):
                     "spec.json",
                     "log.jsonl",
                     "turns.jsonl",
-                    "brief.md",
                     "saves",
                     "snapshots",
                     "pauses",
-                    "agent",
                     "executions",
-                    "runs",
                 )
                 and stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFREG),
                 "unsafe entry",
@@ -122,7 +119,7 @@ def read_version(root, gid):
         target.parent.parent == root / "games" / ".versions" / gid and target.name == "data",
         "unexpected destination",
     )
-    meta = json.loads((target.parent / "manifest.json").read_text())
+    meta = json.loads((target.parent / "manifest.json").read_text(), object_pairs_hook=record_check.archive_object)
     require(meta["id"] == gid, "wrong manifest")
     files = {}
     for p in target.rglob("*"):
@@ -130,13 +127,12 @@ def read_version(root, gid):
         if p.is_file():
             files[p.relative_to(target).as_posix()] = p.read_bytes()
     require(manifest(files) == meta["files"], "checksum mismatch")
-    session, decisions = _inspect(files, gid, meta["title"])
+    session, executions = _inspect(files, gid, meta["title"])
     require(
         all(session[k] == meta[k] for k in ("turn", "status", "created", "updated")),
         "wrong manifest",
     )
-    # Older manifests stay immutable on disk. Expose their missing history explicitly.
-    require(meta.setdefault("decisions", decisions) == decisions, "wrong decision manifest")
+    require("decisions" not in meta and meta.get("executions") == executions, "wrong execution manifest")
     return meta, files
 
 
@@ -166,7 +162,7 @@ def pause_snapshot(files, name):
     return board
 
 
-def _check_pauses(files, session, decisions):
+def _check_pauses(files, session, executions):
     receipts = session.get("save_receipts", {})
     snapshots = {}
     for path in files:
@@ -180,33 +176,28 @@ def _check_pauses(files, session, decisions):
             snapshots[path] = pause_snapshot(files, path)["turn"]
             require(1 <= snapshots[path] <= session["turn"], "future pause")
     require(all("saves/" + name in files for name in receipts if name.startswith("P")), "missing pause save")
-    if "lifecycle" not in session and "pause" not in session:
-        return
-    require(type(session.get("lifecycle")) is int and session["lifecycle"] == 1, "unknown lifecycle")
     rows = record_check.ordered_rows(files, session["id"], session["turn_records"], mode=session.get("record_mode"))
-    if "saved_seq" in session or "saved_hash" in session:
-        saved = session.get("saved_seq")
-        require(type(saved) is int and 0 <= saved <= len(rows)
-                and session.get("saved_hash") == (rows[saved-1]["hash"] if saved else ""),
-                "wrong save decision")
+    saved = session.get("saved_seq")
+    require(type(saved) is int and 0 <= saved <= len(rows)
+            and session.get("saved_hash") == (rows[saved-1]["hash"] if saved else ""),
+            "wrong save execution")
     point = session.get("pause")
     if "pause" not in session and session["status"] != "paused":
         return  # First run, before the first verified pause.
     require(isinstance(point, dict), "missing pause receipt")
     seq, turn, name = point["seq"], point["turn"], point["snapshot"]
-    require(type(seq) is int and 0 <= seq <= decisions["seq"] and type(turn) is int
+    require(type(seq) is int and 0 <= seq <= executions["seq"] and type(turn) is int
             and point["save"] in receipts and point["save"][1:5] == f"{turn:04}"
             and snapshots.get(name) == turn and hashlib.sha256(files[name]).hexdigest() == point["sha256"],
             "wrong pause evidence")
     anchor = rows[seq-1]["hash"] if seq else ""
-    require(point["hash"] == anchor, "wrong pause decision")
+    require(point["hash"] == anchor, "wrong pause execution")
     if session["status"] == "paused":
         require(point["save"] == session["latest_save"] and turn == session["turn"]
                 and point["instance_id"] == session["instance_id"]
-                and seq == decisions["seq"] and not record_check.unresolved(rows), "stale pause")
-        if "saved_seq" in session:
-            require(not any(row["kind"] == "result" and row.get("dispatched") and row["turn"] == turn
-                            for row in rows[session["saved_seq"]:]), "unsaved actions")
+                and seq == executions["seq"] and not record_check.unresolved(rows), "stale pause")
+        require(not any(row["kind"] == "result" and row.get("dispatched") and row["turn"] == turn
+                        for row in rows[session["saved_seq"]:]), "unsaved actions")
 
 
 def inspect(files, gid, title):
@@ -224,58 +215,54 @@ def _inspect(files, gid, title):
     )
     turn = session["turn"]
     require(type(turn) is int and 1 <= turn <= 9999, "invalid turn")
-    version = record_check.version(session)
-    recorded = version != 0
-    if version == 2:
-        require("saved_seq" in session and "saved_hash" in session, "missing execution position")
-        require(not any(path.split("/")[0].casefold() in ("agent", "runs", "runs.jsonl", "brief.md")
-                        for path in files), "private files in v2 archive")
-    if recorded:
-        # The legacy diagnostic log may contain a public lease view. Managed
-        # writers strip it recursively, including from command diagnostics.
-        for line in files.get("log.jsonl", b"").splitlines():
-            try:
-                json.loads(line, object_pairs_hook=record_check.archive_object)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                # Diagnostics are best-effort. Replay reports truncated lines.
-                continue
+    record_check.version(session)
+    require("saved_seq" in session and "saved_hash" in session, "missing execution position")
+    require(all(re.fullmatch(
+        r"session\.json|spec\.json|(?:turns|log)\.jsonl|executions/(?:head\.json|T[0-9]{4}\.jsonl)"
+        r"|snapshots/T[0-9]{4}\.json(?:\.gz)?|pauses/[a-f0-9]{32}\.json\.gz|saves/[^/]+\.(?i:sav)", path)
+        for path in files), "unexpected execution archive file")
+    for line in files.get("log.jsonl", b"").splitlines():
+        try:
+            json.loads(line, object_pairs_hook=record_check.archive_object)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # Diagnostics are best-effort. Replay reports truncated lines.
+            continue
     latest = session["latest_save"]
     require(latest == f"T{turn:04}.SAV" or re.fullmatch(rf"P{turn:04}(?:-[0-9a-f]{{8}})?\.SAV", latest),
             "inconsistent save")
-    if latest.startswith("P") or "save_receipts" in session:
-        data = files.get("saves/" + latest)
-        receipt = session.get("save_receipts", {}).get(latest)
-        require(data and receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
-                "unverified latest save")
-    hook = record_check.archive_object if recorded else None
+    data = files.get("saves/" + latest)
+    receipt = session.get("save_receipts", {}).get(latest)
+    require(data and receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+            "unverified latest save")
+    hook = record_check.archive_object
     turns = [json.loads(line, object_pairs_hook=hook)["turn"] for line in files["turns.jsonl"].splitlines()]
     require(
         turns
         and all(type(t) is int for t in turns)
-        and (not recorded or turns[0] == 1)
+        and (session.get("imported") or turns[0] == 1)
         and 1 <= turns[0] <= turn
         and turns == list(range(turns[0], turn + 1)),
         "missing turn",
     )
+    if session.get("imported"):
+        original = files.get("saves/import.SAV")
+        require(original and session.get("save_receipts", {}).get("import.SAV") ==
+                dict(bytes=len(original), sha256=hashlib.sha256(original).hexdigest())
+                and int.from_bytes(original[28:30], "little") == turns[0], "unverified native import")
+    else:
+        require("saves/import.SAV" not in files, "unexpected native import")
     for t in turns:
         tag = f"T{t:04}"
         data = files.get(f"saves/{tag}.SAV")
         require(data, "missing save")
         receipt = session.get("save_receipts", {}).get(tag + ".SAV")
-        if recorded or receipt is not None:
-            require(receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
-                    "turn save changed")
-        board = snapshot(files, t)
-        if recorded:
-            require(complete_snapshot(board), "incomplete player snapshot")
-        elif "player_view" in board:
-            require(player_snapshot(board), "invalid player snapshot")
-    decisions = record_check.validate(files, gid, version or 1, mode=session.get("record_mode"))
-    if recorded:
-        _check_pauses(files, session, decisions)
-    require(recorded or not decisions["seq"], "unversioned decisions")
-    decisions["format"] = f"v{version}" if recorded else "legacy"
-    return session, decisions
+        require(receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+                "turn save changed")
+        require(complete_snapshot(snapshot(files, t)), "incomplete player snapshot")
+    executions = record_check.validate(files, gid, mode=session["record_mode"])
+    _check_pauses(files, session, executions)
+    executions["format"] = "v2"
+    return session, executions
 
 
 def sync(
@@ -305,21 +292,19 @@ def sync(
             )
             require(prev["host"] == (host or url.rstrip("/")), "identity conflict")
         for n, b in old.items():
-            if re.fullmatch(r"saves/[TP][0-9]+(?:-[0-9a-f]{8})?\.SAV", n):
+            if n == "saves/import.SAV" or re.fullmatch(r"saves/[TP][0-9]+(?:-[0-9a-f]{8})?\.SAV", n):
                 require(files.setdefault(n, b) == b, "historical save conflict")
             elif n.startswith(("snapshots/", "pauses/")):
                 require(files.setdefault(n, b) == b, "historical snapshot conflict")
-            elif n.startswith((record_check.PREFIX, record_check.EXECUTIONS)) and n.endswith(".jsonl"):
+            elif n.startswith(record_check.EXECUTIONS) and n.endswith(".jsonl"):
                 # A consistent new chain alone cannot rule out replacement of a
                 # previously verified line. Keep the prior bytes as the trust anchor.
-                require(files.get(n, b"").startswith(b), "historical decision conflict")
-        s, decisions = _inspect(files, gid, title)
-        if prev and prev["decisions"]["format"] in ("v1", "v2"):
-            require(decisions["format"] == prev["decisions"]["format"], "decision format downgrade")
+                require(files.get(n, b"").startswith(b), "historical execution conflict")
+        s, executions = _inspect(files, gid, title)
+        if prev:
             prior = json.loads(old["session.json"])
-            require(s.get("record_mode") == prior.get("record_mode"), "execution mode changed")
-            if "lifecycle" in prior:
-                require(s.get("lifecycle") == 1, "lifecycle downgrade")
+            require(s["record_mode"] == prior["record_mode"] and s.get("imported") == prior.get("imported"),
+                    "execution mode changed")
         require(s["turn"] >= minimum, "behind checkpoint")
         if validate:
             validate(s, files)
@@ -334,7 +319,7 @@ def sync(
             updated=s["updated"],
             retained=sorted(set(files) - source),
             files=manifest(files),
-            decisions=decisions,
+            executions=executions,
         )
         if prev:
             require(
@@ -383,36 +368,16 @@ def _visible_windows(obj):
 
 
 def _visible_board(board):
-    if "player_view" in board:
-        require(player_snapshot(board), "invalid player snapshot")
-        return {**board, **_visible_windows(board)}  # Archive parsing rejects leases.
-    # The save and the chained decision history stay intact on disk. Old
-    # boards have no evidence for tile, foreign entity or modal visibility.
-    out = _pick(board, "ok in_game turn year human difficulty human_turn move_unit")
-    out["visibility"] = "legacy-limited"
-    civ = board.get("civ")
-    if isinstance(civ, dict):
-        out["civ"] = _pick(civ, "name leader title gold tax_rate science_rate lux_rate government "
-                           "research research_name future_techs")
-        if isinstance(civ.get("techs"), list) and all(type(x) is int for x in civ["techs"]):
-            out["civ"]["techs"] = civ["techs"]
-    for key, fields in (("cities", "name x y size building building_name"),
-                        ("units", "x y type name moves_left orders veteran att def"),
-                        ("diplomacy", "civ name status embassy")):
-        if key in board:
-            out[key] = _rows(board, key, fields)
-    return out
+    require(player_snapshot(board), "invalid player snapshot")
+    return {**board, **_visible_windows(board)}
 
 
-def _visible_decision(row, verified):
+def _visible_execution(row, verified):
     # Hash/prev identify the original chained records, not this projection.
-    out = _pick(row, "v id instance_id turn seq kind request_id at source prev hash plan_id text replaces "
-                "reason decision step command ok error effect raw_ok raw_error dispatched acknowledgement "
+    out = _pick(row, "v id instance_id turn seq kind request_id at source prev hash "
+                "command ok error effect raw_ok raw_error dispatched acknowledgement "
                 "action_applied requires_response window_resolved turn_before turn_after turn_advanced "
-                "observation_error confirms from_turn evidence_request_id observed_turn resolved action_digest")
-    for key, item_type in (("steps", str), ("cancelled", int), ("skipped", int)):
-        if isinstance(row.get(key), list) and all(type(x) is item_type for x in row[key]):
-            out[key] = row[key]
+                "observation_error confirms from_turn evidence_request_id observed_turn action_digest")
     args = row.get("args")
     if isinstance(args, dict):
         out["args"] = _pick(args, "unit x y city order item item_id tax science dialog_id option text")
@@ -440,13 +405,12 @@ def _visible_config(spec):
 
 
 def review(root, gid, turn=None):
-    """Summarize locally. Return private decisions and a player view only for a requested turn."""
+    """Summarize locally. Return executions and a player view only for a requested turn."""
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", gid), "invalid id")
     meta, files = read_version(root, gid)
     require(meta, "not archived")
     session = json.loads(files["session.json"])
-    v2 = session.get("turn_records") == 2
-    prefix = record_check.EXECUTIONS if v2 else record_check.PREFIX
+    prefix = record_check.EXECUTIONS
     rows = [json.loads(line) for line in files["turns.jsonl"].splitlines()]
     if turn is not None:
         require(type(turn) is int and 1 <= turn <= 9999, "invalid replay turn")
@@ -455,8 +419,8 @@ def review(root, gid, turn=None):
         if not rows:
             require(f"{prefix}T{turn:04}.jsonl" in files, "turn not archived")
             rows = [{"turn": turn}]
-    # The older diagnostic log is best-effort. A partial last line must not
-    # conceal a separately verified decision chain or a stable player board.
+    # The diagnostic log is best-effort. A partial last line must not
+    # conceal a separately verified execution chain or a stable player board.
     commands = Counter()
     invalid_commands = 0
     for line in files.get("log.jsonl", b"").splitlines():
@@ -476,12 +440,10 @@ def review(root, gid, turn=None):
         latest_save="saves/" + session["latest_save"],
         commands=commands,
         invalid_commands=invalid_commands,
-        decisions=meta["decisions"],
+        executions=meta["executions"],
         turns=[],
     )
-    if v2:
-        report["executions"] = report.pop("decisions")
-        report["record_mode"] = session["record_mode"]
+    report["record_mode"] = session["record_mode"]
     for row in rows:
         tag = f'T{row["turn"]:04}'
         entry = _pick(row, "turn time year gold tax science lux government research techs units")
@@ -494,21 +456,17 @@ def review(root, gid, turn=None):
             if (all(type(row.get(k)) is int for k in ("beakers", "cost"))
                     and row["cost"] > 0 and 0 <= row["beakers"] <= row["cost"]):
                 entry.update(_pick(row, "beakers cost"))
-        if not v2:
-            name = f"agent/strategy/{tag}.md"
-            entry["strategy"] = name if files.get(name) else None
         name = f"{prefix}{tag}.jsonl"
         lines = files.get(name, b"")
-        label = "execution" if v2 else "decision"
-        entry[label + "_file"] = name if lines else None
-        entry[label + "_count"] = lines.count(b"\n")
+        entry["execution_file"] = name if lines else None
+        entry["execution_count"] = lines.count(b"\n")
         saved = f"saves/{tag}.SAV"
         entry["save"] = saved if saved in files and row["turn"] <= session["turn"] else None
         if turn is not None:
             board = _visible_board(snapshot(files, turn)) if entry["save"] else None
             entry["snapshot"] = board
             verified = board is not None and board.get("player_view") == 1
-            entry[label + "s"] = [_visible_decision(json.loads(line), verified) for line in lines.splitlines()]
+            entry["executions"] = [_visible_execution(json.loads(line), verified) for line in lines.splitlines()]
         report["turns"].append(entry)
     return report
 
@@ -539,7 +497,7 @@ def main():
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--host-id")
-    parser.add_argument("--turn", type=int, help="replay only: include this turn's private decisions and state")
+    parser.add_argument("--turn", type=int, help="replay only: include this turn's executions and state")
     args = parser.parse_args()
     require(args.turn is None or args.action == "replay", "--turn requires replay")
     root = args.root.resolve()

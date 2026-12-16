@@ -16,7 +16,6 @@ import { DEFAULT_PIPE } from "./pipe.js";
 import { listenLines } from "./lan.js";
 import { createLeaseSync } from "./lease-sync.js";
 import { bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
-import { validatePlayerToken } from "./player.js";
 import { loadPlayTools } from "./play.js";
 import { createRouter } from "./routes.js";
 import type { GameView, GatewayView, Snapshot } from "./types.js";
@@ -29,7 +28,6 @@ export type DashboardOptions = {
   host: string;
   port: number;
   token: string;
-  playerToken?: string;
   python: string;
   ctl: string;
   session: string;
@@ -55,7 +53,7 @@ function sleep(ms: number) {
 }
 
 export async function startDashboard(options: DashboardOptions): Promise<RunningDashboard> {
-  validatePlayerToken(options.token, options.playerToken);
+  if (options.token !== options.token.trim()) throw Error("DASHBOARD_TOKEN 不能带首尾空格");
   if (!bindAllowed(options.host, options.token)) {
     throw new Error("监听局域网地址时必须设置 DASHBOARD_TOKEN");
   }
@@ -72,7 +70,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     options.skipLeaseSync ? async () => true : lease.confirm, options.gamesDir);
   const snapshot: Snapshot = {
     game: { ...EMPTY, state_version: 0 }, session: null, gateway: { lan, ...gate.view() },
-    run: null, earlier: null, prompt: "", thoughts: [], actions: [], commands: [],
+    commands: [],
   };
   const clients = new Set<ServerResponse>();
 
@@ -130,7 +128,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     readSnapshot: () => snapshot.game,
     onActivity: markWrite,
   };
-  const mcp = createMcpHandler(deps, options.token, { playerToken: options.playerToken });
+  const mcp = createMcpHandler(deps, options.token);
   const host = typeof options.desktop === "string" ? desktopHost(options, pipePath, options.desktop) : options.desktop;
   const desktop = new Desktop(gate, options.gamesDir, host, () => {
     game.markWrite("desktop");
@@ -195,7 +193,6 @@ function optionsFromEnv(): DashboardOptions {
     host: process.env.DASHBOARD_HOST || "127.0.0.1",
     port: Number(process.env.DASHBOARD_PORT || 4732),
     token: process.env.DASHBOARD_TOKEN || "",
-    playerToken: process.env.DASHBOARD_PLAYER_TOKEN,
     python: process.env.CIV2AGENT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
     ctl: path.join(AGENT, "cli", "civ2ctl.py"),
     session: path.join(AGENT, "cli", "civ2session.py"),
@@ -239,4 +236,4 @@ if (invokedDirectly()) {
   });
 }
 
-export type { CommandView, RunView, SessionView, ThoughtView } from "./types.js";
+export type { CommandView, SessionView } from "./types.js";

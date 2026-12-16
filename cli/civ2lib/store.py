@@ -64,12 +64,37 @@ def session_dir(text):
     return path
 
 
-def load(path):
-    session = json.loads((path / "session.json").read_text(encoding="utf-8"))
-    version = record_check.version(session)
-    if version != 2 and (path / record_check.EXECUTIONS).exists():
-        raise ValueError("execution history on unversioned or v1 game")
+def load(path, *, allow_review=False):
+    """Only the game list accepts the separate, non-playable review format."""
+    file = path / "session.json"
+    if file.is_symlink() or path.is_symlink():
+        raise ValueError("invalid session location")
+    session = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=record_check.archive_object)
+    if not isinstance(session, dict):
+        raise ValueError("invalid session object")
+    if session.get("id") != path.name:
+        raise SessionError("wrong_game", "游戏局记录与局号不符")
+    if any((path / name).exists() for name in ("agent", "brief.md", "runs", "runs.jsonl", "decisions")):
+        raise ValueError("mixed execution history")
+    if "review_only" in session or "review_format" in session:
+        if (allow_review and session.get("review_only") is True and type(session.get("review_format")) is int
+                and session["review_format"] == 2 and session.get("status") == "paused"
+                and session.keys() <= {"id", "title", "turn", "year", "created", "identity", "status",
+                                       "review_only", "review_format"}):
+            return session
+        raise ValueError("not a playable game")
+    record_check.version(session)
+    head = path / record_check.EXECUTION_HEAD
+    if not head.is_file() or head.is_symlink() or head.parent.is_symlink():
+        raise ValueError("missing or invalid execution history")
     return session
+
+
+def create(path, session):
+    record_check.version(session)
+    (path / record_check.EXECUTIONS).mkdir()
+    write_json(path / record_check.EXECUTION_HEAD, dict(seq=0, hash=""))
+    save(path, session)
 
 
 def save(path, session):

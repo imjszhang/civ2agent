@@ -329,7 +329,8 @@ test("a read that was in flight when close confirmed exit cannot restore the old
 test("changing instance ID in the same folder invalidates the session even on the same turn", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "follow-game-"));
   const dir = path.join(root, "example");
-  await mkdir(dir);
+  await mkdir(path.join(dir,"executions"),{recursive:true});
+  await writeFile(path.join(dir,"executions","head.json"),JSON.stringify({seq:0,hash:""}));
   const snapshot = { game: { ...EMPTY }, session: null } as Snapshot;
   let switches = 0;
   const follow = createSessionFollower(root, snapshot, () => {}, () => switches++);
@@ -337,7 +338,7 @@ test("changing instance ID in the same folder invalidates the session even on th
     for (const instance_id of ["a".repeat(32), "b".repeat(32)]) {
       const lock = { id: "example", instance_id, dir, since: "today" };
       await writeFile(path.join(root, ".active"), JSON.stringify(lock));
-      await writeFile(path.join(dir, "session.json"), JSON.stringify({ ...lock, turn: 3, game_pid: 42 }));
+      await writeFile(path.join(dir, "session.json"), JSON.stringify({ ...lock, turn:3, game_pid:42, turn_records:2,lifecycle:1,record_mode:"generic" }));
       await follow();
       assert.equal(snapshot.session?.instance_id, instance_id);
       assert.equal(snapshot.session?.game_pid, 42);

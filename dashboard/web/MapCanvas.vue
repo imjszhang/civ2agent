@@ -15,12 +15,11 @@ const canvas = ref<HTMLCanvasElement>(),
 const preview = props.preview ? demoFrame(48) : undefined;
 const view = computed(() => preview || a.board);
 const painter = new Painter(!props.preview);
-const layers = reactive<Layers>({ grid: false, units: true, cities: true, plans: true });
+const layers = reactive<Layers>({ grid: false, units: true, cities: true });
 const layerText = {
   grid: "菱形格网",
   cities: "城市名称",
   units: "可见单位",
-  plans: "计划位置",
 };
 const hover = ref<Point>(),
   pointer = ref<Point>();
@@ -83,7 +82,6 @@ function draw(now: number) {
     growing,
     hover: hover.value,
     selected: props.preview ? undefined : a.featured,
-    markers: props.preview ? [] : a.markers,
     progress,
   });
   if (tween || (progress < 1 && (fresh.value.length || growing.size || reveal))) redraw();
@@ -192,7 +190,7 @@ watch(
     if (!v && !view.value.tiles.length) setData();
   }
 );
-watch([layers, hover, fresh, () => a.markers, () => a.featured], redraw);
+watch([layers, hover, fresh, () => a.featured], redraw);
 watch(
   () => a.source,
   () => {

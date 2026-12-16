@@ -94,7 +94,6 @@ async function importPack() {
         </div>
         <div class="buttons">
           <button class="link" @click="a.open('record', g.id)">复盘</button>
-          <button v-if="g.turn_records !== 2" class="link" @click="a.rules({ id: g.id, mode: g.active ? 'live' : 'record' })">法则</button>
           <a class="link" :href="'/pack/' + encodeURIComponent(g.id) + '?mode=review'" download>分享包</a>
           <a
             v-if="!g.review_only"

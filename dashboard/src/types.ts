@@ -9,6 +9,9 @@ export type RuntimeEvent = {
 };
 
 export type GameView = {
+  /** Historical frames lacking a verified player view have limited detail. */
+  visibility?: "legacy-limited";
+  human?: number;
   id?: string | null;
   instance_id?: string | null;
   process_id?: number | null;
@@ -49,12 +52,15 @@ export type CivBrief = {
   science_rate?: number;
   lux_rate?: number;
   research_name?: string;
-  beakers?: number;
-  research_cost?: number;
+  beakers?: number | null;
+  research_cost?: number | null;
   government?: number;
   future_techs?: number;
   techs?: number[];
+  tech_names?: string[] | null;
 };
+
+export type CityOutput = { food: number; shields: number; trade: number };
 
 export type CityBrief = {
   id?: number;
@@ -64,24 +70,26 @@ export type CityBrief = {
   y?: number;
   size?: number;
   building_name?: string;
-  food?: number;
-  shields?: number;
-  improvements?: number[];
+  food?: null;
+  shields?: null;
+  improvements?: null;
+  improvement_names?: string[] | null;
+  output?: CityOutput | null;
 };
 
 export type UnitBrief = {
-  role?: number;
+  role?: null;
   index?: number;
   name?: string;
   x?: number;
   y?: number;
   moves_left?: number;
   orders?: number;
-  hp_lost?: number;
+  hp_lost?: null;
   veteran?: boolean;
   att?: number;
   def?: number;
-  home?: number;
+  home?: number | null;
 };
 
 export type ForeignUnitBrief = {
@@ -89,25 +97,21 @@ export type ForeignUnitBrief = {
   name?: string;
   x?: number;
   y?: number;
-  orders?: number;
-  health?: number;
-  stacked?: boolean;
-  automated?: boolean;
 };
 
 export type ForeignCityBrief = {
-  owner?: number;
-  name?: string;
+  owner?: number | null;
+  name?: string | null;
   x?: number;
   y?: number;
   size?: number;
 };
 
-/** Explored square as the player last saw it. `t` and `f` are the protocol bytes. */
+/** Explored square. Unknown terrain is null even if some features are known. */
 export type TileBrief = {
   x: number;
   y: number;
-  t: number;
+  t: number | null;
   f: number;
 };
 
@@ -125,7 +129,7 @@ export type DialogBrief = {
   selected?: number;
   options?: { index?: number; text?: string; disabled?: boolean; checked?: boolean; list?: number; icon?: boolean }[];
   buttons?: string[];
-  edits?: string[];
+  edits?: { index: number; text: string }[];
 };
 
 export type SessionView = {

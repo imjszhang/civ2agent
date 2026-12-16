@@ -127,6 +127,13 @@ class Manifest(unittest.TestCase):
         self.assertNotIn("out", state["input_schema"]["properties"])
         self.assertIn("only", state["input_schema"]["properties"])
 
+    def test_activate_uses_observed_dialog_option(self):
+        activate = next(t for t in civ2ctl.manifest()["tools"] if t["name"] == "activate")
+        description = activate["description"]
+        for field in ("dialog", "options", "id", "index", "selected"):
+            self.assertIn(field, description)
+        self.assertNotIn("#index", description)
+
     def test_repeatable_flags_are_arrays(self):
         respond = next(t for t in civ2ctl.manifest()["tools"] if t["name"] == "respond")
         self.assertEqual(respond["input_schema"]["properties"]["edit"]["type"], "array")

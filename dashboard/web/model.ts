@@ -1,4 +1,4 @@
-import type { CityBrief, DiplomacyBrief, GameView, TokenCount, UnitBrief, ForeignUnitBrief } from "../src/types.js";
+import type { DiplomacyBrief, GameView, TokenCount, UnitBrief, ForeignUnitBrief } from "../src/types.js";
 
 export type Point = { x: number; y: number };
 export const position = (p: Partial<Point> | undefined): Point | undefined =>
@@ -21,7 +21,7 @@ export const difficulties = {
 };
 export const sizes = { small: "小", medium: "中", large: "大" };
 const inks = ["#445964", "#2d5680", "#5d4784", "#1d6866", "#71421f", "#345a37", "#7f4367", "#425883"];
-export const foreignInk = (civ?: number) => inks[civ ?? 0] || inks[0];
+export const foreignInk = (civ?: number | null) => inks[civ ?? -1] || "#64615d";
 export const status: Record<string, string> = {
   running: "进行中",
   active: "进行中",
@@ -40,13 +40,12 @@ export const status: Record<string, string> = {
   none: "无条约",
 };
 export const formatStatus = (s?: string) => (s ? status[s] || s : "未知");
-export const built = (bits: number[] = []) =>
-  Array.isArray(bits) ? bits.reduce((n, b) => n + (b & 255).toString(2).replace(/0/g, "").length, 0) : 0;
 export function unitText(u: UnitBrief & ForeignUnitBrief, move?: number | null) {
-  const order: Record<number, string> = { [-1]: "待命", 0: "待命", 1: "设防中", 2: "已设防", 3: "睡眠", 6: "灌溉" };
+  if ("civ" in u) return u.civ != null ? "文明 " + u.civ : "所属文明未知";
+  const order: Record<number, string> = { [-1]: "未显示命令", 0: "待命", 1: "设防中", 2: "已设防", 3: "睡眠", 6: "灌溉" };
   let left = "";
-  if (u.moves_left != null) {
-    const m = move || 1,
+  if (u.moves_left != null && u.moves_left >= 0 && move != null && move > 0) {
+    const m = move,
       n = Math.floor(u.moves_left / m),
       r = u.moves_left % m;
     left = "移动 " + (r ? (n ? n + " " : "") + r + "/" + m : n);
@@ -55,12 +54,7 @@ export function unitText(u: UnitBrief & ForeignUnitBrief, move?: number | null) 
     left,
     u.orders == null ? "" : order[u.orders] || "命令 " + u.orders,
     u.veteran && "老兵",
-    u.hp_lost ? "伤 " + u.hp_lost : "",
-    u.health != null && "生命 " + u.health + "%",
-    u.att != null && "攻 " + u.att + " 防 " + u.def,
-    u.stacked && "叠放",
-    u.automated && "自动",
-    u.civ != null && "文明 " + u.civ,
+    u.att != null && u.def != null && "攻 " + u.att + " 防 " + u.def,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -110,7 +104,7 @@ export type Row = {
   turn: number;
   year?: number;
   gold?: number;
-  cities?: { name?: string; size?: number; building?: string }[];
+  cities?: { name?: string; size?: number; building?: string; x?: number; y?: number }[];
   units?: number;
   techs?: number;
   government?: number;
@@ -119,8 +113,8 @@ export type Row = {
   lux?: number;
   diplomacy?: DiplomacyBrief[];
   research?: string;
-  beakers?: number;
-  cost?: number;
+  beakers?: number | null;
+  cost?: number | null;
   label?: string;
 };
 export type Book = {
@@ -162,7 +156,7 @@ export function boardRow(view: GameView): Row {
     research: civ?.research_name,
     beakers: civ?.beakers,
     cost: civ?.research_cost,
-    cities: view.cities.map((c) => ({ name: c.name, size: c.size, building: c.building_name })),
+    cities: view.cities.map((c) => ({ name: c.name, size: c.size, building: c.building_name, x: c.x, y: c.y })),
     techs: civ?.techs?.length,
     units: view.units.length,
     diplomacy: view.diplomacy,
@@ -171,8 +165,15 @@ export function boardRow(view: GameView): Row {
     lux: civ?.lux_rate,
   };
 }
-export const hasCity = (c: CityBrief, row?: Row) => row?.cities?.some((city) => city.name === c.name);
-export const population = (row?: Row) => row?.cities?.reduce((sum, c) => sum + (c.size || 0), 0);
+export function uniqueNamed<T extends { name?: string }>(cities?: T[], name?: string): T | undefined {
+  if (!name || !cities) return;
+  const matches = cities.filter((c) => c.name === name);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+export function cityScale(row?: Row) {
+  if (!row?.cities || row.cities.some((c) => c.size == null)) return undefined;
+  return row.cities.reduce((sum, c) => sum + c.size!, 0);
+}
 
 export type Change = {
   title: string;
@@ -188,7 +189,7 @@ export function changes(before: Row | undefined, now: Row): Change[] {
   const old = before?.cities;
   if (old && now.cities) {
     for (const city of now.cities) {
-      if (!hasCity(city, before))
+      if (uniqueNamed(now.cities, city.name) && !old.some((c) => c.name === city.name))
         out.push({
           kind: "cityAdded",
           title: "新增城市 " + city.name,
@@ -198,13 +199,14 @@ export function changes(before: Row | undefined, now: Row): Change[] {
         });
     }
     for (const city of old) {
-      if (!hasCity(city, now)) out.push({ title: city.name + " 离开名册", icon: "arch", value: "城市 −1" });
+      if (uniqueNamed(old, city.name) && !now.cities.some((c) => c.name === city.name))
+        out.push({ title: city.name + " 离开名册", icon: "arch", value: "城市 −1" });
     }
     for (const city of now.cities) {
-      const was = old.find((c) => c.name === city.name);
+      const was = uniqueNamed(now.cities, city.name) && uniqueNamed(old, city.name);
       if (was?.size != null && city.size != null && was.size !== city.size)
         out.push({
-          title: city.name + (was.size < city.size ? "人口增长" : "人口减少"),
+          title: city.name + (was.size < city.size ? "规模增长" : "规模减少"),
           icon: "trend",
           city: city.name,
           value: was.size + " → " + city.size,
@@ -241,7 +243,7 @@ export function changes(before: Row | undefined, now: Row): Change[] {
   if (now.research && before?.research !== now.research)
     out.push({ title: "研究 " + now.research, icon: "flask", value: "科研" });
   for (const c of now.cities || []) {
-    const was = old?.find((w) => w.name === c.name);
+    const was = uniqueNamed(now.cities, c.name) && uniqueNamed(old, c.name);
     if (c.building && (was || !before) && was?.building !== c.building)
       out.push({ title: c.name + "生产" + c.building, icon: "arch", value: "生产", city: c.name });
   }
@@ -274,7 +276,7 @@ export function milestones(rows: Row[], max = 12): number[] {
     if (r.cities?.length !== prev.cities?.length) return 5;
     if (r.diplomacy?.length !== prev.diplomacy?.length) return 4;
     if (r.techs !== prev.techs) return 3;
-    if (population(r) !== population(prev)) return 2;
+    if (cityScale(r) !== cityScale(prev)) return 2;
     return r.research !== prev.research ? 1 : 0;
   }
   // Opening and closing shots are fixed. Pick the most consequential change

@@ -65,7 +65,10 @@ export function createGameFollower(
         showGame({ ...snapshot.game, busy: true, running: null, fresh: false, reason: "读取超时，现场待确认" });
       }, VIEW_DEADLINE_MS);
       try {
-        const read = await readGame(pipePath, snapshot.game.connected ? snapshot.game : null, cursor, afterWrite, Date.now(),
+        const reuse = snapshot.game.connected && (snapshot.game.id ?? null) === (session?.id ?? null) &&
+          (snapshot.game.instance_id ?? null) === (session?.instance_id ?? null);
+        const read = await readGame(pipePath, reuse ? snapshot.game : null,
+          reuse ? cursor : { tilesAt: 0, protocol: null }, afterWrite, Date.now(),
           gate.view().desktop?.phase === "foreground");
         if (!valid()) return;
         const same = await sameSession();

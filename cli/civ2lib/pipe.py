@@ -5,10 +5,10 @@ import re
 import time
 from pathlib import Path
 
-from civ2lib.board import without_lease
+from civ2lib.board import player_read, without_lease
 from civ2lib.config import active_session
 
-PIPE = r"\\.\pipe\civ2agent-v6"
+PIPE = r"\\.\pipe\civ2agent-v6-player1"
 PROTOCOL = 6
 
 EXIT_OK = 0
@@ -98,6 +98,13 @@ def transact(payload, connect_s=10.0):
     return exchange(payload, connect_s)
 
 
+def _wire_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field")
+    return obj
+
+
 def exchange(payload, connect_s):
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     deadline = time.time() + connect_s
@@ -129,10 +136,14 @@ def exchange(payload, connect_s):
     if not line:
         return fail("not_connected", "游戏没有响应就断开了连接")
     try:
-        response = json.loads(line)
-    except ValueError:
-        return fail("cli_fault", "游戏返回的不是 JSON", raw=line[:200])
+        response = json.loads(line, object_pairs_hook=_wire_object)
+    except (ValueError, RecursionError):
+        return fail("cli_fault", "游戏返回的不是 JSON")
+    if not isinstance(response, dict):
+        return fail("cli_fault", "游戏响应格式异常")
     response.pop("id", None)
+    if not player_read(payload.get("op"), response):
+        return fail("protocol_mismatch", "无法确认玩家视角，请配套更新 DLL")
     return response
 
 def wait_ready(in_game, wait_s):

@@ -1,3 +1,4 @@
+import { reviewBoard, visibleTurn } from "./visible.js";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -180,7 +181,7 @@ async function index(dir: string, page: boolean): Promise<CliResult> {
 async function turns(dir: string, offset: number | undefined, limit: number | undefined): Promise<CliResult> {
   const rows = lines(await readText(path.join(dir, "turns.jsonl")));
   const page = windowOf(rows, offset, limit, 40, TURN_PAGE_SIZE);
-  return { ok: true, ...page, rows: page.rows.map(parseLine) };
+  return { ok: true, ...page, rows: page.rows.map(line=>visibleTurn(parseLine(line))) };
 }
 
 async function markdown(dir: string, relative: string, field: string): Promise<CliResult> {
@@ -212,7 +213,7 @@ async function snapshot(dir: string, turn: number | undefined): Promise<CliResul
     const state = record(JSON.parse(text));
     if (!state || state.turn !== turn) return usage(`快照 ${tag} 回合不符`);
     delete state.lease;
-    return { ok: true, turn, snapshot: state };
+    return { ok: true, turn, snapshot: reviewBoard(state) };
   } catch {
     return usage(`快照 ${tag} 不是 JSON`);
   }

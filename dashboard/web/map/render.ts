@@ -1,5 +1,5 @@
 import type { CityBrief, GameView, TileBrief } from "../../src/types";
-import { built, foreignInk, key, position, same, type Point } from "../model";
+import { foreignInk, key, position, same, type Point } from "../model";
 import { W, H, bounds, project, random, type Camera } from "./grid";
 import { flag, line, oval, pen, town, type Brush } from "./art";
 import { gridFor, makeRelief, mapPixels, type Bitmap, type Relief } from "./terrain";
@@ -10,7 +10,7 @@ const ink = "#112d32",
   paper = "#fff1c7";
 const font = '"PingFang SC","Microsoft YaHei",system-ui,sans-serif';
 export type Hit = Point & { left: number; top: number; right: number; bottom: number };
-export type Layers = { grid: boolean; units: boolean; cities: boolean; plans: boolean; bonuses: boolean };
+export type Layers = { grid: boolean; units: boolean; cities: boolean; plans: boolean };
 export type Drawing = {
   view: GameView;
   selected?: Point;
@@ -283,13 +283,6 @@ export class Painter {
     }
     c.fillStyle = c.createPattern(this.grain, "repeat")!;
     c.fillRect(0, 0, w, h);
-    if (layers.bonuses && !overview)
-      for (const t of this.tiles.values()) {
-        if (t.t & 64 || !onScreen(screen(t))) continue;
-        const p = screen(t);
-        oval(c, p.x, p.y, 5, 5, ink);
-        label(c, "✦", p.x, p.y, 9, gold);
-      }
     if (hover && this.tiles.has(key(hover))) cell(c, screen(hover), scale, false);
     const cities: (CityBrief & Point & { foreign?: string })[] = [];
     for (const [list, foreign] of [
@@ -303,6 +296,7 @@ export class Painter {
           cities.push({
             ...city,
             ...p,
+            name: city.name || (foreign ? "曾见城市" : undefined),
             foreign: foreign ? foreignInk("owner" in city ? city.owner : undefined) : undefined,
           });
       }
@@ -348,7 +342,7 @@ export class Painter {
         oval(c, 0, 0, 4.2, 4.2, city.foreign || red);
       } else {
         c.scale(n, n * (0.33 + 0.67 * rise));
-        town(c, Math.round(growth), built(city.improvements), city.foreign, rise, view.year);
+        town(c, Math.round(growth), city.improvement_names?.length ?? 0, city.foreign, rise, view.year);
       }
       c.restore();
       hit(city, point.x, point.y - 19 * n, Math.max(14, n * 70), Math.max(16, n * 55));
@@ -358,7 +352,7 @@ export class Painter {
     if (layers.units && (!overview || scale > 0.25)) {
       const stacks = new Map<
         string,
-        { point: Point; count: number; active: boolean; color: string; name?: string; stacked: boolean }
+        { point: Point; count: number; active: boolean; color: string; name?: string }
       >();
       for (const [list, foreign] of [
         [view.foreignUnits, true],
@@ -374,12 +368,11 @@ export class Painter {
             count: (old?.count || 0) + 1,
             active: !!(old?.active || active),
             color: foreign ? foreignInk("civ" in u ? u.civ : undefined) : red,
-            stacked: "stacked" in u && !!u.stacked,
             name: active || !old?.active ? u.name : old.name,
           });
         }
       }
-      for (const { point, count, active, color, name, stacked } of stacks.values()) {
+      for (const { point, count, active, color, name } of stacks.values()) {
         const p = screen(point),
           near = sites.has(key(point));
         if (near && !close && !active) continue;
@@ -387,7 +380,6 @@ export class Painter {
         c.translate(p.x + (near ? 29 : 0), p.y - (near ? 36 : 3));
         c.scale(overview ? 0.62 : 1, overview ? 0.62 : 1);
         if (active) ring(c, 0, -7, 16);
-        if (stacked) pen(c, "M-7 -22Q5 -26 15 -22V-10Q14 -3 5 2Z", color, paper, 1.4);
         pen(c, "M-11 -19Q0 -23 11 -19V-7Q10 0 0 5Q-10 0 -11 -7Z", color, paper, 1.4);
         label(c, count > 1 ? String(count) : name?.slice(0, 1) || "·", 0, -8, 12, paper);
         if (!near && name && (close || (scale > 1.4 && active))) {

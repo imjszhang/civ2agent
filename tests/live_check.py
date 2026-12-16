@@ -147,7 +147,7 @@ def wait_city_window_closed():
 
 
 def found_city(state):
-    settler = next((u for u in state.get("units") or [] if u.get("role") == 5), None)
+    settler = next((u for u in state.get("units") or [] if u.get("name") in ("拓荒者", "移民", "Settlers")), None)
     if not check("a settler to found with", settler is not None):
         return None
     r = cli("found-city", "--unit", str(settler["index"]))

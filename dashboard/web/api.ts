@@ -85,6 +85,7 @@ export async function loadBook(id: string, previous?: Book): Promise<Book> {
 export async function loadFrame(id: string, turn: number): Promise<GameView> {
   const { snapshot: s } = await read<{
     snapshot: {
+      visibility?: GameView["visibility"];
       year: number;
       turn: number;
       civ?: GameView["civ"];
@@ -100,13 +101,14 @@ export async function loadFrame(id: string, turn: number): Promise<GameView> {
   }>(id, "snapshot", { turn });
   return {
     ...emptyGame(),
+    visibility: s.visibility,
     inGame: true,
     turn: s.turn,
     year: s.year,
     civ: s.civ || null,
     cities: items(s.cities).filter((c) => typeof c.name === "string"),
     units: items(s.units).filter((u) => !u.name || typeof u.name === "string"),
-    foreignCities: items(s.foreign_cities).filter((c) => typeof c.name === "string"),
+    foreignCities: items(s.foreign_cities).filter((c) => c.name == null || typeof c.name === "string"),
     foreignUnits: items(s.foreign_units).filter((u) => !u.name || typeof u.name === "string"),
     tiles: items(s.tiles),
     diplomacy: items(s.diplomacy),

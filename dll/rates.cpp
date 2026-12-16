@@ -19,7 +19,7 @@ int TaxField(char* w, int offset) { return *reinterpret_cast<int*>(w + offset); 
 
 std::string TaxWindowJson() {
   char* w = TaxWindow();
-  if (!w) return "null";
+  if (!w || TaxField(w, kTaxWinCiv) != Human()) return "null";
   return "{\"max_rate\":" + std::to_string(TaxField(w, kTaxWinMaxRate)) + ",\"tax_rate\":" +
          std::to_string(TaxField(w, kTaxWinTax)) + ",\"science_rate\":" + std::to_string(TaxField(w, kTaxWinScience)) +
          ",\"lux_rate\":" + std::to_string(TaxField(w, kTaxWinLux)) + "}";

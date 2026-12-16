@@ -73,7 +73,7 @@ test("page review supports compressed snapshots, rejects missing or mismatched t
   const sample = await game();
   t.after(sample.done);
   const folder = path.join(sample.dir, sample.id, "snapshots");
-  const board = { turn: 2, tiles: [{ x: 2, y: 4, t: 129, f: 2 }] };
+  const board = { player_view: 1, turn: 2, tiles: [{ x: 2, y: 4, t: 129, f: 2 }] };
   await writeFile(
     path.join(folder, "T0002.json.gz"),
     gzipSync(JSON.stringify({ ...board, lease: { id: "omitted" } }))

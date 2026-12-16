@@ -15,13 +15,12 @@ const canvas = ref<HTMLCanvasElement>(),
 const preview = props.preview ? demoFrame(48) : undefined;
 const view = computed(() => preview || a.board);
 const painter = new Painter(!props.preview);
-const layers = reactive<Layers>({ grid: false, units: true, cities: true, plans: true, bonuses: false });
+const layers = reactive<Layers>({ grid: false, units: true, cities: true, plans: true });
 const layerText = {
   grid: "菱形格网",
   cities: "城市名称",
   units: "可见单位",
   plans: "计划位置",
-  bonuses: "特产标记",
 };
 const hover = ref<Point>(),
   pointer = ref<Point>();

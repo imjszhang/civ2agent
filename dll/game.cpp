@@ -1,4 +1,5 @@
 #include "background.h"
+#include "city_reports.h"
 #include "desktop.h"
 #include "flow.h"
 #include "game.h"
@@ -127,6 +128,7 @@ std::string CheckGameTarget(int turn, const std::string& dialog_id) {
 }
 
 void GameObserveDialog() {
+  CheckObservationScope();
   void* now = DialogPtr();
   if (now && now != g_last_dialog) {
     InvalidateWindowId();
@@ -211,6 +213,7 @@ bool g_gate_cached = false;
 
 std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, const std::string& tax) {
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
+                     ",\"player_view\":1" +
                      ",\"desktop_paused\":" + (civ2::desktopPaused ? "true" : "false") +
                      ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
                      ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +
@@ -274,14 +277,13 @@ std::string GameDialogDuringSysDialog(const std::string& sys_dialog_json) {
 // Blocked reads only what GameInit fixed, so the pipe thread may use it.
 bool GameBlockedCached(std::string& err) { return Blocked(err); }
 
-// Only what the player can see on screen: their own civ, units and cities in
-// full; other civs' units and cities as the map shows them; tiles as the
-// player last saw them; relations as the Foreign Minister shows them.
+// A glimpse is not permission to keep refreshing live data. Return only
+// supported player fields and the game's own last-seen map memory.
 std::string GameSnapshotJson(bool tiles) {
   std::string err;
   if (Blocked(err)) return err;
   if (!MatchLive()) {
-    if (DialogPtr()) return DialogStateJson();
+    if (DialogPtr()) return DialogStateJson().insert(1, "\"player_view\":1,");
     return ErrJson("not_in_game", "当前不在对局中");
   }
   auto* game = G();
@@ -292,12 +294,12 @@ std::string GameSnapshotJson(bool tiles) {
 
   std::string out;
   out.reserve(1 << 18);
-  out += "\"in_game\":true,\"turn\":" + std::to_string(game->turn);
+  out += "\"in_game\":true,\"player_view\":1,\"turn\":" + std::to_string(game->turn);
   out += ",\"year\":" + std::to_string(GameYear());
   out += ",\"human\":" + std::to_string(human);
   out += std::string(",\"human_turn\":") + (HumansTurn() ? "true" : "false");
   out += ",\"difficulty\":" + std::to_string(game->difficulty);
-  out += ",\"active_unit\":" + std::to_string(game->active_unit);
+  out += ",\"active_unit\":" + std::to_string(ActiveOwnUnit());
   out += ",\"move_unit\":" + std::to_string(MoveUnit());
   out += ",\"civ\":{\"name\":" + JsonString(CivText(kVaCivName, human));
   out += ",\"leader\":" + JsonString(CivText(kVaCivLeaderName, human));
@@ -309,34 +311,40 @@ std::string GameSnapshotJson(bool tiles) {
   out += ",\"government\":" + std::to_string(civ->government);
   out += ",\"research\":" + std::to_string(civ->researching);
   out += ",\"research_name\":" + JsonString(TechName(civ->researching));
-  out += ",\"beakers\":" + std::to_string(civ->beakers);
-  out += ",\"research_cost\":" + std::to_string(AdvanceCost(human));
+  const auto reports = civ2::reports::CurrentAccess();
+  out += civ2::reports::ProgressJson(reports, human, *civ);
   out += ",\"future_techs\":" + std::to_string(civ->future_techs);
   out += ",\"techs\":[";
+  std::vector<int> discovered;
   bool first = true;
   for (int i = 0; i < 100; ++i) {
     if (game->techs_discovered[i] & (1u << human)) {
+      if (reports.techs) discovered.push_back(i);
       if (!first) out += ',';
       first = false;
       out += std::to_string(i);
     }
   }
-  out += "]}";
+  out += "],\"tech_names\":" + civ2::reports::TechNamesJson(reports, discovered) + "}";
 
   out += ",\"units\":[";
-  std::string foreign = ForeignUnitsJson(human);
-  if (foreign == "!") return ErrJson("game_fault", "读取地图失败");
   first = true;
-  int nu = (std::min)(static_cast<int>(game->total_units), kUnitSlots);
+  const int nu = game->total_units, nc = game->total_cities;
   auto* units = Units();
+  auto* cities = Cities();
   auto* types = Types();
+  LocalSight sight(*map, HumansTurn());
+  for (int i = 0; i < nc; ++i) {
+    if (OwnCitySlot(cities, nc, human, i)) sight.Observe(cities[i].x, cities[i].y);
+  }
   for (int i = 0; i < nu; ++i) {
+    if (!OwnUnitSlot(units, nu, human, i)) continue;
     auto& u = units[i];
-    if (u.id == 0 || u.civ != human) continue;
-    int role = -1, att = 0, def = 0;
+    sight.Observe(u.x, u.y);
+    const bool has_home = u.home_city != 255 && OwnCitySlot(cities, nc, human, u.home_city);
+    int att = 0, def = 0;
     std::string uname;
     if (u.type < 62 && Readable(types + u.type, sizeof(UnitType))) {
-      role = types[u.type].role;
       att = types[u.type].att;
       def = types[u.type].def;
       uname = ReadGameText(SehString(types[u.type].string_index), 40);
@@ -346,47 +354,54 @@ std::string GameSnapshotJson(bool tiles) {
     if (!first) out += ',';
     first = false;
     out += std::string("{\"index\":") + std::to_string(i) + ",\"id\":" + std::to_string(u.id) + common +
-           ",\"role\":" + std::to_string(role) + ",\"moves_left\":" + std::to_string(MovesLeft(i)) +
-           ",\"orders\":" + std::to_string(u.orders) + ",\"hp_lost\":" + std::to_string(u.hp_lost) +
+           ",\"role\":null,\"moves_left\":" + std::to_string(MovesLeft(i)) +
+           ",\"orders\":" + std::to_string(u.orders) + ",\"hp_lost\":null" +
            ",\"veteran\":" + ((u.attributes & kUnitVeteran) ? "true" : "false") + ",\"att\":" + std::to_string(att) +
-           ",\"def\":" + std::to_string(def) + ",\"home\":" + std::to_string(u.home_city) + "}";
+           ",\"def\":" + std::to_string(def) + ",\"home\":" + (has_home ? std::to_string(u.home_city) : "null") + "}";
   }
+  const std::string foreign = ForeignUnitsJson(human, sight);
+  if (foreign == "!") return ErrJson("game_fault", "读取地图失败");
   out += "],\"foreign_units\":[" + foreign;
   out += "],\"cities\":[";
-  foreign.clear();
   first = true;
-  int nc = (std::min)(static_cast<int>(game->total_cities), kCitySlots);
-  auto* cities = Cities();
+  std::map<std::pair<int, int>, std::string> known_cities;
   for (int i = 0; i < nc; ++i) {
     auto& c = cities[i];
-    if (c.id == 0) continue;
-    std::string where = ",\"name\":" + JsonString(CityName(c)) + ",\"x\":" + std::to_string(c.x) +
-                        ",\"y\":" + std::to_string(c.y);
     if (c.owner != human) {
-      // The name, place and the size the player saw last, as on the map.
-      if (!CityKnownTo(c, human)) continue;
+      // Only a remembered marker with a revealed size can identify an
+      // old city. The name and flag fields are live, not historical.
+      if (!CityKnownTo(c, human) || !c.id) continue;
       int fault = 0;
       MapSquare* sq = SehSquare(c.x, c.y, &fault);
       if (fault) return ErrJson("game_fault", "读取地图失败");
       if (!sq || !TileExploredBy(*sq, human)) continue;
-      if (!foreign.empty()) foreign += ',';
-      foreign += "{\"owner\":" + std::to_string(c.owner) + where +
-                 ",\"size\":" + std::to_string(c.revealed_size[human]) + "}";
+      const int features = KnownFeatures(c.x, c.y, human);
+      if (features < 0) return ErrJson("game_fault", "读取已知地形失败");
+      const auto record = VisibleCity(sight, c, human, *sq, features, [&] { return CityName(c); });
+      if (!record) continue;
+      known_cities[{c.x, c.y}] = "{\"x\":" + std::to_string(c.x) + ",\"y\":" + std::to_string(c.y) +
+          ",\"owner\":" + (record->owner ? std::to_string(*record->owner) : "null") +
+          ",\"name\":" + (record->name ? JsonString(*record->name) : "null") +
+          ",\"size\":" + std::to_string(record->size) + "}";
       continue;
     }
+    if (!c.id) continue;
+    std::string where = ",\"name\":" + JsonString(CityName(c)) + ",\"x\":" + std::to_string(c.x) +
+                        ",\"y\":" + std::to_string(c.y);
     if (!first) out += ',';
     first = false;
     out += std::string("{\"index\":") + std::to_string(i) + ",\"id\":" + std::to_string(c.id) + where +
            ",\"size\":" + std::to_string(c.size) + ",\"building\":" + std::to_string(c.building) +
-           ",\"building_name\":" + JsonString(ProductionName(c.building)) + ",\"food\":" + std::to_string(c.food_storage) +
-           ",\"shields\":" + std::to_string(c.build_progress) + ",\"improvements\":[";
-    for (int b = 0; b < 5; ++b) {
-      if (b) out += ',';
-      out += std::to_string(c.improvements[b]);
-    }
-    out += "]}";
+           ",\"building_name\":" + JsonString(ProductionName(c.building)) +
+           civ2::reports::CityFieldsJson(reports, human, c) + "}";
   }
-  out += "],\"foreign_cities\":[" + foreign;
+  out += "],\"foreign_cities\":[";
+  first = true;
+  for (const auto& city : known_cities) {
+    if (!first) out += ',';
+    first = false;
+    out += city.second;
+  }
   out += "],\"tiles\":[";
   first = true;
   // The map is most of the payload. A poll that already has it asks to skip.
@@ -401,20 +416,21 @@ std::string GameSnapshotJson(bool tiles) {
       if (!sq || !TileExploredBy(*sq, human)) continue;
       int features = KnownFeatures(x, y, human);
       if (features < 0) return ErrJson("game_fault", "读取已知地形失败");
+      const int terrain = VisibleTerrain(sight, *sq, human, x, y, [&] { return sq->terrain; });
       if (!first) out += ',';
       first = false;
       out += std::string("{\"x\":") + std::to_string(x) + ",\"y\":" + std::to_string(y) +
-             ",\"t\":" + std::to_string(sq->terrain) + ",\"f\":" + std::to_string(features) + "}";
+             ",\"t\":" + (terrain >= 0 ? std::to_string(terrain) : "null") + ",\"f\":" + std::to_string(features) + "}";
     }
   }
   }
   out += "],\"diplomacy\":[";
   first = true;
   for (int i = 1; i < kCivSlots; ++i) {
-    if (i == human || !(game->active_players & (1u << i))) continue;
+    if (i == human) continue;
     std::int32_t t = civ->treaties[i];
     const char* status = TreatyStatus(t);
-    if (!status) continue;
+    if (!status || !(game->active_players & (1u << i))) continue;
     if (!first) out += ',';
     first = false;
     out += std::string("{\"civ\":") + std::to_string(i) + ",\"name\":" + JsonString(CivText(kVaCivName, i)) +
@@ -517,6 +533,7 @@ std::string GameActJson(const ActArgs& a) {
     if (!cmd.enabled) return ErrJson("illegal", "游戏菜单里这一项是灰的");
     HWND main = MainWindow();
     if (!main) return ErrJson("game_fault", "找不到游戏窗口");
+    if (name == "load_game") ResetObservation();
     PostMessageA(main, WM_COMMAND, cmd.id, 0);
     return OkJson("\"posted\":true");
   }
@@ -530,8 +547,7 @@ std::string GameActJson(const ActArgs& a) {
     if (Moving(unit)) return OkJson(UnitBrief(unit) + ",\"changed\":false");
     if (MovesLeft(unit) <= 0) return ErrJson("illegal", "这个单位这回合已经没有移动力");
     const Unit& u = Units()[unit];
-    // On a stack the click opens 选择现役部队. Rows are reported as
-    // "兵种 #index"; respond with that text. 确定 is not an option.
+    // On a stack, select the displayed row in 选择现役部队.
     if (SehClickUnit(u.x, u.y)) return ErrJson("game_fault", "选中单位时出错");
     RefreshShadow();
     if (!Moving(unit)) return ErrJson("illegal", "点了这个单位也选不中它，它这回合已经不能行动");

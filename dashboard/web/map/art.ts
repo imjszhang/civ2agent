@@ -100,7 +100,7 @@ export function works(c: Brush, f: number) {
     line(c, -2, 5, 0, -4, "#59422d", 1.3);
     line(c, 4, 5, 2, -4, "#59422d", 1.3);
   }
-  if (f & 64) {
+  if ((f & 66) === 64) {
     pen(c, "M-10 2V-12H-7V-8H-4V-12H0V-8H4V-12H8V-8H11V2L0 6Z", "#f3d397", "#5e412e", 1.3);
     pen(c, "M-3 5V0A3 3 0 0 1 3 0V5Z", "#735036");
   }

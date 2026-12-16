@@ -8,7 +8,7 @@ import { runCli } from "./cli.js";
 import { FILE_TYPES, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
 import { inspectGame } from "./recovery.js";
 import { Gate, runMutation, validRequestId } from "./gate.js";
-import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
+import { bearerOk, LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
 import { contentTypeIs, refusedOrigin } from "./origin.js";
 import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
@@ -408,6 +408,12 @@ export function createRouter(deps: RouteDeps) {
       return;
     }
     const url = new URL(req.url ?? "/", `http://${options.host}`);
+    // Player credentials cannot inherit a page cookie or reach raw exports.
+    if (url.pathname !== "/mcp" && options.playerToken &&
+        bearerOk(header(req, "authorization"), options.playerToken)) {
+      sendJson(res, 403, { ok: false, error: "forbidden" });
+      return;
+    }
     for (const entry of table) {
       if (entry.test(url, req)) { await entry.run(req, res, url); return; }
     }

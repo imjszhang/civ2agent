@@ -1,3 +1,4 @@
+import { visibleBoard } from "./visible.js";
 import { pipeRequest } from "./pipe.js";
 import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief, ForeignUnitBrief, GameView, TileBrief, UnitBrief } from "./types.js";
 
@@ -16,7 +17,14 @@ export const EMPTY: GameView = {
 };
 
 /** tilesAt is when the map was last fetched. protocol is null until the first hello. */
-export type ReadCursor = { tilesAt: number; protocol: number | null };
+export type ReadCursor = { tilesAt: number; protocol: number | null; sight?: string };
+
+// All locations that contribute to the native sight test. Losing a unit or
+// leaving the player's turn must invalidate live terrain within the same turn.
+function sight(body: Record<string, unknown>): string {
+  const positions = (list: unknown) => asList<CityBrief | UnitBrief>(list).map(o => [o?.x, o?.y]);
+  return JSON.stringify([body.human, body.human_turn, positions(body.cities), positions(body.units)]);
+}
 
 /** dllLease is true when the game holds one, false when it does not, null when this read did not say. */
 export type ReadResult = { view: GameView; cursor: ReadCursor; settled: boolean; dllLease: boolean | null };
@@ -40,7 +48,9 @@ function held(previous: GameView | null, reason: string, cursor: ReadCursor): Re
 }
 
 function fromBody(body: Record<string, unknown>, tiles: TileBrief[], busy: boolean, reason: string): GameView {
+  body = visibleBoard(body);
   return {
+    human: typeof body.human === "number" ? body.human : undefined,
     fresh: !busy, running: true, process_id: typeof body.game_pid === "number" ? body.game_pid : null,
     dialog_id: typeof body.dialog_id === "string" ? body.dialog_id : null,
     connected: true, busy, reason, inGame: body.in_game === true,
@@ -64,8 +74,8 @@ function fromBody(body: Record<string, unknown>, tiles: TileBrief[], busy: boole
 
 /**
  * One read-only look at the game, over the pipe, without starting Python.
- * The map is fetched again only when the turn or the match changes, a write
- * just finished, or the last map is older than five seconds. A failed read
+ * Refresh the map on changes to sight, turn or match, after writes,
+ * or after five seconds. A failed read
  * keeps the previous picture and sets busy. settled is false when a requested
  * map did not arrive, so the caller retries.
  */
@@ -109,6 +119,9 @@ export async function readGame(
   if (next.protocol === null && !(await hello())) protocolReason = "游戏协议待确认";
 
   const body = snap.response;
+  if (body.in_game === true && body.ok === true && body.player_view !== 1) {
+    return {view:{...EMPTY,busy:true,reason:"游戏端缺少玩家视角保护"},cursor:{tilesAt:0,protocol:null},settled:false,dllLease:null};
+  }
   if (body.ok !== true) {
     const status = await hello();
     if (!status) return held(previous, protocolReason || String(body.reason ?? "局面暂时读不到"), next);
@@ -134,7 +147,8 @@ export async function readGame(
   checkDesktop(body);
   const inGame = body.in_game === true;
   const turn = typeof body.turn === "number" ? body.turn : null;
-  const changed = processChanged || !previous || previous.turn !== turn || previous.inGame !== inGame;
+  const changed = processChanged || !previous?.connected || previous.human !== body.human ||
+    previous.turn !== turn || previous.inGame !== inGame || next.sight !== sight(body);
   const stale = now - next.tilesAt >= TILES_MS;
   let tiles: TileBrief[] = inGame && !changed ? (previous?.tiles ?? []) : [];
   let settled = !inGame;
@@ -152,8 +166,10 @@ export async function readGame(
     }
     const complete = full.response;
     checkDesktop(complete);
-    tiles = complete.in_game === true ? asList<TileBrief>(complete.tiles) : [];
-    next = { ...next, tilesAt: now };
+    if (complete.in_game === true && complete.player_view !== 1)
+      return {view:{...EMPTY,busy:true,reason:"游戏端缺少玩家视角保护"},cursor:{tilesAt:0,protocol:null},settled:false,dllLease:null};
+    tiles = complete.in_game === true ? asList<TileBrief>(visibleBoard(complete).tiles) : [];
+    next = { ...next, tilesAt: now, sight: sight(complete) };
     return { view: fromBody(complete, tiles, protocolReason !== "", protocolReason),
       cursor: next, settled: true, dllLease: leaseHeld(complete) };
   } else if (inGame) {

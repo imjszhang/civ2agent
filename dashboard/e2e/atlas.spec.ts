@@ -27,6 +27,7 @@ function snapshot(t: number) {
   const frame = demoFrame(t);
   return {
     ok: true,
+    player_view: 1,
     in_game: true,
     game_pid, dialog_id,
     turn: t,
@@ -135,7 +136,7 @@ print(json.dumps({'ok':True,'tools':[{'name':'state','description':'see state','
           ? board
             ? { ...board, tiles: request.tiles ? board.tiles : undefined, desktop_paused:paused }
             : { ok: true, in_game: false }
-          : { ok: true, protocol: 6, background: true };
+          : { ok: true, protocol: 6, player_view: 1, background: true };
       socket.end(JSON.stringify(body) + "\n");
     });
   });
@@ -204,8 +205,14 @@ test("tour, hold comparison, map hits, zoom, layers, focus and mobile sheet", as
   await page.mouse.click(box.x + box.width * 0.6875, box.y + box.height * 0.5);
   await expect(page.locator(".pages h2")).toHaveText("奥斯蒂亚");
   await expect(page.locator(".bars")).toContainText("T48");
+  await expect(page.locator(".yields dd")).toHaveText(["4", "2", "2"]);
+  await expect(page.locator(".pages")).toContainText("暂无设施");
   await nav(page, "城市");
+  await expect(page.locator(".pages")).toContainText("城市规模合计");
+  await page.locator(".roster summary").click();
+  await expect(page.locator(".roster p")).toHaveText("青铜器、制陶、字母、书写");
   await page.locator(".city-row").first().click();
+  await expect(page.locator(".roster")).toHaveText("宫殿、谷仓、神殿");
   await page.locator(".bars button").first().click();
   await expect(page.locator(".identity")).toContainText("第 10 回合");
   await expect(page.locator(".pages h2")).toHaveText("罗马");
@@ -234,6 +241,46 @@ test("tour, hold comparison, map hits, zoom, layers, focus and mobile sheet", as
   await nav(page, "播放纪事");
   await nav(page, "暂停");
   await nav(page, "结束纪事");
+});
+
+test("unverified historical records never disclose hidden fields or substitute zero", async ({ page }) => {
+  const folder = await fixture();
+  const legacy = { ...snapshot(48), player_view: undefined };
+  await writeFile(path.join(folder, "snapshots", "T0048.json.gz"), gzipSync(JSON.stringify(legacy)));
+  await page.goto(dash.url);
+  await nav(page, "复盘");
+  await page.locator(".record-title").click();
+  await expect(page.locator(".nothing")).toContainText("旧版快照缺少可见性验证");
+  await expect(page.locator(".science")).toContainText("进度未知");
+  await expect(page.locator(".science i")).toHaveCount(0);
+  await nav(page, "城市");
+  await expect(page.locator(".pages")).not.toContainText("海港");
+  await expect(page.locator(".pages")).toContainText("本回合的科技名称未核实");
+  await page.locator(".city-row").first().click();
+  await expect(page.locator(".pages")).toContainText("产出未核实");
+  await expect(page.locator(".pages")).not.toContainText("谷仓、神殿");
+  await expect(page.locator(".yields")).toHaveCount(0);
+});
+
+test("verified records keep last-seen size without guessing a city name or owner", async ({ page }) => {
+  const folder = await fixture();
+  const record = {
+    ...snapshot(48),
+    foreign_cities: [{ name: null, owner: null, size: 6, x: 38, y: 44 }],
+    civ: { ...snapshot(48).civ, beakers: 0, research_cost: 2479 },
+  };
+  await writeFile(path.join(folder, "snapshots", "T0048.json.gz"), gzipSync(JSON.stringify(record)));
+  await page.goto(dash.url);
+  await nav(page, "复盘");
+  await page.locator(".record-title").click();
+  await expect(page.locator(".science")).toContainText("0 / 2479");
+  await nav(page, "城市");
+  const city = page.getByRole("button", { name: /曾见城市/ });
+  await expect(city).toContainText("归属未知");
+  await expect(city).toContainText("上次可见规模 6");
+  await city.click();
+  await expect(page.locator(".pages")).toContainText("上次可见规模");
+  await expect(page.locator(".pages")).not.toContainText("每回合产出");
 });
 
 test("legacy turns name the exact map source, archived rules are read only and packs import", async ({ page }) => {
@@ -304,6 +351,7 @@ test("live stream, recap, strategy edits, rule versions and leased commands", as
   await page.addInitScript(() => localStorage.setItem("atlas.turn.test", "40"));
   await page.goto(dash.url);
   await expect(page.locator(".identity")).toContainText("测试文明");
+  await expect(page.locator(".science")).toContainText("46 / 72");
   await expect(page.locator(".recap")).toContainText("8 回合");
   await page.locator(".recap").click();
   await expect(page.locator(".pages")).toContainText("新增城市 1 座");
@@ -324,10 +372,12 @@ test("live stream, recap, strategy edits, rule versions and leased commands", as
   expect(await readFile(path.join(gamesDir, "commands.txt"), "utf8")).toContain("respond");
   Object.assign(board!.dialog, {
     title: "自定世界大小",
-    edits: ["60", "80"],
+    edits: [{ index: 0, text: "60" }, { index: 1, text: "80" }],
     options: [{ index: 0, text: "接受" }],
     buttons: [],
   });
+  await expect(page.getByLabel("对话框输入 1")).toHaveValue("60");
+  await expect(page.getByLabel("对话框输入 2")).toHaveValue("80");
   await page.getByLabel("对话框输入 1").fill("72");
   await page.getByLabel("对话框输入 2").fill("108");
   await nav(page, "接受");

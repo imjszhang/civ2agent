@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-12. Version 0.3.1.
+Updated 2026-12-16. Version 0.3.1.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -29,7 +29,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
-The DLL and CLI use **protocol 6**. Update the launcher, DLL, CLI and dashboard together.
+The DLL and CLI use **protocol 6** with **`player_view=1`**. Update the launcher, DLL, CLI and dashboard together. A protocol number alone does not establish player visibility.
 
 ## Layout
 
@@ -72,7 +72,7 @@ If none of these yields a directory with `civ2.exe`, startup stops and says so.
 From the project root, with a 32-bit generator:
 
 ```text
-cmake -S . -B build -A Win32
+cmake -S . -B build -A Win32 -DCIV2_REPORT_PROFILE:FILEPATH=
 cmake --build build --config Release
 ```
 
@@ -84,6 +84,21 @@ The Win32 build puts the following runtime files in `build/bin/`.
 
 `build/` is ignored by git. Finish or pause and close any existing game before upgrading. Rebuild the Win32 binaries and the dashboard, restart the gateway, then launch a new game process. Version 6 does not use the old pipe. A mixed installation can report `not_connected` or `protocol_mismatch`.
 
+### Optional reports
+
+The standard build above clears any cached report profile. Four groups default to `null` and require separate review against the installed game's own screens.
+
+| Profile group | Player fields |
+| --- | --- |
+| `output` | `cities[].output` with the City Status food, shields and trade columns for this turn |
+| `improvements` | `cities[].improvement_names` for completed facilities, excluding wonders and the current order |
+| `techs` | `civ.tech_names` in the same order as the discovered IDs in `civ.techs` |
+| `progress` | `civ.beakers` and `civ.research_cost` together, only where F6 shows both exact numbers |
+
+For a reviewed build, keep independent UI evidence outside the checkout. Follow the [PowerShell example](protocol.md#生成报告证据清单) to write a manifest of lowercase SHA-256 digests for `civ2.exe`, `RULES.TXT`, `LABELS.TXT` and `Civ2UIA.dll`, plus one digest for each approved group. For example, a `techs` entry requires a nonempty file named `profile.txt.techs` beside `profile.txt`. Pass the manifest path as `-DCIV2_REPORT_PROFILE:FILEPATH=<path>` at configuration time. CMake checks the files. The reviewer must verify the meaning, precision and refresh timing against the game. Check the readings independently in an isolated copy before deployment.
+
+The DLL checks the resources again at runtime. Reports stay unavailable outside a stable single-player human turn, during blocking windows or when the resource fingerprints differ. Changing profiles requires rebuilding and restarting the game. MCP cannot enable a group.
+
 ## Start the game
 
 ```text
@@ -92,7 +107,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-The launcher reuses a ready `\\.\pipe\civ2agent-v6` endpoint. If another game or launcher is already running, it refuses to attach. Check for `protocol: 6` and `background: true` in `status`. This separation protects desktop input. The local pipe still has no authentication.
+The launcher reuses a ready `\\.\pipe\civ2agent-v6-player1` endpoint. If another game or launcher is already running, it refuses to attach. Check `status` for `protocol=6`, `player_view=1`, `background=true` and `desktop_paused=false`. This separation protects desktop input. The local pipe still has no authentication.
 
 ## Drive a game by hand
 
@@ -110,7 +125,9 @@ python cli\civ2ctl.py end-turn
 
 When `modal_open` appears, check the action effect and current dialog before continuing. A command may have taken effect and opened a new prompt. Answer each dialog with `respond` and its latest `dialog_id`. For checkboxes, icon rows and two lists, read back the selection before confirming. A film or palace response advances one step. Unknown controls are refused without switching to desktop input.
 
-`state` is large when `tiles` is included. Ask for `tiles` only when the map itself matters.
+`state` and grouped reads such as `state --only civ,cities,units` use the same visibility rules. A missing group was omitted, `null` means unknown or unavailable, and zero or an empty list is an observed value. The old city stock and bitmap fields, unit `role` and exact `hp_lost` stay null. Only combine readings from the same turn and point of view.
+
+Request `tiles` only for the map. Explored terrain outside confirmed local sight has `t=null`. Known improvements can remain in `f`. A bit alone cannot establish a resource, city or airbase. Foreign cities can retain their last seen size while their names and owners are unknown. The game reports at most one confirmed foreign unit per square, without orders, stack details or health. An embassy does not unlock hidden information. The intelligence dialog offers only its title and a close option. See [map visibility](protocol.md#地图与外方).
 
 During a match owned by `civ2session.py`, `load-game` and `quit-game` return `session_policy`. `save-game` may write only into that match's `saves/`. Starting, loading, and quitting belong to the session.
 
@@ -166,11 +183,13 @@ Inside a match folder:
 
 ## Portable skill and user data
 
-Copy the entire [skills/civ2agent](skills/civ2agent) directory into your agent's skill search path, for example `.agents/skills/civ2agent` in a Codex project. Configure Streamable HTTP at the host's `/mcp` endpoint with credentials in the client. The external agent manages the model. No checkout is needed on the client.
+Copy the entire [skills/civ2agent](skills/civ2agent) directory into your agent's skill search path, for example `.agents/skills/civ2agent` in a Codex project. Use the host's Streamable HTTP `/mcp` endpoint and a dedicated `DASHBOARD_PLAYER_TOKEN` for an external agent. The trusted launcher must [check the role](#choose-the-right-credential) before connecting the model. Never give the model `DASHBOARD_TOKEN`, a browser login or host file access. No checkout is needed on the client.
 
 Data defaults to `%USERPROFILE%/.civ2agent`. Set an absolute `CIV2AGENT_HOME` to move it. Environment variables take priority, followed by the repository .env and the user data .env. To upgrade, close active games, stop the server and run `python cli/civ2library.py migrate` in the old checkout. This copies old games and user guides and rules without replacing existing destinations. The former runner and model configuration are no longer required.
 
-Use 资料库 to edit, version, copy and exchange Markdown guides, rules and JSON presets. A match keeps the selected texts. Import a trusted SAV under a fresh ID and resume to establish identity. Full ZIPs include private logs and saves but omit backups. Share ZIPs contain only match summaries, turns and snapshots and cannot be resumed. See [acceptance criteria](docs/acceptance.md).
+Use 资料库 to edit, version, copy and exchange Markdown guides, rules and JSON presets. A match keeps the selected texts. Administrators can import a trusted SAV under a fresh ID and resume to establish identity. Full ZIPs include private logs and saves but omit backups. Keep them with trusted archive and recovery tools. A review ZIP contains filtered summaries, turn rows and snapshots and cannot be resumed. Check names and titles before sharing.
+
+Review snapshots use frame-local references. Older snapshots without `player_view=1` are labeled `visibility="legacy-limited"`. They omit terrain, foreign cities and units, precise research progress and unverified reports. Original files stay unchanged and may contain private data. Never pass them directly to a playing model. See [review and legacy data](protocol.md#复盘与旧记录).
 
 ## Dashboard and MCP
 
@@ -189,15 +208,20 @@ npm start
 | 观战 · Watch | Pan and zoom, click a city, unit or square and change the map layers. Open the controls at top right to inspect the lease or take over. On a phone, drag the top of the journal to resize it. |
 | 复盘 · Review | Scrub the timeline and hold Space or the comparison button for the earlier map. Pin a plan to compare it to the latest turn. Sparse archives identify the actual map turn. Play a highlight film and export it in browsers with recording support. |
 | 法则 · Rules | Edit the live rules, preview changes and load an old version as a draft. Match rule text to the hash recorded at the start of each agent segment. Archived games are read-only. |
-| 对局比较 · Compare | Compare up to four games by cities, population, treasury, technologies, units and token usage. |
+| 对局比较 · Compare | Compare up to four games by city count, total city size, treasury, technologies, units and token usage. |
 
-In the demo, select T40 and choose 对照 T48 的结果. The journal distinguishes agent reports from observations and derived estimates. City silhouettes illustrate the year, population and building count. Foreign markers use the same colors as the roster. The map never infers borders. With the map focused, `G` toggles the grid and `Home` resets the view. The arrow keys step between turns. When you leave a live game, the browser stores the last viewed turn locally for a recap on return.
+In the demo, select T40 and choose 对照 T48 的结果. The journal distinguishes agent reports from observations and derived estimates. City silhouettes illustrate the year, city size and available facility count. Foreign markers use the same colors as the roster. The map never infers borders. With the map focused, `G` toggles the grid and `Home` resets the view. The arrow keys step between turns. When you leave a live game, the browser stores the last viewed turn locally for a recap on return.
 
-The page is `http://127.0.0.1:4732`. MCP is `http://127.0.0.1:4732/mcp`. `GET /tools` lists every MCP tool that is registered now: name, description, whether it needs a lease, and its parameters. It accepts the same login as the page. Set `DASHBOARD_PORT` to change the port. The default bind is `127.0.0.1`, and a local client needs no token. To listen on the LAN, set `DASHBOARD_HOST=0.0.0.0` and `DASHBOARD_TOKEN`. Without a token the process refuses to bind beyond loopback. Startup then prints each LAN address. Allow that port in Windows Firewall yourself; the program does not add a rule.
+### Choose the right credential
 
-With a token configured, send `Authorization: Bearer <token>` on MCP requests. In the browser, enter the same token at `/login`. A `?token=` query also logs you in and redirects to the address without that parameter. The dashboard and `/events` use an `HttpOnly` login cookie that lasts 180 days. `/logout` clears it.
+The default gateway listens on `127.0.0.1:4732`. Set `DASHBOARD_PORT` to change the port. For LAN access, set `DASHBOARD_HOST=0.0.0.0` and `DASHBOARD_TOKEN`. The gateway refuses to listen off loopback without an admin token. It does not change Windows Firewall. Without tokens, local clients have admin access.
 
-The page lists past games under 复盘. `GET /pack/<id>` downloads that game's zip, and `POST /pack` uploads one in the same shape. The user's pre-game backup is left out. An existing game, and the game in progress, are not overwritten.
+- **Administrator** — Use `DASHBOARD_TOKEN` for the [dashboard](http://127.0.0.1:4732/), management MCP, imports and a separate archive process. The browser accepts it at `/login` and sets a 180-day HttpOnly cookie. `/logout` clears it. The administrator can inspect `GET /tools`, download `GET /pack/<id>`, upload `POST /pack` and recover games. Uploads cannot replace existing matches.
+- **Player** — Set a distinct `DASHBOARD_PLAYER_TOKEN` alongside the admin token and restart the gateway. Neither token may have surrounding spaces. Store only the player token in the external MCP client’s secret store. Send `Authorization: Bearer <player-token>` to `http://127.0.0.1:4732/mcp` or its LAN equivalent. Confirm `access="player"`, `player_view=1` and `protocol=6` in `server_info`. Inspect this session's tool list. Browser pages, raw saves, packs, imports, logs, arbitrary history and admin sessions are unavailable with this token.
+
+**Preflight** — Before starting the model, the trusted client sends `HEAD /mcp` with the candidate player Bearer token and no `Mcp-Session-Id`. Require HTTP 204 and `X-Civ2-Access: player`. Stop on `admin`, a missing header, or any other response. This check does not open an MCP session or touch the game. Never pass the admin credential to the model.
+
+A player token shares one new game across its MCP connections for the lifetime of the gateway process. Reconnecting the client preserves that scope. Restarting the gateway clears the binding and requires an administrator to handle an existing game. Keep game files, admin credentials and archive tools out of the model's environment. See [role restrictions](protocol.md#玩家与管理员).
 
 ### Visiting the game desktop on Windows
 
@@ -211,12 +235,13 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Automate a game with an MCP client
 
-1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` and a globally unique `request_id` in each game or record mutation.
-2. Call `start_game` with a `spec` using the `spec.json` fields above. To resume, find the match in `list_games` and pass its `id` to `resume_game`. This attaches to the same live match or loads the latest save. The client manages the agent’s conversation history.
-3. Keep the `id` and `instance_id` from the start or resume result. Supply both with the current `turn` on each action, checkpoint and close. Read `state` and `dialog` before acting. Include the latest `dialog_id` when calling `respond`. For new games check `checkpoint.verified` and the turn in the start or action response. Use `write_strategy` with `turn`, `text` and ordered `steps`. Link actions with `plan_id` and a one-based `step`, or supply a short `decision` for an unplanned choice.
-4. To pause or finish, call `close_game`, check `saved`, `exited`, `restored` and `unlocked`, then call `release`. To hand off a live match, just call `release`.
+1. Preflight `DASHBOARD_PLAYER_TOKEN` with `HEAD /mcp` and require HTTP 204 with `X-Civ2-Access: player`. Connect using that player credential, inspect `server_info`, `read_game` and `list_games`, then `claim` with a unique `client` name when authorized. Keep the lease private. Supply it and a globally unique `request_id` for each business write.
+2. Use `start_game` with a `spec` as above. Omit `id` both in the request and in the spec. For a live handoff of the same game, check the instance and call `recover_game` after claiming. Only use `resume_game` for the matching save paused through this player credential.
+3. Verify `id`, `instance_id`, `game_pid` and `turn`. Read `status`, `state` and `dialog`. Actions require the match and instance IDs and the current turn. Use the latest `dialog_id` for responses. Read the current owned units and cities to bind their `index` references. Refresh them after every reload. Only use dialog option indices inside that dialog.
+4. Check `checkpoint.verified` and its turn in the start or action response. The host handles checkpoints. Submit `write_strategy` with `turn`, `text` and ordered `steps`. Link actions with `plan_id` and a one-based `step`, or give a short `decision` for an unplanned choice.
+5. To pause, use `close_game(status="paused")`, check `saved`, `exited`, `restored`, `unlocked` and `latest_save`, then `release`. To hand off the running game, just `release`. Ending a game or recovering an exited process requires the administrator.
 
-`list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either. While a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway. Use `checkpoint`, `resume_game`, and `close_game`.
+Player `read_game` is a restricted status summary. Read the current board with `state`. Only verified notes and strategies submitted through this player scope are available via `read_record`. A busy, stale or mismatched response is a reason to stop and check. Do not retry with administrator credentials.
 
 ### Take manual control
 
@@ -256,6 +281,7 @@ From `dashboard/`, use `npx playwright install chromium` then `npm run test:ui` 
 | `CIV2AGENT_LEASE` | Set by the gateway on its own commands. The command line sends it on each pipe request, and the DLL allows writes that carry it. |
 | `DASHBOARD_HOST` | Bind address. Default `127.0.0.1`. |
 | `DASHBOARD_PORT` | Default `4732`. |
-| `DASHBOARD_TOKEN` | Required when the bind is not loopback. |
+| `DASHBOARD_TOKEN` | Administrator credential. Required off loopback and whenever the player role is enabled. |
+| `DASHBOARD_PLAYER_TOKEN` | Optional, distinct player credential for one new game via MCP only. |
 | `CIV2AGENT_DESKTOP` | Set to `1` to enable requests to visit the game desktop. Off by default. Requires local confirmation. |
 | `GATE_LEASE_IDLE_MS` | How long the gateway keeps an idle lease, in milliseconds. Default 600000. |

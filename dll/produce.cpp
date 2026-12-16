@@ -37,8 +37,13 @@ int LockedCityWindow() {
 
 std::string CityWindowJson() {
   int city = OpenCityWindow();
-  if (city < 0) city = LockedCityWindow();
-  if (city < 0) return "null";
+  if (city < 0 || !OwnCitySlot(Cities(), G()->total_cities, Human(), city)) {
+    // The lock can precede the visible window. Keep the blocker for
+    // recovery/close, without treating its hidden slot as a visible city.
+    if (city >= 0 || CityWindowLocked())
+      return std::string("{\"city\":null,\"name\":null,\"modal\":") + (CityWindowLocked() ? "true}" : "false}");
+    return "null";
+  }
   return std::string("{\"city\":") + std::to_string(city) + ",\"name\":" + JsonString(CityName(Cities()[city])) +
          ",\"modal\":" + (CityWindowLocked() ? "true" : "false") + "}";
 }
@@ -104,8 +109,8 @@ void CloseCityWindowIfOpened() {
 std::string BeginProduce(const ActArgs& a) {
   if (!HumansTurn()) return ErrJson("not_your_turn", "当前不是人类玩家的行动阶段");
   auto* game = G();
-  if (a.city < 0 || a.city >= game->total_cities || Cities()[a.city].id == 0) return ErrJson("illegal", "城市不存在");
-  if (Cities()[a.city].owner != Human()) return ErrJson("illegal", "这不是己方城市");
+  if (!OwnCitySlot(Cities(), game->total_cities, Human(), a.city))
+    return ErrJson("illegal", "该城市不可用").insert(1, "\"dispatched\":false,");
   int open = OpenCityWindow();
   int locked = LockedCityWindow();
   if (CityWindowLocked() && locked < 0 && !GameModalScreenOpen() && !GameMovieOpen() && !GameCouncilOpen()) {
@@ -142,6 +147,10 @@ std::string BeginProduce(const ActArgs& a) {
 }
 
 std::string PollProduce() {
+  // A message loop may have run between steps. Never inspect the contents
+  // of a slot once the player has lost the city.
+  if (!MatchLive() || !OwnCitySlot(Cities(), G()->total_cities, Human(), g_produce.city))
+    return FinishProduce(UnconfirmedJson("城市状态已变化，请重新核对"));
   DWORD now = GetTickCount();
   void* dlg = DialogPtr();
   switch (g_produce.stage) {
@@ -239,7 +248,7 @@ std::string PollProduce() {
         response = OkJson(std::string("\"city\":") + std::to_string(g_produce.city) +
                           ",\"building\":" + std::to_string(city.building) +
                           ",\"building_name\":" + JsonString(ProductionName(city.building)) +
-                          ",\"shields\":" + std::to_string(city.build_progress) + ",\"changed\":true");
+                          ",\"shields\":null,\"changed\":true");
       }
       CloseCityWindowIfOpened();
       return FinishProduce(response);

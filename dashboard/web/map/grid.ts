@@ -2,18 +2,23 @@ import type { TileBrief } from "../../src/types.js";
 import { key, type Point } from "../model.js";
 
 export const terrain = ["沙漠", "平原", "草原", "森林", "丘陵", "山脉", "冻土", "冰川", "沼泽", "丛林", "海洋"];
+export function terrainIndex(t: TileBrief["t"]) {
+  if (t == null || !Number.isInteger(t) || t < 0 || t > 255 || (t & 15) >= terrain.length) return -1;
+  return t & 15;
+}
 export function tileText({ t, f }: TileBrief) {
   const works: string[] = [];
-  if (t & 128) works.push("河流");
-  if (!(t & 64)) works.push("特产");
-  if (f & 2) works.push("城市");
+  const type = terrainIndex(t);
+  if (type >= 0 && t != null && t & 128) works.push("河流");
+  // A city marker alone does not prove a city is still there. A name
+  // comes only from the corresponding visible city object.
   if (f & 16) works.push(f & 32 ? "铁路" : "道路");
   if ((f & 12) === 12) works.push("农田");
   else if (f & 4) works.push("灌溉");
   else if (f & 8) works.push("矿山");
-  if (f & 64) works.push("要塞");
+  if ((f & 66) === 64) works.push("要塞");
   if (f & 128) works.push("污染");
-  return [terrain[t & 15] || "地形 " + (t & 15), ...works].join(" · ");
+  return [terrain[type] ?? "地形未知", ...works].join(" · ");
 }
 export const W = 32,
   H = 16;

@@ -12,7 +12,7 @@ void* g_last_dialog = nullptr;
 void* g_last_notice = nullptr;
 bool g_dialog_announced = false;
 std::map<int, ShadowUnit> g_own_units;
-std::map<int, ShadowCity> g_cities;
+std::map<int, ShadowCity> g_own_cities;
 int g_shadow_research = -1;
 bool g_shadow_ready = false;
 std::vector<std::string> g_events;

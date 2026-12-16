@@ -59,7 +59,7 @@ function hello(protocol = 6): Record<string, unknown> {
 
 function snap(turn: number, tiles: TileBrief[]): Record<string, unknown> {
   return {
-    ok: true, in_game: true, turn, year: -2000, civ: { name: "罗马" },
+    ok: true, player_view: 1, in_game: true, turn, year: -2000, civ: { name: "罗马" },
     cities: [], units: [], foreign_units: [], foreign_cities: [], tiles,
     diplomacy: [], dialog: null, city_window: null, tax_window: null, notice: null, lease: null,
     active_unit: 0, move_unit: 1,
@@ -451,4 +451,21 @@ test("a late response after the freshness deadline cannot re-enable controls", a
   } finally {
     await dll.close();
   }
+});
+
+test("losing sight invalidates terrain immediately, even in the same turn", async () => {
+  let x = 8;
+  let ours = true;
+  const dll = await fakePipe(req => req.op === "hello" ? hello() : {
+    ...snap(4, req.tiles ? [tile(ours ? x : 0)] : []), human_turn: ours, units: [{x, y:2}]
+  });
+  try {
+    const first = await readGame(dll.name, null, fresh, false, 30_000);
+    x = 12;
+    const moved = await readGame(dll.name, first.view, first.cursor, false, 30_010);
+    assert.deepEqual(moved.view.tiles, [tile(12)]);
+    ours = false;
+    const between = await readGame(dll.name, moved.view, moved.cursor, false, 30_020);
+    assert.deepEqual(between.view.tiles, [tile(0)]);
+  } finally { await dll.close(); }
 });

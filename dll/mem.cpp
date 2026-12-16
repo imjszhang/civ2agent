@@ -367,14 +367,6 @@ int MoveUnit() {
   return Readable(cosmic, 1) && *cosmic ? *cosmic : 3;
 }
 
-int AdvanceCost(int civ) {
-  __try {
-    return GameFn<int(__cdecl*)(int)>(kVaGetAdvanceCost)(civ);
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return -1;
-  }
-}
-
 int SehCityWindowShow(int city) {
   __try {
     // thiscall (window; city) called as fastcall with a dummy edx.

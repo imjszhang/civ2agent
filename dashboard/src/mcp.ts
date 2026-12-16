@@ -1,3 +1,4 @@
+import { PlayerScope, playerTools, validatePlayerToken } from "./player.js";
 import { GAME_PROTOCOL } from "./game.js";
 import { library } from "./library.js";
 import { timingSafeEqual, randomUUID } from "node:crypto";
@@ -293,7 +294,7 @@ function leaseOf(args: Record<string, unknown>): string {
   return typeof args.lease === "string" ? args.lease : "";
 }
 
-export function createMcpServer(deps: McpDeps): McpServer {
+export function createMcpServer(deps: McpDeps, player?: PlayerScope): McpServer {
   const mcp = new McpServer({ name: "civ2agent", version: "1" });
   const env = (lease?: string) => sessionEnv(deps.gamesDir, lease);
   const session = (args: string[], ms: number, lease?: string, request_id?: unknown) =>
@@ -304,105 +305,108 @@ export function createMcpServer(deps: McpDeps): McpServer {
     return runMutation(deps.gate, command, lease, "mcp", () => run(lease), deps.onActivity, optText(args.request_id), args);
   };
 
-  const documented = new Map(sessionTools().map(tool => [tool.name, tool]));
-  const on = (name: string, handler: (args: Record<string, unknown>, extra: Extra) => Promise<ReturnType<typeof asTool>>) => {
+  const docs = mcpTools(deps.playTools);
+  const documented = new Map((player ? playerTools(docs) : docs).map(tool => [tool.name, tool]));
+  const on = (name: string, handler: (args: CliResult, extra: Extra) => Promise<CliResult>) => {
     const tool = documented.get(name);
-    if (!tool) throw new Error(`没有 MCP 工具 ${name}`);
+    if (!tool) return;
     mcp.registerTool(name, {
       description: tool.description,
       inputSchema: shapeFrom(tool.input_schema),
-    }, handler);
+    }, async (args: CliResult, extra: Extra) => asTool(player
+      ? await player.call(name, args, forwarded => handler(forwarded, extra))
+      : await handler(args, extra)));
   };
 
-  on("server_info", async () => asTool({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, tools: mcpTools(deps.playTools).map(t => t.name) }));
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, tools: [...documented.keys()], ...(player && { access: "player", player_view: 1 }) }));
   on("get_context", async args => {
     const result = await library(deps, "get_context", { id: args.id });
-    if (args.compact !== true || result.ok !== true) return asTool(result);
+    if (args.compact !== true || result.ok !== true) return result;
     // Keep handoff evidence readable even when the client clips long guides.
     const { brief, guide, rule, ...context } = result;
-    return asTool({ ...context, compact: true });
+    return { ...context, compact: true };
   });
   for (const kind of ["guides", "rules", "presets"]) {
-    on("list_" + kind, async () => asTool(await library(deps, "list", { kind })));
-    on("read_" + kind.slice(0, -1), async args => asTool(await library(deps, "read", { kind, name: args.name })));
+    on("list_" + kind, async () => await library(deps, "list", { kind }));
+    on("read_" + kind.slice(0, -1), async args => library(deps, "read", { kind, name: args.name }));
   }
   for (const op of ["write_notes", "write_strategy"]) {
-    on(op, async args => asTool(await mutate(op, args, () => library(deps, op, {
+    on(op, async args => mutate(op, args, () => library(deps, op, {
       id: args.id, instance_id: args.instance_id, text: args.text,
       ...(op === "write_strategy" && { request_id: args.request_id, source: "mcp", turn: args.turn,
         steps: args.steps, reason: args.reason, skipped: args.skipped, cancelled: args.cancelled }),
-    }))));
+    })));
   }
-  on("list_saves", async args => asTool(await library(deps, "saves", { id: args.id })));
+  on("list_saves", async args => library(deps, "saves", { id: args.id }));
   on("import_save", async args =>
-    asTool(await mutate("import_save", args, () => library(deps, "import_save", { id: args.id, data: args.data }))));
+    mutate("import_save", args, () => library(deps, "import_save", { id: args.id, data: args.data })));
 
   on("claim", async args => {
     const client = text(args.client);
     const result = deps.gate.claim(client, "mcp", optText(args.lease));
     deps.onActivity();
-    return asTool(result);
+    return result;
   });
 
   on("release", async args => {
     const lease = text(args.lease).trim();
     const result = deps.gate.release(lease, "mcp");
     deps.onActivity();
-    return asTool(result);
+    return result;
   });
 
-  on("recover_exited", async args => asTool(await mutate("recover_exited", args,
-    lease => session(["recover-exited", ...expectedArgs(args)], SESSION_MS, lease, args.request_id))));
-  on("list_games", async () => asTool(await session(["list"], 8000)));
+  on("recover_exited", async args => mutate("recover_exited", args,
+    lease => session(["recover-exited", ...expectedArgs(args)], SESSION_MS, lease, args.request_id)));
+  on("list_games", async () => session(["list"], 8000));
 
   on("game_status", async args => {
     let argv = ["status"];
     const id = optText(args.id);
     if (id) {
       const found = openGame(deps.gamesDir, id);
-      if (found.ok !== true) return asTool(found);
+      if (found.ok !== true) return found;
       argv = ["status", found.dir];
     }
     return whenIdle(
       deps.gate,
-      () => session(argv, 8000).then(asTool),
-      reason => asTool({ ok: false, error: "busy", reason, game: gameBrief(deps.readSnapshot(), reason) }),
+      () => session(argv, 8000),
+      reason => ({ ok: false, error: "busy", reason, game: gameBrief(deps.readSnapshot(), reason) }),
     );
   });
 
   on("read_game", async args => {
     const requestId = optText(args.request_id);
     if (requestId !== undefined && !validRequestId(requestId))
-      return asTool({ ok: false, error: "usage", reason: "request_id 格式错误" });
+      return { ok: false, error: "usage", reason: "request_id 格式错误" };
     const { holder, source, revision } = deps.gate.view();
-    return asTool({ ...gameBrief(deps.readSnapshot(), deps.gate.activity()), holder, source, revision,
-      ...deps.gate.writeStatus(requestId) });
+    return { ...gameBrief(deps.readSnapshot(), deps.gate.activity()), holder, source, revision,
+      ...deps.gate.writeStatus(requestId) };
   });
 
-  on("recover_game", async args => asTool(await mutate("recover_game", args,
-    () => inspectGame(deps, args.id, args.turn, deps.gate.writeStatus().last_write, args.instance_id))));
+  on("recover_game", async args => mutate("recover_game", args,
+    () => inspectGame(deps, args.id, args.turn, deps.gate.writeStatus().last_write, args.instance_id)));
 
-  on("read_record", async args => asTool(await readRecord(deps.gamesDir, {
+  on("read_record", async args => readRecord(deps.gamesDir, {
     id: text(args.id),
     part: optText(args.part),
     turn: optInt(args.turn),
     run: optText(args.run),
     offset: optInt(args.offset),
     limit: optInt(args.limit),
-  })));
+  }));
 
   on("pack_game", async args => {
     const id = text(args.id);
     const found = openGame(deps.gamesDir, id);
-    if (found.ok !== true) return asTool(found);
+    if (found.ok !== true) return found;
     try {
       const archive = await packGame(found.dir, args.review === true);
-      return asTool({
+      return {
         ok: true, id, files: archive.files, bytes: archive.bytes, sha256: archive.sha256,
         path: `/pack/${encodeURIComponent(id)}${args.review === true ? "?mode=review" : ""}`,
-      });
+      };
     } catch (cause) {
-      return asTool({ ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "打不成包" });
+      return { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "打不成包" };
     }
   });
 
@@ -410,7 +414,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     const id = optText(args.id);
     if (id) {
       const found = resolveGameDir(deps.gamesDir, id);
-      if (found.ok !== true) return asTool(found);
+      if (found.ok !== true) return found;
     }
     const result = await mutate("start_game", args, async lease => {
       await notify(extra, "正在开局");
@@ -419,54 +423,50 @@ export function createMcpServer(deps: McpDeps): McpServer {
       if (args.rule) argv.push("--rule", text(args.rule));
       return session(argv, SESSION_MS, lease, args.request_id);
     });
-    return asTool(result);
+    return result;
   });
 
   on("resume_game", async args => {
     const found = openGame(deps.gamesDir, text(args.id));
-    if (found.ok !== true) return asTool(found);
-    return asTool(await mutate("resume_game", args, lease => session(["resume", found.dir], SESSION_MS, lease, args.request_id)));
+    if (found.ok !== true) return found;
+    return mutate("resume_game", args, lease => session(["resume", found.dir], SESSION_MS, lease, args.request_id));
   });
 
-  on("checkpoint", async args => asTool(await mutate("checkpoint", args, lease => session(["checkpoint", ...expectedArgs(args)], CHECKPOINT_MS, lease, args.request_id))));
+  on("checkpoint", async args => mutate("checkpoint", args, lease => session(["checkpoint", ...expectedArgs(args)], CHECKPOINT_MS, lease, args.request_id)));
 
-  on("close_game", async args => asTool(await mutate("close_game", args, lease => session(
+  on("close_game", async args => mutate("close_game", args, lease => session(
     [...closeArgs(args.status === "ended" ? "ended" : "paused", args.keep_running === true), ...expectedArgs(args)], SESSION_MS, lease, args.request_id,
-  ))));
+  )));
 
-  const playDocs = new Map(mcpTools(deps.playTools).map(tool => [tool.name, tool]));
   for (const tool of visiblePlayTools(deps.playTools)) {
-    const doc = playDocs.get(tool.name);
+    const doc = documented.get(tool.name);
     if (!doc) continue;
     const leased = doc.lease;
-    mcp.registerTool(tool.name, {
-      description: doc.description,
-      inputSchema: shapeFrom(doc.input_schema),
-    }, async (args: Record<string, unknown>) => {
+    on(tool.name, async args => {
       if (!leased) {
         return whenIdle(
           deps.gate,
-          () => runCli(deps.python, deps.ctl, callArgs(tool.name, args, 2), 8000, env()).then(asTool),
-          reason => asTool({ ok: false, error: "busy", reason, game: gameBrief(deps.readSnapshot(), reason) }),
+          () => runCli(deps.python, deps.ctl, callArgs(tool.name, args, 2), 8000, env()),
+          reason => ({ ok: false, error: "busy", reason, game: gameBrief(deps.readSnapshot(), reason) }),
         );
       }
       const timeout = tool.kind === "act" ? actTimeoutMs(args) + CHECKPOINT_MS : 8000;
       const connect = tool.kind === "act" ? 10 : 2;
-      return asTool(await mutate(tool.name, args, lease => runCli(deps.python, deps.ctl,
-        callArgs(tool.name, args, connect), timeout, sessionEnv(deps.gamesDir, lease, args, "mcp"))));
+      return mutate(tool.name, args, lease => runCli(deps.python, deps.ctl,
+        callArgs(tool.name, args, connect), timeout, sessionEnv(deps.gamesDir, lease, args, "mcp")));
     });
   }
 
   return mcp;
 }
 
-type Session = { transport: StreamableHTTPServerTransport; seen: number };
+type Session = { transport: StreamableHTTPServerTransport; seen: number; player: boolean };
 
 /** A client that leaves without DELETE keeps its session; these bound how many stay. */
 export const MCP_SESSION_LIMIT = 32;
 export const MCP_SESSION_IDLE_MS = 30 * 60_000;
 
-export type McpHandlerLimits = { maxSessions?: number; idleMs?: number; now?: () => number };
+export type McpHandlerLimits = { playerToken?: string; maxSessions?: number; idleMs?: number; now?: () => number };
 
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
@@ -504,6 +504,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 
 /** Streamable HTTP at /mcp. One MCP session per client; the game lease is separate. */
 export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandlerLimits = {}) {
+  validatePlayerToken(token, limits.playerToken);
+  const scope = limits.playerToken ? new PlayerScope(deps) : undefined;
   const sessions = new Map<string, Session>();
   const maxSessions = limits.maxSessions ?? MCP_SESSION_LIMIT;
   const idleMs = limits.idleMs ?? MCP_SESSION_IDLE_MS;
@@ -527,7 +529,9 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
-    if (!bearerOk(header(req, "authorization"), token)) {
+    const auth = header(req, "authorization");
+    const player = !!limits.playerToken && bearerOk(auth, limits.playerToken);
+    if (!player && !bearerOk(auth, token)) {
       res.writeHead(401, {
         "content-type": "application/json; charset=utf-8",
         "www-authenticate": "Bearer",
@@ -537,9 +541,16 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
     }
     try {
       const sid = header(req, "mcp-session-id");
+      // Allow a trusted launcher to check scope before giving any credential
+      // to its model, without creating a transport or touching the game.
+      if (!sid && req.method === "HEAD") {
+        res.writeHead(204, { "cache-control": "no-store", "x-civ2-access": player ? "player" : "admin" });
+        res.end();
+        return;
+      }
       if (sid) {
         const found = sessions.get(sid);
-        if (!found) {
+        if (!found || found.player !== player) {
           sendJson(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
           return;
         }
@@ -556,10 +567,10 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
       await makeRoom();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: id => { sessions.set(id, { transport, seen: now() }); },
+        onsessioninitialized: id => { sessions.set(id, { transport, seen: now(), player }); },
       });
       transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
-      const mcp = createMcpServer(deps);
+      const mcp = createMcpServer(deps, player ? scope : undefined);
       await mcp.connect(transport);
       await transport.handleRequest(req, res, body);
       if (!transport.sessionId) await transport.close();

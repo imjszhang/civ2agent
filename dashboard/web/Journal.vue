@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { useAtlas, type Panel } from "./atlas";
 import { assessChecks, evidence, goalPoint, goalState, type Goal } from "./strategy";
-import { type Change } from "./model";
+import { type Change, uniqueNamed } from "./model";
 import { demoRules } from "./demo";
 import { read, message } from "./api";
 import Icon from "./Icon.vue";
@@ -61,7 +61,7 @@ const outcomes = computed(() =>
 const location = (goal: Goal) =>
   a.board.turn === a.shown ? goalPoint(goal.text, a.board.cities, a.board.tiles) : undefined;
 const hasSite = (c: Change) =>
-  a.board.turn === a.shown && c.city && a.board.cities.find((city) => city.name === c.city);
+  a.board.turn === a.shown && c.city && uniqueNamed(a.board.cities, c.city);
 const details = ref(""),
   detailTitle = ref("");
 let request = 0;

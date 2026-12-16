@@ -62,10 +62,16 @@ onMounted(() => {
   drawer.value!.showModal();
   void live.checkLease();
 });
+const editValues = computed(() => {
+  const fields = game.value.dialog?.edits || [];
+  // Responses use positional strings. Never shift inputs if a control is missing.
+  if (!fields.every((field, i) => field.index === i && typeof field.text === "string")) return [];
+  return fields.map((field) => field.text);
+});
 watch(
   () => JSON.stringify([game.value.dialog_id, game.value.dialog?.title, game.value.dialog?.edits]),
   () => {
-    edits.value = [...(game.value.dialog?.edits || [])];
+    edits.value = [...editValues.value];
   },
   { immediate: true }
 );
@@ -144,7 +150,7 @@ function respond(text?: string, index?: number) {
   void execute("act", "respond", {
     dialog_id: game.value.dialog_id,
     ...(index == null ? { text } : { option: index }),
-    ...(edits.value.some((value, i) => value !== game.value.dialog?.edits?.[i]) ? { edit: edits.value } : {}),
+    ...(edits.value.some((value, i) => value !== editValues.value[i]) ? { edit: edits.value } : {}),
   });
 }
 </script>

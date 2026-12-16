@@ -28,7 +28,6 @@ constexpr std::uint32_t kVaMapGetSquare = 0x00401BB3;
 constexpr std::uint32_t kVaGetString = 0x00403387;
 constexpr std::uint32_t kVaTurnToYear = 0x00403418;
 constexpr std::uint32_t kVaMapGetCivData = 0x00403823;   // cdecl (x, y, civ) -> known features byte
-constexpr std::uint32_t kVaGetAdvanceCost = 0x004030E9;  // cdecl (civ) -> beakers for the next advance
 // cdecl (unit) -> movement left this turn, the game's own number (UnitCanMove
 // uses it). Unit::move_points is movement already spent.
 constexpr std::uint32_t kVaUnitMovesLeft = 0x005B2C3D;
@@ -347,8 +346,7 @@ constexpr std::uint32_t kVaPediaDismiss = 0x004F8D04;  // cdecl (): drops the do
 // same family of modal pages. Object at 0x63EB10; +0x450 is the open id
 // (positive while open, -1 after 0x42A768, 0 before any page). The report's
 // own loop (0x43060B) exits when 0x625EC4 becomes non-zero. Close of a
-// non-modal viewer is thiscall 0x42A768. The report stores the other civ at
-// 0x63EFAC (set by 0x43060B).
+// non-modal viewer is thiscall 0x42A768.
 constexpr std::uint32_t kVaViewWindow = 0x0063EB10;
 constexpr int kViewOpen = 0x450;
 constexpr std::uint32_t kVaViewClose = 0x0042A768;  // thiscall (window): after the report loop returns
@@ -356,7 +354,6 @@ constexpr std::uint32_t kVaViewClose = 0x0042A768;  // thiscall (window): after 
 // that flag means "draw the page again". The button returns to the loop,
 // the loop ends, and 0x42A768 runs afterwards.
 constexpr std::uint32_t kVaViewButtonClose = 0x0042AC4E;  // cdecl ()
-constexpr std::uint32_t kVaIntelCiv = 0x0063EFAC;
 
 // A left click on one of the player's units (map click handler 0x410F77):
 // leave moving mode, put the cursor on the tile, activate the top unit there

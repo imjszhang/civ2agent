@@ -122,7 +122,7 @@ struct UnitFlow : Flow {
       g_pending = {};
       RefreshShadow();
       return OkJson(std::string("\"cities_before\":") + std::to_string(before) +
-                    ",\"cities_after\":" + std::to_string(game->total_cities) + ",\"changed\":true");
+                    ",\"cities_after\":" + std::to_string(OwnCityCount()) + ",\"changed\":true");
     }
     if (g_pending.kind == PendingKind::Goto && UnitAlive() && game->active_unit == unit) {
       auto& u = Units()[unit];
@@ -139,9 +139,10 @@ struct UnitFlow : Flow {
         }
       }
     }
+    const bool still_owned = UnitAlive();
     g_pending = {};
     RefreshShadow();
-    if (unit < 0 || unit >= kUnitSlots || Units()[unit].id == 0) {
+    if (!still_owned) {
       return OkJson(std::string("\"index\":") + std::to_string(unit) + ",\"lost\":true,\"changed\":true");
     }
     return OkJson(UnitBrief(unit) + ",\"changed\":true");

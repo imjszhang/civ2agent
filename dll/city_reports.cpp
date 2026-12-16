@@ -1,0 +1,100 @@
+#include "city_reports.h"
+#include "desktop.h"
+#include "internal.h"
+#include "jsonutil.h"
+
+namespace civ2::reports {
+using namespace civ2::detail;
+
+static_assert(offsetof(City, improvements) == 0x34 && offsetof(City, trade) == 0x4e &&
+              offsetof(City, total_food) == 0x50 && offsetof(City, total_shield) == 0x51,
+              "City status columns");
+static_assert(offsetof(CivHead, beakers) == 0x08 && offsetof(CivHead, researching) == 0x0a,
+              "F6 science advisor");
+
+#ifdef CIV2_REPORT_EXE
+static std::string ModuleFile(HMODULE module) {
+  char path[MAX_PATH]{};
+  const auto n = GetModuleFileNameA(module, path, MAX_PATH);
+  return n && n < MAX_PATH ? std::string(path, n) : std::string();
+}
+
+static Resources LoadedResources() {
+  const auto exe = ModuleFile(nullptr);
+  const auto separator = exe.find_last_of("/\\");
+  const auto uia = GetModuleHandleA("Civ2UIA.dll");
+  if (separator == std::string::npos || !uia) return {};
+  const auto dir = exe.substr(0, separator + 1);
+  return {g_hash, Sha256File((dir + "RULES.TXT").c_str()), Sha256File((dir + "LABELS.TXT").c_str()),
+          Sha256File(ModuleFile(uia).c_str())};
+}
+#endif
+
+Access CurrentAccess() {
+#ifdef CIV2_REPORT_EXE
+  const int human = Human();
+  const bool stable = human > 0 && human < kCivSlots && !desktopPaused && !desktopUnsafe &&
+                      !GamePendingActive() && G()->multi_type == 0 &&
+                      G()->turn > 0 && HumansTurn() && !GameDialogOpen() &&
+                      !GameModalScreenOpen() && !GameCityWindowOpen() && !CityWindowLocked() &&
+                      !GameTaxWindowOpen() && !GameMovieOpen() && !GameCouncilOpen();
+  return Allowed({CIV2_REPORT_OUTPUT, CIV2_REPORT_IMPROVEMENTS, CIV2_REPORT_TECHS, CIV2_REPORT_PROGRESS},
+                 {CIV2_REPORT_EXE, CIV2_REPORT_RULES, CIV2_REPORT_LABELS, CIV2_REPORT_UIA},
+                 stable, LoadedResources);
+#else
+  return {};
+#endif
+}
+
+#if defined(CIV2_REPORT_PROGRESS) && CIV2_REPORT_PROGRESS
+// Use Civ2's own cost for this player. Do not infer a cost from the
+// advance count, known rivals, difficulty or any other hidden values.
+static int AdvanceCost(int human) {
+  constexpr std::uint32_t kVaGetAdvanceCost = 0x004030E9;
+  __try {
+    return GameFn<int(__cdecl*)(int)>(kVaGetAdvanceCost)(human);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return -1;
+  }
+}
+#endif
+
+std::string ProgressJson(Access allowed, int human, const CivHead& civ) {
+#if defined(CIV2_REPORT_PROGRESS) && CIV2_REPORT_PROGRESS
+  if (allowed.progress && human == Human() && &civ == CivAt(human)) {
+    const auto progress = ResearchProgress(allowed, human, civ, AdvanceCost);
+    if (progress) return ",\"beakers\":" + std::to_string(progress->beakers) +
+                         ",\"research_cost\":" + std::to_string(progress->cost);
+  }
+#endif
+  return ",\"beakers\":null,\"research_cost\":null";
+}
+
+static std::string NamesJson(const Names& names) {
+  if (!names) return "null";
+  std::string json = "[";
+  for (const auto& name : *names) {
+    if (json.size() > 1) json += ',';
+    json += JsonString(name);
+  }
+  return json + "]";
+}
+
+std::string TechNamesJson(Access allowed, const std::vector<int>& discovered) {
+  return NamesJson(TechNames(allowed, discovered, TechName));
+}
+
+std::string CityFieldsJson(Access allowed, int human, const City& city) {
+  const auto report = OwnCity(allowed, human, city, [](int id) { return ProductionName(-id); });
+  // Neither the raw facility bitmap nor the old memory counters are
+  // a player-visible report. Retain the keys for older readers.
+  std::string fields = ",\"food\":null,\"shields\":null,\"improvements\":null,\"improvement_names\":";
+  fields += NamesJson(report.improvements);
+  fields += ",\"output\":";
+  if (!report.output) return fields + "null";
+  const auto& value = *report.output;
+  return fields + "{\"food\":" + std::to_string(value.food) +
+         ",\"shields\":" + std::to_string(value.shields) + ",\"trade\":" + std::to_string(value.trade) + "}";
+}
+
+}  // namespace civ2::reports

@@ -144,35 +144,10 @@ std::string PediaJson() {
 }
 
 std::string ViewJson() {
-  int civ = ReadIntAt(kVaIntelCiv);
-  if (civ < 0 || civ >= kCivSlots) return CloseOnlyDialog("窗口", "");
-  auto* head = CivAt(civ);
-  std::string text;
-  std::string name = CivText(kVaCivName, civ);
-  if (!name.empty()) text += name;
-  if (Readable(head, sizeof(CivHead))) {
-    const char* gov = GovernmentName(head->government);
-    if (*gov) {
-      if (!text.empty()) text += "\n";
-      text += gov;
-    }
-    if (!text.empty()) text += "\n";
-    text += "国库：" + std::to_string(head->gold);
-    int units = 0;
-    int cities = 0;
-    auto* game = G();
-    int nu = (std::min)(static_cast<int>(game->total_units), kUnitSlots);
-    int nc = (std::min)(static_cast<int>(game->total_cities), kCitySlots);
-    for (int i = 0; i < nu; ++i)
-      if (Units()[i].id != 0 && Units()[i].civ == civ) ++units;
-    for (int i = 0; i < nc; ++i)
-      if (Cities()[i].id != 0 && Cities()[i].owner == static_cast<std::uint8_t>(civ)) ++cities;
-    text += "\n军事：" + std::to_string(units);
-    text += "\n城市：" + std::to_string(cities);
-    std::string research = TechName(head->researching);
-    if (!research.empty()) text += "\n正在研究：" + research;
-  }
-  return CloseOnlyDialog("外交部·情报报告", text);
+  // The viewer's presence proves only that a page can be closed. Neither
+  // the target ID nor an embassy proves that a particular statistic was
+  // displayed. Never reconstruct the page from live foreign records.
+  return CloseOnlyDialog("外交部·情报报告", "");
 }
 
 std::string ModalScreenJson() {

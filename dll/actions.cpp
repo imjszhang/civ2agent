@@ -11,18 +11,8 @@ bool HumansTurn() {
 }
 
 bool OwnUnit(int index, std::string& err) {
-  auto* game = G();
-  if (index < 0 || index >= game->total_units) {
-    err = ErrJson("illegal", "单位下标超出本局单位数");
-    return false;
-  }
-  auto& u = Units()[index];
-  if (u.id == 0) {
-    err = ErrJson("illegal", "这个单位槽是空的");
-    return false;
-  }
-  if (u.civ != Human()) {
-    err = ErrJson("illegal", "这不是己方单位");
+  if (!OwnUnitSlot(Units(), G()->total_units, Human(), index)) {
+    err = ErrJson("illegal", "该单位不可用").insert(1, "\"dispatched\":false,");
     return false;
   }
   if (!HumansTurn()) {
@@ -30,6 +20,20 @@ bool OwnUnit(int index, std::string& err) {
     return false;
   }
   return true;
+}
+
+int ActiveOwnUnit() {
+  auto* game = G();
+  if (!HumansTurn() || !OwnUnitSlot(Units(), game->total_units, Human(), game->active_unit)) return -1;
+  return game->active_unit;
+}
+
+int OwnCityCount() {
+  int count = 0;
+  const int n = G()->total_cities, human = Human();
+  for (int i = 0; i < n && i < kCitySlots; ++i)
+    if (OwnCitySlot(Cities(), n, human, i)) ++count;
+  return count;
 }
 
 bool MenuHasStartGame() {
@@ -71,11 +75,10 @@ int StepToward(int ux, int uy, int tx, int ty) {
 }
 
 void SnapshotUnit() {
-  auto* game = G();
-  g_pending.active = game->active_unit;
-  g_pending.cities = game->total_cities;
+  g_pending.active = ActiveOwnUnit();
+  g_pending.cities = OwnCityCount();
   int unit = g_pending.unit;
-  if (unit < 0 || unit >= kUnitSlots) return;
+  if (!OwnUnitSlot(Units(), G()->total_units, Human(), unit)) return;
   auto& u = Units()[unit];
   g_pending.unit_id = u.id;
   g_pending.x = u.x;
@@ -97,14 +100,13 @@ void BeginUnitPending(PendingKind kind, int unit, int tx, int ty) {
 
 bool UnitAlive() {
   int unit = g_pending.unit;
-  return unit >= 0 && unit < kUnitSlots && Units()[unit].id != 0 && Units()[unit].id == g_pending.unit_id;
+  return OwnUnitSlot(Units(), G()->total_units, Human(), unit) && Units()[unit].id == g_pending.unit_id;
 }
 
 bool UnitChanged() {
-  auto* game = G();
   if (!UnitAlive()) return true;
-  if (game->total_cities != g_pending.cities) return true;
-  if (game->active_unit != g_pending.active) return true;
+  if (OwnCityCount() != g_pending.cities) return true;
+  if (ActiveOwnUnit() != g_pending.active) return true;
   auto& u = Units()[g_pending.unit];
   return u.x != g_pending.x || u.y != g_pending.y || u.move_points != g_pending.spent ||
          u.orders != g_pending.orders;

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { useLive } from "./live";
 import { useAtlas } from "./atlas";
 import { loadBook, message } from "./api";
-import { type Book, type Row, difficulties, number, population, sizes } from "./model";
+import { type Book, type Row, difficulties, number, cityScale, sizes } from "./model";
 import { demoBook } from "./demo";
 import Icon from "./Icon.vue";
 
@@ -13,7 +13,7 @@ const colors = ["#156d64", "#ae4529", "#a4782c", "#5e5781"];
 const measures = {
   gold: { title: "国库", get: (r: Row) => r.gold },
   cities: { title: "城市", get: (r: Row) => r.cities?.length },
-  people: { title: "总人口", get: population },
+  people: { title: "城市规模合计", get: cityScale },
   techs: { title: "科技", get: (r: Row) => r.techs },
   units: { title: "单位", get: (r: Row) => r.units },
 };

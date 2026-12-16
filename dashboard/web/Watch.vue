@@ -19,7 +19,14 @@ const civ = computed(
     (a.atLive && live.session?.title) ||
     "文明观测台"
 );
-const progress = computed(() => (!a.row.cost ? 0 : Math.min(100, ((a.row.beakers || 0) / a.row.cost) * 100)));
+// Only use an F6 reading from the displayed frame, never a nearby turn
+// or an unverified counter in an old ledger.
+const progress = computed(() => {
+  const { beakers, cost, research } = a.row;
+  if (a.board.visibility === "legacy-limited" || a.board.turn !== a.shown || !research ||
+      cost == null || cost <= 0 || beakers == null || beakers < 0 || beakers > cost) return null;
+  return (beakers / cost) * 100;
+});
 const stale = computed(() => a.board.turn != null && a.board.turn !== a.shown);
 const openGame = computed(() => a.atLive && !a.history && !a.comparing);
 const endpoint = new URL("/mcp", location.origin).href;
@@ -109,9 +116,10 @@ function hold(e: PointerEvent) {
             <span><Icon name="coin" />{{ number(a.row.gold) }} 金</span>
             <span class="science"
               ><Icon name="flask" />
-              <span>{{ a.row.research || "暂无研究" }}</span>
-              <small v-if="a.row.cost">{{ number(a.row.beakers) }} / {{ a.row.cost }}</small>
-              <i v-if="a.row.cost"><b :style="{ width: progress + '%' }"></b></i>
+              <span>{{ a.row.research == null ? "研究未显示" : a.row.research || "暂无研究" }}</span>
+              <small v-if="progress != null">{{ a.row.beakers }} / {{ a.row.cost }}</small>
+              <small v-else-if="a.row.research">进度未知</small>
+              <i v-if="progress != null"><b :style="{ width: progress + '%' }"></b></i>
             </span>
           </div>
         </div>
@@ -128,7 +136,9 @@ function hold(e: PointerEvent) {
           </h2>
           <p v-if="!a.loading && live.ready">
             {{
-              openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
+              a.board.visibility === "legacy-limited"
+                ? "旧版快照缺少可见性验证。城市名册仍可查阅。"
+                : openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
             }}
           </p>
           <button class="primary" v-if="openGame" @click="a.controls = true">打开操作台</button>

@@ -1,15 +1,15 @@
 # civ2agent 命令行接口
 
-2026-12-16 更新，管道协议 6。字段名以 [protocol/schema.json](protocol/schema.json) 为准，测试会拿它和 DLL、命令行、观察页对照。
+2026-12-16 更新。管道协议 6，玩家视角版本 `player_view=1`。字段名见 [protocol/schema.json](protocol/schema.json)。
 
-agent 通过 `cli/civ2ctl.py` 观察和操作《文明 II》。注入游戏的 `civ2agent.dll` 在游戏的界面线程执行命令，命令行经命名管道 `\\.\pipe\civ2agent-v6` 和它通信。agent 只调用命令行或 MCP，不读进程内存，也不直接连管道。
+Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部游戏模型只使用[玩家 MCP](#玩家与管理员)，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
 
 ## 三条规则
 
 每个命令都按这三条实现：
 
 1. 操作：只做玩家在游戏界面里能做的事。走游戏处理这次输入的路径（菜单命令、按键、对话框和窗口自己的处理函数），能不能做、结果是什么都由游戏决定，不改内存里的游戏数据。
-2. 信息：玩家在画面、对话框和窗口里能看到的都给，看不到的不给，哪怕内存里有。
+2. 只返回本方玩家在当前条件下能看到或通过正常免费菜单查到的信息。信息不全时允许少报。不要通过自动调查、付费操作、外方实体表或原生存档补齐。
 3. 画面：每次操作之后，画面和玩家亲手操作之后一样。
 
 ## 调用
@@ -27,9 +27,9 @@ python civ2agent\cli\civ2ctl.py call <命令> '<JSON 参数>'
 
 - 每次调用在 stdout 输出一行 JSON，一定有 `ok`。失败时还有 `error`（错误码，见下文）和 `reason`（中文说明）。
 - 退出码：0 成功；1 游戏拒绝或失败；2 参数错误（`usage`）；3 连不上游戏或超时（`not_connected`、`timeout`）。
-- `tools` 输出全部命令的 JSON Schema（`name`、`kind`、`description`、`input_schema`），可以直接作为 agent 的工具定义。`call` 按同一份定义校验参数；参数写 `-` 时从 stdin 读。
+- `tools` 输出本机命令的 JSON Schema（`name`、`kind`、`description`、`input_schema`）。受限 MCP 客户端使用当前会话的工具列表。
 - `--timeout 秒`：等多久连上游戏，默认 10 秒，`status` 为 2 秒。连上以后等多久由命令自己决定。
-- 先运行 `wait-ready`。它会检查游戏里的 DLL 和命令行是不是同一个协议版本，不是就返回 `protocol_mismatch`。
+- 先运行 `wait-ready`，用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。不要回退到旧版管道。
 - 旧的命令名（`hello`、`snapshot`、`menu`、`act ...`）返回 `usage`，并说明新名字。
 
 ### 操作前核对现场
@@ -42,7 +42,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 ## 人工切换游戏桌面
 
-协议 6 的 `status` 和局面快照报告 `background`、`desktop_paused`。前者只表示游戏和当前输入桌面分离。后者为真时，即使已回到原桌面也不能操作游戏。正常自动操作要求 `background=true` 且 `desktop_paused=false`。网关另外检查持久暂停记录、活动局和操作权。
+协议 6 的 `status` 和局面快照报告 `background`、`desktop_paused`。正常自动操作要求 `background=true` 且 `desktop_paused=false`。网关另外检查持久暂停记录、活动局和操作权。下列进入、返回和复核操作由管理员和 Windows 本机用户完成。玩家端暂停时的 `read_game` 仅提供暂停及阶段信息，不再提供局面和旧回执。玩家停止自动操作，仍可交回租约。只有进入 `recheck` 且获准接续后才能重新领取并核对原实例。
 
 - 默认关闭。只在已登录的 Windows 会话设置 `CIV2AGENT_DESKTOP=1` 并重启网关。观察页的 `POST /play` 只接受 `op=request_desktop`、`id`、`instance_id`、`revision` 四个参数。成功仅表示已受理本机请求。请求绑定对局、游戏进程及创建时间、登录会话和当前操作权。弹窗在 Windows 本机有效 30 秒，过期、并发、操作权变化、已有写入或未决结果时不会切换。`takeover` 仅转交操作权。MCP 和 CLI 没有切换或批准接口。
 - 网关在确认后撤销旧租约，写入 `games/.desktop.json`。CLI 在可能改变对局的整个命令期间持有 `.desktop.writers` 共享句柄。本机助手排除在途写入，核实返回按钮、`Ctrl+Alt+F11` 和独立看护已经就绪。DLL 暂停后只允许核查。可在游戏桌面手动查看或操作，用按钮或热键返回。锁屏、会话断开或输入桌面不明时不切换，保留返回句柄等待核验。
@@ -58,8 +58,8 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 查看，不改变游戏：
 
-- `status`：`protocol`、`game_pid`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window`、`lease`。`lease` 为 `null`，或 `{"client","idle_s"}`（当前持有者和已经空闲的秒数）。
-- `state`：当前局面，见「局面」。`--only 部分,部分` 只返回这几部分（`civ`、`units`、`foreign_units`、`cities`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice`、`dialog`），`game_pid`、`dialog_id`、`turn`、`year` 等总是返回；`tiles` 很大，不看地形时不要取。`--out 文件` 另存一份。观察页直连管道时可以在 `snapshot` 上带 `"tiles": false`，这时 `tiles` 是空数组，调用方留着自己已有的地图。
+- `status` 报告 `protocol`、`player_view`、`background`、`desktop_paused`、`game_pid`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window` 和 `lease`。本机的 `lease` 为 `null` 或持有人与空闲秒数。
+- `state` 返回[局面](#局面)。`--only civ,cities,units` 等按逗号选取分组，另有 `foreign_units`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice` 和 `dialog`。CLI 在验证完整响应后裁剪，保留 `player_view`、`game_pid`、`dialog_id`、`human_turn`、`turn`、`year` 等上下文。未请求的分组与空列表含义不同。主机 CLI 可用 `--out 文件` 另存。观察页直连管道时可在 `snapshot` 上带 `"tiles": false` 跳过地图，此时 `tiles=[]` 不能用来推断尚未探索世界。
 - `dialog` 返回 `game_pid`、`dialog_id`、`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，在对局内还返回 `turn`。主菜单和开局设置也是对话框。Windows 文件框阻塞游戏线程时无法读取回合。
 - `events`：取走并清空上次以来的事件，见「事件」。
 
@@ -67,7 +67,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 - `respond --option N` 或 `respond --text 文字`，可加 `--edit 文字`：回答当前对话框，相当于玩家点选一项。`--edit` 先在输入框里填字（城市名、领袖名），再选这一项；有几个输入框就按顺序给几次（自定地图尺寸的横、纵）。输入框有长度上限（城市名 15 字节、领袖名 23 字节，一个汉字算 2 字节），任何一个超长或含输入框不收的字符时返回 `illegal`，哪个框都不填。
 - `respond --file 路径`：回答 Windows 的文件对话框（`kind` 为 `file`），先在文件名框里填路径；只给 `--file` 时按保存或打开。见「Windows 对话框」。
-- `activate --unit N`：选中一个己方单位，相当于在地图上点它：睡眠或设防的单位会被叫醒，地图移到这一格。这一格有好几个己方单位时，游戏弹出「选择现役部队」，返回 `modal_open`。每一行的 `text` 是「兵种 #index」（例如 `战士 #17`），`id` 也是这个单位的 `index`。用 `respond --text` 选这一行。不要点「确定」：确定不在选项里，点它会选中高亮的那一个，常常不是要的单位。`取消` 关掉列表、不选单位。本回合已经没有移动力的单位返回 `illegal`，不点它。走完一步后游戏会自动选下一个单位；这时 `order` 也要等下一回合。
+- `activate --unit N` 选中一个己方单位。睡眠或设防的单位会被叫醒，地图移到这一格。若弹出「选择现役部队」，己方行显示兵种和行序号，`id` 可用于核对对应单位。用当前 `dialog_id` 和行的 `index` 调用 `respond --option N`。不要把行号当成单位编号。同名或身份不明时先核对，不能区分就暂停或取消。没有移动力的单位返回 `illegal`。
 - `move`、`goto`、`order`、`found-city` 会先像玩家一样点选这个单位（`activate` 的效果）。单位和别的单位在同一格时，先用 `activate` 选中它。
 - `move --unit N --x X --y Y`：朝相邻一格走一步，相当于按一次方向键。可能引发战斗或对话框。
 - `goto --unit N --x X --y Y`：这一回合朝目标一步步走，每一步是一次方向键，走不动就停。
@@ -75,7 +75,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `found-city --unit N`：用拓荒者或工程师建城，相当于点「建立新城市」。随后弹出的命名框用 `respond --text 确定`（可加 `--edit 城市名`）回答。
 - `produce --city N`，可加 `--item 名字` 或 `--item-id ID`：改城市的生产，步骤和玩家一样：打开城市窗口，按「更改」，从游戏给的列表里选，再关上窗口（窗口本来就开着时不关）。
   - 不给 `--item` 和 `--item-id` 时只看列表：按取消，不改生产，返回 `options`。每项有 `id`、`building`（与城市的 `building` 同一编号）、`name`、`text`（列表里显示的整行，含造价和回合数）。`--item 说明` 点列表上的「说明」，打开高亮项的百科，返回 `modal_open`。
-  - 成功时返回 `building`、`building_name`、`shields`、`changed`。要造的就是现在在造的，`changed` 为 false。
+  - 成功时核对 `building`、`building_name` 和 `changed`。未改变时可返回 `options`。回执中的 `shields` 为空或省略，不能据此推断建造进度。
   - 列表里没有这一项时按取消，返回 `illegal` 和 `options`。
   - 能不能造、换生产要不要扣盾，都由游戏决定。在单位、建筑、奇迹之间换类别且已有盾时，游戏弹出「文明规则: 改变生产品」（损失 50% 的盾），这时返回 `modal_open` 和 `dialog`，城市窗口留着不关。对话框里有两行可选：「不改变……的制造」和「损失50％的原料来生产……」，用 `respond --text` 选一行（只按「确定」等于选高亮的那行），然后 `close-city`。
 - `close-city`：关上城市窗口，相当于按窗口里的「退出」。
@@ -104,29 +104,77 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 游戏有时自己打开城市窗口，并停下来等它关上（建城、攻下城市、回合结束时的报告）。这时 `city_window.modal` 为 true，除 `produce`（只能是这座城市）和 `close-city` 外的操作都返回 `modal_open`，带 `city_window`。和玩家一样，改完生产或看完后 `close-city`，游戏接着往下走。税率窗口同理，见 `rates`。
 
-科技完成之后的发现页（标题是科技名，正文是这项允许的后续科技，按钮「关闭」）、生产列表里打开的百科（标题是项目名，正文是这项的百科说明，按钮「关闭」）和外交部情报页（标题「外交部·情报报告」，正文有政体、国库、军事、城市和对方正在研究的项目，按钮「关闭」）也是 `dialog`，`via` 为 `game`。用 `respond --text 关闭` 或 `respond --option 0` 关掉，效果和玩家点「关闭」一样。`city_window` 为 null 而操作返回 `modal_open`、原因是「有一扇还没登记的窗口挡着」时，画面上还有一页没有登记的窗口；记下 `dialog` 的标题后停下，不要改进程内存。
+科技发现页、生产列表打开的百科和外交部情报页均可表现为 `via=game` 的 `dialog`。前两者可带游戏说明。外交部仅返回「外交部·情报报告」、空正文和关闭选项，不按使馆状态补写外方政体、国库、军力、城市数或科研。用最新窗口编号和 `respond --option 0` 关闭。若 `modal_open` 且没有可识别窗口，停止写入，核查现场。
 
 ## 局面
 
-`state` 只给玩家在画面上能看到的东西。不在对局中但有对话框时（主菜单、开局设置），返回 `in_game: false` 和 `dialog`，与 `dialog` 命令相同。
+`status` 和 `state` 成功时应有 `player_view=1`。标记表示使用这套字段约定，具体字段是否可用仍以本次读数为准。在主菜单或开局设置中，`state` 可返回 `in_game=false` 和 `dialog`。局内字段如下。
 
-- `turn`、`year`：回合和年份，公元前为负数。
-- `human`：玩家的文明编号；`owner`、`civ` 字段用的就是这个编号。`difficulty`：难度 0（酋长）到 5（神）。
-- `active_unit`：当前选中的单位 index，-1 表示没有。
-- `civ`：玩家自己的文明。`name`（种族名，如 罗马人）、`leader`（领袖名）、`title`（领袖的头衔，随政体变）；`gold`；`tax_rate`、`science_rate`、`lux_rate`（0 到 10）；`government`（0 无政府、1 专制、2 君主、3 共产、4 原教旨、5 共和、6 民主）；`research`、`research_name`（当前研究，-1 为没有）；`beakers`、`research_cost`（研究进度和这项的总需要量）；`future_techs`；`techs`（已有科技编号）。
-- `move_unit`：一格移动力合多少点（道路倍数），`moves_left` 除以它就是单位面板上显示的剩余移动。
-- `units`：己方单位。`index`（命令里用的编号）、`id`、`x`、`y`、`type`、`name`、`role`（5 为拓荒者类）、`moves_left`（本回合剩余移动力，单位为点）、`orders`（-1 无命令，1 设防中，2 已设防，3 睡眠，6 灌溉等）、`hp_lost`、`veteran`、`att`、`def`、`home`（所属城市 index，255 为无）。
-- `foreign_units`：地图上画出来的外国单位，和游戏的判断一样：玩家探索过这一格，且这一格的单位自上次移动后被玩家发现过；城市里的单位不画。一格只给画出来的那一个，只有它的图上看得出的东西：`civ`、`x`、`y`、`type`、`name`、`orders`（盾上的命令字母，1 到 10；前往和无命令为 -1）、`automated`、`stacked`（这一格不止一个单位，图上多一面盾）、`health`（血条，0 到 100，以 10 为单位；只在游戏选项打开受伤显示时才有）。
-- `cities`：己方城市。`index`、`id`、`name`、`x`、`y`、`size`、`building`（≥0 为单位类型，<0 为负的建筑编号）、`building_name`、`food`、`shields`、`improvements`（建筑位图）。
-- `foreign_cities`：地图上画出来的外国城市（玩家发现过、探索过那一格）：`owner`、`name`、`x`、`y`、`size`（玩家上次看到的人口）。
-- `tiles`：玩家探索过的地块，按玩家上次看到的样子。`x`、`y`；`t` 地形字节（低 4 位为地形，0x40 无特产，0x80 河流）；`f` 地形改造（0x02 城市，0x04 灌溉，0x08 矿山，0x0C 农田，0x10 道路，0x30 铁路，0x40 要塞，0x80 污染）。坐标满足 x + y 为偶数。
-- `diplomacy`：已接触的文明，与外交部长界面一致：`civ`、`status`（`war`、`ceasefire`、`peace`、`alliance`、`none`）、`embassy`。
-- `city_window`：打开着的城市窗口，没有则为 `null`。`city`（城市 index）、`name`、`modal`（游戏是否在等它关上）。`status`、`dialog` 和 `modal_open` 响应里也有。
-- `tax_window`：打开着的税率窗口，没有则为 `null`。`max_rate`、`tax_rate`、`science_rate`、`lux_rate`（窗口里现在的值）。游戏一直等它关上。
-- `notice`：画面上不等回答的建议框（如内政部的建议），没有则为 `null`。`title`、`text`。它不挡住游戏，不用 `respond`。`dialog` 和 `modal_open` 只指游戏在等回答的对话框。
-- `dialog`：当前对话框，没有则为 `null`。
+- `turn`、`year` 为回合和年份，公元前为负数。`human` 是玩家的文明编号，`human_turn` 指示本方行动阶段。`difficulty` 从 0（酋长）至 5（神）。`active_unit` 为可确认的当前己方单位引用，无法确认时为 -1。
+- `civ` 给出本国 `name`、`leader`、`title`、`gold`、`tax_rate`、`science_rate`、`lux_rate`（各 0 到 10）和 `government`（0 无政府、1 专制、2 君主、3 共产、4 原教旨、5 共和、6 民主）。`research`、`research_name` 是当前研究，-1 表示没有研究。`future_techs` 和 `techs` 记录未来科技数和已掌握的科技编号。科技名称和进度见下表。
+- `units` 只列己方单位，给出 `index`、`id`、`x`、`y`、`type`、`name`、`moves_left`、`orders`、`veteran`、`att`、`def` 和 `home`。仅在所属己城可确认时提供 `home`，否则为 `null`。`role`、`hp_lost` 固定为 `null`。移动力按非负的 `moves_left` 除以正的 `move_unit` 换算。`orders=-1` 表示没有显示命令，不能据此推断单位可行动。
+- `cities` 只列己城，给出 `index`、`id`、`name`、`x`、`y`、`size`、`building` 和 `building_name`。`size` 是城市规模，不能当人口数。`building` 指当前生产项，非负为单位类型，负数表示对应的建筑编号。旧字段 `food`、`shields`、`improvements` 固定为 `null`，不提供库存、建造进度或设施位图。
+- `city_window` 为 `null` 或含 `city`、`name`、`modal` 的对象。只确定窗口锁、还没确认己城可见时，前两项为 `null`。锁只能说明要等窗口处理。`tax_window` 为 `null` 或含 `max_rate`、`tax_rate`、`science_rate`、`lux_rate` 的窗口值。
+- `notice` 为 `null` 或含 `title` 和 `text` 的提示，不需应答。`dialog` 为当前等待应答的对话框或 `null`。
 
-坐标、方向和单位命令字节与 MGE 5.4.0f 一致。走一格使用寻路增量（东一格 x 加 2）。灌溉、修路、开矿要等回合结算后，`f` 才会变。
+### 可选报告
+
+四组分别审核。普通构建全部关闭，字段值为 `null`。已启用时也只在稳定的单人己方回合读取。桌面暂停或不安全、动作待定、城市窗口或锁、对话框、顾问页、税率窗口、影片和议会等均可阻止本次读数。文件指纹不符或某组读数无法核实也返回 `null`。不沿用前次结果，不主动开窗或推进游戏。`0` 表示已知的零，`[]` 表示已核实的空列表。
+
+| 清单组 | 局面字段 | 含义 |
+| --- | --- | --- |
+| `output` | `cities[].output` | 城市状态表本回合的 `food`、`shields`、`trade` 三列，按同一时点整组提供。不能当库存、结余或收入。 |
+| `improvements` | `cities[].improvement_names` | 城市窗口已建设施的游戏名称。不把在建项目、奇观等列为设施，也不推断是否仍生效。 |
+| `techs` | `civ.tech_names` | 己方已掌握的科技名称，按 `techs` 的位置逐项对应。名称缺失时不给残缺列表。 |
+| `progress` | `civ.beakers`、`civ.research_cost` | F6 科技顾问能直接显示的精确分子和分母。分母来自游戏对本国的计算。无当前研究或数值不一致时两项一起为空。 |
+
+各列表保留同名项。只对同回合、同视角、单位和口径一致的已知值求和，部分覆盖时注明覆盖范围。首次安全存盘的 `snapshots/` 保留当时可用的报告，回合摘要不能替代完整快照。
+
+### 生成报告证据清单
+
+这是可信构建者的可选步骤。默认构建无需清单。先在隔离副本里独立查看中文游戏的城市状态表、城市窗口或 F6。在证据中记录版本、规则、显示选项、观察方、回合、页面位置、读数单位和刷新时点。逐组核对同名项、空列表、真实零值、不可用状态和弹窗前后的变化。只对实际显示的精度作出判断。仅看到进度条时不得启用精确进度。不要以 MCP、DLL、网页回显或存档内容替代原生画面。
+
+把审核过的非空截图、抄录或证据包放到仓库外。以下 PowerShell 示例以 `%LOCALAPPDATA%\civ2agent-evidence\profile.txt` 为清单路径。先在同一目录准备 `profile.txt.techs`，并在当前 PowerShell 进程把 `CIV2AGENT_GAME` 指向被核实的安装目录。示例只启用 `techs`。每多审核一组，就准备对应的 `profile.txt.<组名>` 并在 `$groups` 追加该组。若一份原生画面分别证明两组，可以给两个文件使用相同内容。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$game = (Resolve-Path -LiteralPath $env:CIV2AGENT_GAME).Path
+$profile = Join-Path $env:LOCALAPPDATA 'civ2agent-evidence\profile.txt'
+$groups = @('techs')
+$resources = [ordered]@{
+    exe = 'civ2.exe'
+    rules = 'RULES.TXT'
+    labels = 'LABELS.TXT'
+    uia = 'Civ2UIA.dll'
+}
+$lines = foreach ($entry in $resources.GetEnumerator()) {
+    $file = Join-Path $game $entry.Value
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$($entry.Key)=$hash"
+}
+foreach ($group in $groups) {
+    $file = "$profile.$group"
+    if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Empty evidence for $group" }
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    $lines += "$group=$hash"
+}
+Set-Content -LiteralPath $profile -Encoding Ascii -Value $lines
+cmake -S . -B build -A Win32 "-DCIV2_REPORT_PROFILE:FILEPATH=$profile"
+if ($LASTEXITCODE -ne 0) { throw 'Profile rejected' }
+cmake --build build --config Release
+```
+
+每行一个键、等号和 64 个小写十六进制字符组成的 SHA-256 摘要，四个资源必填，并至少指定一个证据组。[构建检查](dll/report_profile.cmake)拒绝重复键、未知键、缺失或为空的证据和哈希不符。构建检查只能验证文件一致性，证据是否充分由审核者判断。DLL 运行时核对主程序、安装目录的规则与标签，以及实际加载的 Civ2UIA 模块对应文件。没有通过管道或 MCP 开启报告的开关。
+
+先在隔离环境比对同一观察点的原生界面与读数。任何不一致都应撤掉对应组，重新构建再部署。选项或资源变化后重新核验。CMake 会缓存清单路径。用 `cmake -S . -B build -A Win32 -DCIV2_REPORT_PROFILE:FILEPATH=` 清除设置，重新编译并重启游戏进程才会恢复全关。证据、清单及私人记录留在本机。
+
+### 地图与外方
+
+- `tiles` 只列已探索地块，坐标满足 `x+y` 为偶数，向东一格 `x` 增加 2。当前视野按保守范围判断，只在本方行动阶段采用己城、己方单位所在格及相邻格，并另查探索标志。不试图覆盖额外视距、条约或临时揭示。未列出不代表不存在。
+- `t` 为当前能确认的地形，低 4 位为类型，`0x80` 表示河流。其余位不发布。视野外或无法确定时为 `null`，不能解释成沙漠、海洋或特产。`f` 取玩家的地块改造记忆，去掉单位位。常用标记为灌溉 `0x04`、矿山 `0x08`、农田 `0x0C`、道路 `0x10`、铁路 `0x30`、要塞 `0x40`、污染 `0x80`。城市位 `0x02` 和要塞位有复用，不能从单个位或组合 `0x42` 直接推断城市、要塞或基地。灌溉、修路、开矿需等游戏结算。
+- `foreign_cities` 要求已有城市记忆、已探索且有一致的城市标记。`x`、`y` 和上次所见规模 `size` 可保留。视野外的 `owner`、`name` 一起为 `null`，不能用当前游戏对象刷新旧记录。不要推测看到规模的具体回合。
+- `foreign_units` 每格最多一个能确认显示的外方单位，只含 `civ`、`x`、`y`、`type` 和 `name`。城内、遮挡、无法确认的图标不提供详细数据。没有外方命令、自动标志、堆叠数量或血条信息。
+- `diplomacy` 给出已接触的在场文明的 `civ`、`name`、`status`（`war`、`ceasefire`、`peace`、`alliance`、`none`）和 `embassy`。使馆存在不自动披露情报。
 
 ## 对话框
 
@@ -141,7 +189,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `default`：只有 `list` 有，打开时高亮的行。
 - `via` 为 `game` 表示使用游戏线程和目标控件，`windows` 表示游戏自己的系统对话框，`unsupported` 表示无法安全识别控件。后者只允许观察。
 - `options`：可选项。`index` 从 0 起，`text` 是显示的文字，列表行另有游戏内部的 `id`，灰色不可选的行带 `disabled: true`。顺序是列表行或选项行，然后是按钮。研究框（标题含「专心研究」）例外：`options` 只有科技，`buttons` 才是「说明」「目标」「确定」，`selected` 是当前选中的科技行。先 `respond` 科技名，只改 `selected`，对话框还在；再 `respond --text 确定` 才锁定这一行。没改选中就按「确定」，锁的是打开时的默认行。
-- `edits`：有输入框时才有，每个输入框当前的文字。
+- `edits` 仅在有输入框时出现，按顺序给出 `{index, text}`。应答时传有序的文本数组 `edit`，不要把对象原样传回。
 
 普通应答在专用桌面完成。灰色行或同名歧义返回 `illegal`。复选框读 `checked`，一次只切换指定项。图标行有 `icon`，双列表的行以 `list=0/1` 区分。一律用 `option` 传对应的 `index`，特别是两列都有同名选项时。选择后检查 `selected` 或 `checked`，重新读取窗口编号后才确认或取消。
 
@@ -162,14 +210,13 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 ## 事件
 
-`events` 只报告玩家会知道的事：
+`events` 供管理端使用，会取走并清空队列。差分只缓存己方名册。显式读档、观察到视角变化或回合回退时清空旧观察记录。当前没有精确受伤事件。
 
 - `dialog`（带 `dialog` 对象）、`dialog_closed`：对话框出现和关闭。游戏告诉玩家的事（发现科技、外交、灾害、远方的消息）都以对话框出现。
 - `notice`（带 `notice` 对象）：出现了不等回答的建议框。
 - `unit_lost`：己方单位没了（战死、解散、建城或并入城市）。`index`、`id`。
-- `unit_damaged`：己方单位受伤。`index`、`id`、`hp_lost`。
-- `city_captured`：玩家攻下或得到一座城。`index`、`id`、`name`、`x`、`y`、`previous_owner`。
-- `city_lost`：玩家失去一座城。`name`、`x`、`y`、`owner`。
+- `city_acquired` 表示己方名册新增城市，带 `index`、`id`、`name`、`x` 和 `y`。可能来自建城或获得城市，不推断原所属文明。
+- `city_lost` 表示城市离开己方名册，带此前的 `name`、`x` 和 `y`。不查新名称和新归属。
 - `research`：当前研究项变了（研究完成后选了新的）。`tech`、`name`。
 
 ## 错误码
@@ -177,7 +224,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `usage`：参数错误或命令名已改，看 `reason`
 - `not_connected`：连不上游戏（管道在等待时限内一直不存在），或连接中断
 - `timeout`：游戏线程在时限内没有完成，或管道在时限内一直被别的客户端占着
-- `protocol_mismatch`：游戏里的 DLL 和命令行协议版本不同，重新编译并注入
+- `protocol_mismatch` 表示协议、玩家视角版本或响应结构不符合要求，检查启动器、DLL、CLI 和网关是否一起升级。
 - `version_mismatch`：`civ2.exe` 哈希不在允许列表
 - `unsupported_limits`：`Civ2UIALauncher.ini` 里 `bUnitsLimit` 不是 0
 - `unsupported`：不是单人游戏，或这个命令在当前版本还不能用
@@ -279,7 +326,7 @@ python civ2agent\cli\civ2session.py guides
 - 读回之前（第 1 回合）游戏可能已经在游戏目录写了自动存档，覆盖同名的文件。开局前游戏目录的 .SAV、CIV2.DAT、HALLFAME.DAT 都备份在 `backup/`；读回后对比：改动过的恢复原样（agent 的那份另存为 `saves/root-*.SAV`），新出现的同前缀自动存档移进 `saves/`，其他新文件只报告。
 - `close` 退出游戏后恢复 CIV2.DAT 和 HALLFAME.DAT：agent 的局不改用户的游戏设置，也不进用户的名人堂。
 - 同时只有一局在进行（`games/.active`）。别的局在进行时 `new`、`setup`、`resume` 拒绝；游戏里正在进行的不是这局时，`close` 既不存它也不退出它。
-- agent 只通过 `civ2ctl.py` 看局面，不读 .SAV 的内容。
+- 游戏决策只依赖玩家接口。原生存档交给可信的保存、恢复和完整性校验流程，不能解析其中的隐藏局势。
 
 ## 局域网网关
 
@@ -292,9 +339,29 @@ npm start
 
 地址是 `http://<这台机器的局域网地址>:4732/mcp`，端口用 `DASHBOARD_PORT`（默认 4732）。请求带 `Authorization: Bearer 令牌`。默认只听 `127.0.0.1`。要对局域网开放，把 `DASHBOARD_HOST` 设为 `0.0.0.0`，同时设置 `DASHBOARD_TOKEN`；没有令牌时进程不启动。只听本机且没有令牌时，本机客户端免令牌。监听通配地址时，启动日志列出本机回环和每个局域网 IPv4，页面和 MCP 各一行，不写令牌。防火墙要由这台机器自己放行该端口，程序不添加规则。
 
-`GET /tools` 返回当前注册的全部 MCP 工具。每一项有 `name`、`description`、`lease`（为 true 时要先 `claim`，把返回的租约放进参数）和 `input_schema`。`usage` 说明怎么在 `/mcp` 上调用。登录方式和页面一样：Bearer 或登录 cookie。`/mcp` 仍只认 Bearer。代打工具来自启动时读到的 `civ2ctl.py tools`；没读到时仍返回会话工具，并带 `warning`。
+### 玩家与管理员
 
-页面和 `/events` 在设了令牌时要登录。`POST /login` 提交同一个令牌，成功后写 `HttpOnly`、`SameSite=Lax` 的 cookie，`Max-Age` 为 180 天，这台浏览器下次打开不用再输。`GET` 带查询参数 `token` 且与令牌一致时同样登录，并重定向到去掉该参数的地址。`GET /login` 是登录页。`POST /logout` 清掉 cookie。没有 cookie 也没有 Bearer 时，页面转到 `/login`，事件流和 `/play` 返回 401。`/mcp` 只认 Bearer，不认这枚 cookie。登录页自带样式，Vite 构建的前端资源跟随页面鉴权。
+外部玩家 Agent 只使用独立的 `DASHBOARD_PLAYER_TOKEN`。在启动模型前，由可信客户端携带候选玩家令牌发送 `HEAD /mcp`，不带 `Mcp-Session-Id`。网关鉴权成功返回 HTTP 204，响应头 `X-Civ2-Access` 为 `player` 或 `admin`。仅在收到 `X-Civ2-Access: player` 时向玩家 MCP 客户端配置该令牌。返回管理角色、标记缺失、认证失败或其他响应时停止接入。预检不会创建 MCP 会话、领取租约或操作游戏。禁止把管理凭据交给模型。
+
+`DASHBOARD_TOKEN` 供管理端使用。只监听回环地址且未设置令牌时，本地访问拥有管理权限。配置玩家角色后重启网关。启用玩家角色要求两个令牌均非空、不同且无首尾空格。玩家与管理员的 MCP 会话不可混用。角色限制独立于写入租约。
+
+| 能力 | 玩家 MCP | 管理员 |
+| --- | --- | --- |
+| 接口 | 仅 `/mcp` 的 Bearer 认证。先核对 `server_info.access="player"`、`player_view=1`、`protocol=6`、`turn_records=1` 和本会话工具表 | 管理 MCP、观察页和归档接口。管理端的 `server_info` 不保证提供玩家角色标记 |
+| 对局 | 一个网关进程内的同一玩家令牌共享一局。无活动锁时 `start_game` 创建新局，顶层和 `spec` 均省略 `id`。可移交这一局 | 可按授权管理已有局、导入存档、接入现场、恢复和归档 |
+| 观察 | `read_game` 返回连接、占用、暂停核查和本局状态摘要。只查本凭据当前实例已登记的请求。用 `status`、`state`、`dialog` 取现场，`game_status` 只给简要会话字段 | 可查询网关回执、操作摘要和各局管理信息 |
+| 记录 | `list_games` 至多本局。活动期间 `list_saves` 只列不晚于当前回合的回合档名。`read_record` 仅可核对本凭据已写入的最新笔记或指定回合策略。`get_context` 返回受限内容，可读攻略和法则 | 可查询复盘、日志和历史记录。完整包及原生文件只供可信管理流程 |
+| 写入 | `claim`、`release`、本局动作、`write_notes`、`write_strategy`、`recover_game`、暂停和原局重载。回合档由主机自动创建 | 另有 `checkpoint`、`events`、`recover_exited`、导入、结束和保留进程等能力 |
+
+玩家不能使用 `pack_game`、`import_save`、预设接口、任意文件参数、网页、`/tools`、`/record`、`/events` 或下载路径。客户端不要用管理令牌重试。活动锁、进程、实例、视角或回合不符时停止写入并核查。拒绝可表现为未注册工具、`forbidden` 或 `wrong_game`，不能根据错误猜测外方对象。
+
+玩家先调用 `state(only="civ,cities,units")` 获取本实例已观察的己方引用。`index` 与 `id` 映射为同一玩家引用，动作把当前 `index` 传入 `unit` 或 `city`。`active_unit`、`home`、`city_window.city` 和选兵行的对象编号按已观察的引用映射，未绑定时可能为空。选项的 `index` 仅在当前对话框内有效。每次重载后重新读局面，旧引用、管理编号和复盘编号均不可用。
+
+玩家用 `close_game(status="paused")` 正常存盘退出，核实 `saved`、`exited`、`restored`、`unlocked` 和 `latest_save`。只允许 `resume_game(id=本局编号)` 重载本凭据刚暂停且信息仍一致的存档。已在现场的同局交接用 `release`、新客户端 `claim` 和 `recover_game`。玩家不能接管其他现场、指定历史存档、跨局或读取未来回合。网关重启后内存绑定消失，旧局需要管理员处理，重新连接 MCP 不恢复该绑定。
+
+`GET /tools` 供管理端查询全部已注册 MCP 工具，含 `name`、`description`、`lease` 和 `input_schema`。接受管理 Bearer 或网页登录 cookie。启动时读取 `civ2ctl.py tools` 失败时仍返回会话工具并附 `warning`。
+
+页面和 `/events` 在设了令牌时要登录。`POST /login` 提交管理令牌，成功后写 `HttpOnly`、`SameSite=Lax` 的 cookie，`Max-Age` 为 180 天，这台浏览器下次打开不用再输。`GET` 带查询参数 `token` 且与令牌一致时同样登录，并重定向到去掉该参数的地址。`GET /login` 是登录页。`POST /logout` 清掉 cookie。没有 cookie 也没有 Bearer 时，页面转到 `/login`，事件流和 `/play` 返回 401。`/mcp` 只认 Bearer，不认这枚 cookie。登录页自带样式，Vite 构建的前端资源跟随页面鉴权。
 
 所有路径先过两道检查，不通过返回 403 和 `forbidden`：没有令牌时，`Host` 必须是 `127.0.0.1`、`localhost` 或 `::1`（挡住 DNS 重绑定）；`GET`、`HEAD`、`OPTIONS` 以外的请求带了 `Origin` 时，它必须就是 `http://<Host>`（挡住别的网页发来的修改）。`POST /play`、`POST /rule` 的请求体必须是 `Content-Type: application/json`，`POST /pack` 必须是 `application/zip` 或 `application/octet-stream`，否则返回 415 和 `usage`。上传的包每一项解压时不能超过它声明的大小。MCP 会话最多 32 个，空闲 30 分钟的先关；满了再开新会话时关掉最久没用的那个。
 
@@ -316,9 +383,11 @@ npm start
 
 观察页显示写入暂停时，持有人先确认当前局号，再点「核对现场并解除暂停」。核对失败时仍可交回操作权。接管只转移游戏操作权。交回后，MCP 客户端须重新 `claim`，读取最新局面后再行动。旧版页面的 `op=run` 和 `op=stop` 返回 HTTP 400 和 `usage`。
 
-`GET /rules` 返回 `civ2session.py rules` 的结果。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。保存法则只修改本局文件。MCP 客户端可通过 `read_record` 读取 `part=rule`。
+`GET /rules` 返回 `civ2session.py rules` 的结果。`GET /rule` 的 `id` 和 `hash` 对应现场编号与所读法则的 SHA-256（文件不存在时为 `null`）。保存时在 `POST /rule` 带上 `id` 和 `expectedHash`，现场或版本发生变化时返回 409。保存法则只修改本局文件。管理 MCP 客户端可通过 `read_record` 读取 `part=rule`。
 
 ### MCP 客户端
+
+以下列出管理端的完整流程与工具。玩家客户端只使用[获准的子集](#玩家与管理员)，以当前角色的 `server_info.tools` 为准。
 
 1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。续领和交回都要提交手里的租约，同名客户端无法取得或释放已有租约。
 2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。对启用逐回合记录的新局检查自动存盘回执，旧局在回合开始且没有对话框和城市窗口时调用 `checkpoint`。
@@ -365,7 +434,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 不在 MCP 里：`save-game`、`load-game`、`quit-game`、`wait-ready`、`skip-intro`，以及 `civ2session.py` 的 `context`、`record-run`。存档、读档和退出只走 `checkpoint`、`resume_game`、`close_game`。
 
-每个工具的返回内容是命令行的那一行 JSON。`ok` 不为 true 时，MCP 结果标为错误。
+工具返回 JSON，网关可按角色删减字段或映射引用。`ok` 不为 true 时，MCP 结果标为错误。
 
 管道没有身份校验。租约由注入的 DLL 在内存中管理。请求可以带字符串 `lease`。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段，否则原样发送。
 
@@ -376,7 +445,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 ## 自动存盘与决策记录 v1
 
-`server_info.turn_records=1` 表示网关支持，新建受管对局的 `session.turn_records=1` 表示启用。配套 DLL 在 snapshot 增加布尔字段 `human_turn`。缺失时无法证明可操作，停止自动存盘并报告版本问题。旧局和导入单个 SAV 的对局保留原流程。
+`server_info.turn_records=1` 表示网关支持，新建受管局自动启用。管理端可核对 `session.turn_records=1`。玩家端核对开局和动作中的 `checkpoint` 回执，精简会话不保证返回 `turn_records`。局内 `snapshot` 必须有 `human_turn` 和 `player_view=1`。旧局和单个 SAV 导入仍由管理端按原方式存盘。
 
 - 开局、续局和受管动作在写入保护内核对游戏身份、现场回合与可操作状态。首次安全时点保存完整玩家可见局面、摘要与原生档。首次重载后重新采集。核对返回的 `checkpoint.verified`、`turn` 与 `latest_save`。同回合已存时普通动作可省略 checkpoint。先有窗口时记录必要应答前的可见局面，处理后再存。保存未完成时回传 `checkpoint.pending` 与错误，动作效果仍以原回执为准。读请求不存盘，不为记档消费 events。
 - `write_strategy` 在原参数上增加实际 `turn` 和非空字符串数组 `steps`（1–128 步），可带简短 `reason`。返回的 `plan_id` 等于本次 `request_id`。改策时给出新顺序，`skipped` 与 `cancelled` 为上一版互不重复的步骤编号。未传这些字段的旧调用只替换文本。
@@ -384,7 +453,15 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 - `agent/decisions/T####.jsonl` 按局连续编号。计划 plan、派发前 intent、原始结果 result、到达新回合 arrival、后续证据 resolution 通过 request_id 对应。intent 包含来源和游戏参数，result 分别保留派发、效果、弹窗及前后回合。补确认引用前一操作，未知结果不推定为成功。对每行除 hash 外的字段按键排序、紧凑 UTF-8 JSON 编码求 SHA-256，prev 为前一行哈希，首行为空串。`head.json` 保存最后的 seq 和 hash。历史版本逐字节核对追加前缀。
 - 记录仅涵盖经受管入口观测到的游戏动作。网关准入前拒绝、人工桌面上的输入、模型内部推理均不作为已执行动作。前台及交还冻结期间不接管、不写入。原生档全量保留增加磁盘需求，完整包仍受大小与文件数限制。
 
+## 复盘与旧记录
+
+`read_record` 的快照、网页复盘和 `review=true` 分享包只保留允许的字段。已验证的快照移除现场进程、桌面、弹窗和窗口控制信息，城市与单位编号在每帧内重新分配。跨回合核对必须结合位置、名称和类型，不要合并同名城市或把这些编号用于实玩。分享包只含筛选后的会话摘要、回合及快照，标为 `review_only=true`，不能续玩。摘要仍可包含对局名、文明和领袖名，分享前检查内容。
+
+缺少有效 `player_view=1` 的历史快照标为 `visibility="legacy-limited"`。只提供有限的己方记录和外交摘要，省略地图、外方城市和单位、精确科研进度、控制编号及未核实的报告。旧回合摘要也不能补这些字段。不要给旧文件补写版本号。原文件没有因此重写。管理员迁移的完整包仍可能含旧字段、私人文本、原生存档和日志，不能把整包、旧会话或本机离线回放直接提供给玩家模型。
+
 ## 资料与交接
+
+下列为管理端能力。玩家端只使用[玩家与管理员](#玩家与管理员)所列的本局资料范围。
 
 `server_info` 列出当前工具及游戏协议版本。攻略、法则和开局预设分别通过 `list_guides`、`list_rules`、`list_presets` 列出，用 `read_guide`、`read_rule`、`read_preset` 传 name 读取 text。将预设 JSON 解析为 spec。start_game 可同时传 guide、rule 和 request。
 
@@ -409,7 +486,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 ## CLI 与 MCP 的动作回执补充
 
-城市和单位的 `id` 是当前现场的实体标识，用于关联同一现场的事件。它不保证在游戏重启或读档后保持不变。命令使用当前 state 返回的 `index`，槽位可被复用。跨进程或读档后必须重新读取局面并核实身份。对局目录 id、实体 id 和对话框选项 id 各有不同作用。对比读档结果时，先校验实体记录的完整性和同类标识唯一性，再分开报告原始字段差异与局面变化。
+主机 CLI 和管理 MCP 的城市和单位 `id` 只用于关联同一现场的事件。命令使用当前 `state` 返回的 `index`，槽位可复用。玩家 MCP 使用[实例内映射的引用](#玩家与管理员)。重启或读档后必须重新读取局面并核实身份。对局目录 id、实体 id 和对话框选项 id 各有不同作用。对比读档结果时，先校验实体记录完整性和同类标识唯一性，再分开报告原始字段差异与局面变化。
 
 `civ2ctl` 的常规命令与 `call` 为 `end-turn`、`move`、`goto`、`found-city`、`close-city`、`respond`、`activate`、`order`、`produce`、`rates`、`revolt` 生成下列业务回执。直接管道调用和调试重放没有完整的 CLI 保护。
 
@@ -435,7 +512,7 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 `If-Match` 发送，版本变化时返回 HTTP 412。它不保留旧版下载。打包前后两次读取的文件名和字节必须一致，ZIP 时间固定为 1980-01-01。并发变化可能导致导出失败，请在存盘点完成后重试。此检查不提供跨多次游戏操作的事务隔离。
 
 Mac 或 Linux 客户端只需 Python 3.9+ 标准库和支持符号链接的本地文件系统。将
-`GATEWAY` 设为可信网关基础 URL（不带 /mcp），`TOKEN_FILE` 指向本机令牌文件。
+`GATEWAY` 设为可信网关基础 URL（不带 /mcp），`TOKEN_FILE` 指向独立归档程序保管的本机管理令牌文件。玩家令牌无法归档。
 使用受保护的网络连接。无需启动游戏或领取操作权。
 
 ```sh
@@ -446,7 +523,7 @@ python3 cli/civ2archive.py replay "$ID" --root "$HOME/civ2-archive" --turn 3
 ```
 
 - sync 只读下载完整包。可用 `--sha256` 指定 pack_game 版本。默认按 URL 区分来源，确认多个地址属于同一台设备时可统一指定 `--host-id`。
-- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者默认输出配置、回合、策略路径、决策记录数和命令计数。指定 `--turn 3` 才会输出该回合的完整玩家视角 `snapshot` 和私人决策流水 `decisions`。若新回合已有应答记录且仍在等待首次安全存盘，该回合的 `snapshot`、`save` 均为空。
+- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者默认输出配置、回合、策略路径、决策记录数和命令计数。指定 `--turn 3` 才会输出私人档案中该回合的原始 `snapshot` 和私人决策流水 `decisions`。若新回合已有应答记录且仍在等待首次安全存盘，该回合的 `snapshot`、`save` 均为空。
 - 三个命令的顶层 `decisions` 给出记录格式 `format`、已核验的全局序号 `seq`、末条摘要 `hash` 和未见对应结果的意图数 `pending`。已有结果但效果未知时查看原始 `effect` 与后续核查记录。旧局显示 `format=legacy`，不会从策略或命令日志推测决策。
 - 首次存盘后，在决策更新、后续存盘、交接和退出时同步。允许合并下载并按序号核对进度。记录按局形成 SHA-256 链，逐回合文件只能追加。序号缺失、重排或历史冲突时保留上次有效版本。
 - 要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足旧局的远端裁剪。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。

@@ -72,7 +72,7 @@ export async function inspectGame(options: Options, id: unknown, turn: unknown, 
     || (typeof active.turn === "number" && Number(live.turn) < active.turn)
     || (turn !== undefined && live.turn !== turn)) return wrongGame;
   const { year, human, difficulty, active_unit, move_unit, cities, units, dialog, dialog_id, game_pid, city_window, tax_window } = live;
-  const state = { ok: true, in_game: true, turn: live.turn, year, human, difficulty, active_unit, move_unit,
+  const state = { ok: true, in_game: true, ...(live.player_view === 1 && { player_view: 1 }), turn: live.turn, year, human, difficulty, active_unit, move_unit,
     civ, cities, units, dialog, dialog_id, game_pid, city_window, tax_window };
   return confirm({ ...identified, in_game: true, turn: live.turn, year, state, dialog: dialog ?? null, dialog_id: dialog_id ?? null });
 }

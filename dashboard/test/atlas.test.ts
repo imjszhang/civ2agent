@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changes, emptyGame, key, milestones } from "../web/model.js";
+import { changes, cityScale, emptyGame, key, milestones, unitText } from "../web/model.js";
 import { diamond, outlines, project, tileText, unproject } from "../web/map/grid.js";
 import {
   assessChecks,
@@ -93,11 +93,28 @@ test("city and technology facts come only from observed data, keyframes preserve
   const b = { turn: 2, cities: [{ name: "罗马", size: 2 }, cities[1]], techs: 4 };
   assert.deepEqual(
     changes(a, b).map((d) => d.title),
-    ["新增城市 东罗马", "罗马人口增长", "掌握新科技"]
+    ["新增城市 东罗马", "罗马规模增长", "掌握新科技"]
   );
   assert.deepEqual(changes(a, { turn: 2 }), []);
   const rows = Array.from({ length: 40 }, (_, i) => ({ ...(i < 19 ? a : b), turn: i + 1 }));
   assert.deepEqual(milestones(rows, 3), [0, 19, 39]);
+});
+
+test("unknown fields and ambiguous names do not become city or military facts", () => {
+  assert.equal(cityScale({ turn: 1, cities: [] }), 0);
+  assert.equal(cityScale({ turn: 2, cities: [{ size: 2 }, {}] }), undefined);
+  assert.equal(cityScale({ turn: 3, cities: [{ size: 2 }, { size: 1 }] }), 3);
+  const duplicates = cities.map((c, i) => ({ ...c, name: "同名", size: i + 1 }));
+  assert.equal(goalPoint("同名", duplicates, road), undefined);
+  assert.deepEqual(changes({ turn: 1, cities: duplicates }, { turn: 2, cities: duplicates }), []);
+  const foreign = { civ: 4, orders: -1, automated: true, stacked: true, health: 100 };
+  assert.equal(unitText(foreign), "文明 4");
+  assert.equal(unitText({ orders: -1 }), "未显示命令");
+  assert.equal(unitText({ moves_left: -1 }, 3), "");
+  assert.equal(tileText({ x: 2, y: 4, t: null, f: 66 }), "地形未知");
+  assert.equal(tileText({ x: 2, y: 4, t: 2, f: 2 }), "草原");
+  assert.equal(tileText({ x: 2, y: 4, t: null, f: 16 }), "地形未知 · 道路");
+  assert.equal(linkedCities({ ...emptyGame(), cities, tiles: [road[0], tile(7, 3, 2), ...road.slice(2)] }), 1);
 });
 
 test("documentaries cover all eras even when many cities were founded early", () => {

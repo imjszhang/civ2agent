@@ -32,12 +32,6 @@ std::string TechName(int tech) {
   return ReadGameText(SehString(rule->text_index), 80);
 }
 
-const char* GovernmentName(int government) {
-  static const char* names[] = {"无政府", "专制", "君主", "共产", "原教旨", "共和", "民主"};
-  if (government < 0 || government >= 7) return "";
-  return names[government];
-}
-
 // A name the game shows for the civ: its name, its leader's, the title.
 std::string CivText(std::uint32_t va, int civ) { return ReadGameText(SehCivText(va, civ), 60); }
 

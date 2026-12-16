@@ -1,7 +1,7 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import type { GameView } from "../src/types";
-import { boardRow, changes, emptyGame, position, type Book, type Point, type Row } from "./model";
+import { boardRow, changes, emptyGame, position, uniqueNamed, type Book, type Point, type Row } from "./model";
 import { loadBook, loadFrame, loadStrategy, message } from "./api";
 import { useLive } from "./live";
 import { plannedSites, parseStrategy, strategyTurn } from "./strategy";
@@ -110,7 +110,7 @@ export const useAtlas = defineStore("atlas", () => {
     const boardNow = board.value;
     if (chosen.value) return chosen.value;
     const fresh = deltas.value.find((c) => c.kind === "cityAdded");
-    return position(boardNow.cities.find((c) => fresh && c.name === fresh.city)) ?? markers.value[0];
+    return position(uniqueNamed(boardNow.cities, fresh?.city)) ?? markers.value[0];
   });
   const recap = computed(() => {
     if (beforeVisit.value == null || latest.value == null || latest.value <= beforeVisit.value) return [];
@@ -170,7 +170,7 @@ export const useAtlas = defineStore("atlas", () => {
     [requestedSite, board, pending],
     ([name, view, waiting]) => {
       if (!name || waiting || comparing.value) return;
-      const city = view.turn === shown.value && view.cities.find((c) => c.name === name);
+      const city = view.turn === shown.value && uniqueNamed(view.cities, name);
       requestedSite.value = undefined;
       if (city && position(city)) locate(city);
       else selectPanel("cities");
@@ -323,9 +323,10 @@ export const useAtlas = defineStore("atlas", () => {
     () => live.game,
     (game, prev) => {
       if (!current.value || page.value !== "map" || !prev.inGame || comparing.value) return;
+      if (!game.fresh || !prev.fresh || game.instance_id !== prev.instance_id) return;
       const fresh = game.cities.find((c) => !prev.cities.some((p) => p.name === c.name));
       if (fresh) toast("城市名册新增 " + fresh.name);
-      else if ((game.civ?.techs?.length || 0) > (prev.civ?.techs?.length || 0))
+      else if (game.civ?.techs && prev.civ?.techs && game.civ.techs.length > prev.civ.techs.length)
         toast("第 " + game.turn + " 回合 · 掌握新科技");
       const unit = game.units.find((u) => u.index === game.activeUnit);
       if (

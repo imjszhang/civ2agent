@@ -2,6 +2,7 @@
 
 #include "game.h"
 #include "lease.h"
+#include "player_view.h"
 #include "types.h"
 
 #include <windows.h>
@@ -18,15 +19,17 @@ namespace civ2 {
 namespace detail {
 
 // What the last refresh saw, so events report only what the player learns:
-// their own units lost or hurt, cities they lost or took, their research.
+// their own units lost, cities acquired or lost, and their research.
 // Keyed by id, not slot, so a reused slot is not mistaken for the old unit.
 struct ShadowUnit {
   int index = 0;
-  int hp = 0;
 };
 
 struct ShadowCity {
-  int owner = -1;
+  int index;
+  int x;
+  int y;
+  std::string name;
 };
 
 using FnCanMove = int(__cdecl*)(int);
@@ -194,7 +197,7 @@ extern void* g_last_dialog;
 extern void* g_last_notice;
 extern bool g_dialog_announced;
 extern std::map<int, ShadowUnit> g_own_units;
-extern std::map<int, ShadowCity> g_cities;
+extern std::map<int, ShadowCity> g_own_cities;
 extern int g_shadow_research;
 extern bool g_shadow_ready;
 extern std::vector<std::string> g_events;
@@ -262,7 +265,6 @@ std::string TechName(int tech);
 int ReadIntAt(std::uint32_t va);
 ModalKind CurrentModal();
 std::string CloseOnlyDialog(const std::string& title, const std::string& text);
-const char* GovernmentName(int government);
 std::string PediaText(int tech);
 int PediaTech();
 int PediaItemId();
@@ -279,6 +281,8 @@ std::string CloseModalScreen(ModalKind kind);
 const char* SehCivText(std::uint32_t va, int civ);
 std::string CivText(std::uint32_t va, int civ);
 void RefreshShadow();
+void ResetObservation();
+void CheckObservationScope();
 bool Blocked(std::string& err);
 bool RequireMatch(std::string& err);
 int NormalizeDelta(int delta, int width);
@@ -286,6 +290,8 @@ int DirectionTo(int ux, int uy, int tx, int ty);
 std::string UnitBrief(int index);
 bool HumansTurn();
 bool OwnUnit(int index, std::string& err);
+int OwnCityCount();
+int ActiveOwnUnit();
 bool ContainsCjk(const std::string& utf8);
 BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp);
 std::string CleanListText(const std::string& text);
@@ -343,20 +349,14 @@ void KeepPumping(DWORD now);
 bool PostEndTurn();
 int GameYear();
 std::string TurnJson();
-bool TileExploredBy(const MapSquare& sq, int civ);
-bool CityKnownTo(const City& c, int civ);
-int StackLink(std::uint16_t link);
 int SehClickUnit(int x, int y);
 bool InStack(int unit);
 bool Moving(int unit);
 std::string SelectForCommand(int unit);
-std::string ForeignUnitsJson(int human);
-int StackHead(int unit);
-int DrawnUnit(int head, bool airbase);
+std::string ForeignUnitsJson(int human, const LocalSight& sight);
 int KnownFeatures(int x, int y, int civ);
 int MovesLeft(int unit);
 int MoveUnit();
-int AdvanceCost(int civ);
 const char* TreatyStatus(std::int32_t t);
 int CityWindowIndex();
 int OpenCityWindow();

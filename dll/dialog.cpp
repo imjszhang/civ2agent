@@ -288,11 +288,12 @@ bool BuildUnitStackChoices(void* dlg, std::vector<MenuChoice>& out) {
     int id = *reinterpret_cast<const int*>(rec + kListId);
     MenuChoice choice;
     choice.record = rec;
-    choice.list_id = id;
     choice.row = n;
     choice.answer = Answer::ListRow;
-    if (id >= 0 && id < total && Units()[id].id != 0) {
-      choice.text = UnitTypeName(id) + " #" + std::to_string(id);
+    if (OwnUnitSlot(Units(), total, Human(), id)) {
+      // Option numbers are local to this dialog. The native slot is
+      // separate routing metadata, never embedded in the display string.
+      choice.text = UnitTypeName(id) + " (" + std::to_string(n + 1) + ")";
       choice.list_id = id;
     } else {
       choice.text = CleanListText(ReadGameText(*reinterpret_cast<const char* const*>(rec + kListText), 160));
@@ -444,6 +445,7 @@ bool ResearchDialog(void* dlg) {
 std::string DialogOptionsJson(void* dlg) {
   DialogChoices dc = ChoicesFor(dlg);
   bool research = ResearchDialog(dlg);
+  const bool stack = UnitStackDialog(dlg);
   std::string out = std::string("\"kind\":") + JsonString(dc.is_list ? "list" : "controls");
   // The row highlighted when the dialog opened. On the research chooser this
   // is the row index among technologies, and selected follows later choices.
@@ -460,7 +462,9 @@ std::string DialogOptionsJson(void* dlg) {
     if (!first) out += ',';
     first = false;
     out += std::string("{\"index\":") + std::to_string(shown++) + ",\"text\":" + JsonString(c.text);
-    if (c.record || c.list_id >= 0) out += ",\"id\":" + std::to_string(c.list_id);
+    if ((c.record || c.list_id >= 0) &&
+        (!stack || (MatchLive() && OwnUnitSlot(Units(), G()->total_units, Human(), c.list_id))))
+      out += ",\"id\":" + std::to_string(c.list_id);
     if (c.answer == Answer::Check) out += std::string(",\"checked\":") + (c.checked ? "true" : "false");
     if (c.answer == Answer::Icon) out += ",\"icon\":true";
     if (c.page >= 0) out += ",\"list\":" + std::to_string(c.page);

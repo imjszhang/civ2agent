@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from collections import Counter
 
 from civ2lib import record_check
-from civ2lib.board import complete_snapshot
+from civ2lib.board import complete_snapshot, player_snapshot, player_windows
 
 LIMIT = 128 * 1024**2
 
@@ -139,6 +139,7 @@ def read_version(root, gid):
 
 
 def snapshot(files, turn):
+    """Parse the original for integrity checks. Only project it when rendering a review."""
     name = f"snapshots/T{turn:04}.json"
     require((name in files) != (name + ".gz" in files), "missing or duplicate snapshot")
     if name in files:
@@ -209,6 +210,8 @@ def _inspect(files, gid, title):
         board = snapshot(files, t)
         if recorded:
             require(complete_snapshot(board), "incomplete player snapshot")
+        elif "player_view" in board:
+            require(player_snapshot(board), "invalid player snapshot")
     decisions = record_check.validate(files, gid)
     require(recorded or not decisions["seq"], "unversioned decisions")
     decisions["format"] = "v1" if recorded else "legacy"
@@ -295,8 +298,85 @@ def sync(
         return meta
 
 
+def _pick(obj, keys):
+    """Copy scalar fields only, never an unexamined nested object."""
+    return {k: obj[k] for k in keys.split() if k in obj and type(obj[k]) in (int, str, bool, type(None))}
+
+
+def _rows(obj, name, keys):
+    values = obj.get(name)
+    if isinstance(values, list):
+        return [_pick(r, keys) for r in values if isinstance(r, dict)]
+    return []
+
+
+def _visible_windows(obj):
+    require(player_windows(obj), "invalid player window")
+    result = {key: obj[key] for key in ("dialog", "notice", "city_window", "tax_window") if key in obj}
+    if result.get("dialog"):
+        result["dialog"] = {k: v for k, v in result["dialog"].items() if k != "file"}
+    return result
+
+
+def _visible_board(board):
+    if "player_view" in board:
+        require(player_snapshot(board), "invalid player snapshot")
+        return {**board, **_visible_windows(board)}  # Archive parsing rejects leases.
+    # The save and the chained decision history stay intact on disk. Old
+    # boards have no evidence for tile, foreign entity or modal visibility.
+    out = _pick(board, "ok in_game turn year human difficulty human_turn move_unit")
+    out["visibility"] = "legacy-limited"
+    civ = board.get("civ")
+    if isinstance(civ, dict):
+        out["civ"] = _pick(civ, "name leader title gold tax_rate science_rate lux_rate government "
+                           "research research_name future_techs")
+        if isinstance(civ.get("techs"), list) and all(type(x) is int for x in civ["techs"]):
+            out["civ"]["techs"] = civ["techs"]
+    for key, fields in (("cities", "name x y size building building_name"),
+                        ("units", "x y type name moves_left orders veteran att def"),
+                        ("diplomacy", "civ name status embassy")):
+        if key in board:
+            out[key] = _rows(board, key, fields)
+    return out
+
+
+def _visible_decision(row, verified):
+    # Hash/prev identify the original chained records, not this projection.
+    out = _pick(row, "v id instance_id turn seq kind request_id at source prev hash plan_id text replaces "
+                "reason decision step command ok error effect raw_ok raw_error dispatched acknowledgement "
+                "action_applied requires_response window_resolved turn_before turn_after turn_advanced "
+                "observation_error confirms from_turn evidence_request_id observed_turn resolved")
+    for key, item_type in (("steps", str), ("cancelled", int), ("skipped", int)):
+        if isinstance(row.get(key), list) and all(type(x) is item_type for x in row[key]):
+            out[key] = row[key]
+    args = row.get("args")
+    if isinstance(args, dict):
+        out["args"] = _pick(args, "unit x y city order item item_id tax science dialog_id option text")
+        if isinstance(args.get("edits"), list) and all(isinstance(x, str) for x in args["edits"]):
+            out["args"]["edits"] = args["edits"]
+    if isinstance(row.get("snapshot"), dict):
+        out["snapshot"] = _visible_board(row["snapshot"])
+        verified = out["snapshot"].get("player_view") == 1
+    if verified:
+        out.update(_pick(row, "dialog_id"))
+        out.update(_visible_windows(row))
+        if isinstance(row.get("context"), dict):
+            out["context"] = _visible_windows(row["context"])
+    return out
+
+
+def _visible_config(spec):
+    if not isinstance(spec, dict):
+        return None
+    result = _pick(spec, "start map_size difficulty civs barbarians rules gender tribe leader city_style title id")
+    for key, fields in (("map_size", "width height"), ("world", "land form climate temperature age")):
+        if isinstance(spec.get(key), dict):
+            result[key] = _pick(spec[key], fields)
+    return result
+
+
 def review(root, gid, turn=None):
-    """Summarize locally. Return private decision text and full state only for a requested turn."""
+    """Summarize locally. Return private decisions and a player view only for a requested turn."""
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", gid), "invalid id")
     meta, files = read_version(root, gid)
     require(meta, "not archived")
@@ -325,8 +405,8 @@ def review(root, gid, turn=None):
             commands[command] += 1
     report = dict(
         id=gid,
-        status=session["status"],
-        config=session.get("spec"),
+        status=session["status"] if isinstance(session.get("status"), str) else None,
+        config=_visible_config(session.get("spec")),
         latest_save="saves/" + session["latest_save"],
         commands=commands,
         invalid_commands=invalid_commands,
@@ -335,10 +415,16 @@ def review(root, gid, turn=None):
     )
     for row in rows:
         tag = f'T{row["turn"]:04}'
-        entry = {
-            k: row.get(k)
-            for k in ("turn", "year", "gold", "research", "beakers", "cities", "units")
-        }
+        entry = _pick(row, "turn time year gold tax science lux government research techs units")
+        if "cities" in row:
+            entry["cities"] = _rows(row, "cities", "name size building")
+        if "diplomacy" in row:
+            entry["diplomacy"] = _rows(row, "diplomacy", "civ name status embassy")
+        if type(row.get("player_view")) is int and row["player_view"] == 1:
+            entry.update(_pick(row, "player_view foreign_cities"))
+            if (all(type(row.get(k)) is int for k in ("beakers", "cost"))
+                    and row["cost"] > 0 and 0 <= row["beakers"] <= row["cost"]):
+                entry.update(_pick(row, "beakers cost"))
         name = f"agent/strategy/{tag}.md"
         entry["strategy"] = name if files.get(name) else None
         name = f"agent/decisions/{tag}.jsonl"
@@ -348,8 +434,10 @@ def review(root, gid, turn=None):
         saved = f"saves/{tag}.SAV"
         entry["save"] = saved if saved in files and row["turn"] <= session["turn"] else None
         if turn is not None:
-            entry["snapshot"] = snapshot(files, turn) if entry["save"] else None
-            entry["decisions"] = [json.loads(line) for line in lines.splitlines()]
+            board = _visible_board(snapshot(files, turn)) if entry["save"] else None
+            entry["snapshot"] = board
+            verified = board is not None and board.get("player_view") == 1
+            entry["decisions"] = [_visible_decision(json.loads(line), verified) for line in lines.splitlines()]
         report["turns"].append(entry)
     return report
 

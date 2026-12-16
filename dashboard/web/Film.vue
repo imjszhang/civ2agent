@@ -78,7 +78,7 @@ async function prepare() {
       fresh,
       selected: position(board.cities.find((c) => fresh.includes(c.name || ""))),
       markers,
-      layers: { cities: true, units: true, plans: true, grid: false, bonuses: false },
+      layers: { cities: true, units: true, plans: true, grid: false },
     });
     const titleText =
       strategy.title || (chapters.length && events[0]?.title) || title || board.civ?.name || "文明纪事";

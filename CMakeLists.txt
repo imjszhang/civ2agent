@@ -19,6 +19,7 @@ endforeach()
 add_library(civ2agent SHARED
   dll/dllmain.cpp
   dll/game.cpp
+  dll/city_reports.cpp
   dll/server.cpp
   dll/sysdlg.cpp
   dll/lease.cpp
@@ -39,6 +40,14 @@ target_compile_options(civ2agent PRIVATE /W3 /EHa /utf-8)
 target_link_libraries(civ2agent PRIVATE advapi32 user32 kernel32)
 set_target_properties(civ2agent PROPERTIES OUTPUT_NAME civ2agent)
 
+# No checked profile means no new readings, even in a debug build.
+set(CIV2_REPORT_PROFILE "" CACHE FILEPATH "Reviewed city report evidence manifest")
+if(CIV2_REPORT_PROFILE)
+  include(dll/report_profile.cmake)
+  city_report_profile("${CIV2_REPORT_PROFILE}" report_definitions)
+  target_compile_definitions(civ2agent PRIVATE ${report_definitions})
+endif()
+
 add_executable(civ2agent-launch launch/main.cpp)
 target_compile_definitions(civ2agent-launch PRIVATE UNICODE _UNICODE)
 target_compile_options(civ2agent-launch PRIVATE /W3 /utf-8)
@@ -54,6 +63,7 @@ add_test(NAME lease COMMAND lease_test)
 add_executable(logic_test
   tests/cpp/logic_test.cpp
   dll/game.cpp
+  dll/city_reports.cpp
   dll/server.cpp
   dll/sysdlg.cpp
   dll/lease.cpp
@@ -73,6 +83,17 @@ target_include_directories(logic_test PRIVATE dll)
 target_compile_options(logic_test PRIVATE /W3 /EHa /utf-8)
 target_link_libraries(logic_test PRIVATE advapi32 user32 kernel32)
 add_test(NAME logic COMMAND logic_test)
+
+add_executable(player_view_test tests/cpp/player_view_test.cpp)
+target_include_directories(player_view_test PRIVATE dll)
+target_compile_options(player_view_test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME player_view COMMAND player_view_test)
+
+add_executable(city_reports_test tests/cpp/city_reports_test.cpp)
+target_include_directories(city_reports_test PRIVATE dll)
+target_compile_options(city_reports_test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME city_reports COMMAND city_reports_test)
+add_test(NAME city_report_profile COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/report_profile_test.cmake")
 
 # Only this interactive program may change the input desktop. It is never
 # linked into the game or invoked from the ordinary launch/play paths.

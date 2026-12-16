@@ -1,5 +1,5 @@
 import type { CityBrief, GameView, TileBrief } from "../src/types.js";
-import { key, position, same, type Point, type Row } from "./model.js";
+import { key, position, same, uniqueNamed, type Point, type Row } from "./model.js";
 
 export type Goal = { horizon: string; text: string; due?: number; reported?: string };
 export type Strategy = {
@@ -109,13 +109,12 @@ export const mentionsPoint = (text: string) => coordinate.test(text);
 /** A point is shown only on terrain the player had already explored. */
 export function goalPoint(text: string, cities: CityBrief[], tiles: TileBrief[]): Point | undefined {
   const match = text.match(coordinate);
+  const name = [...cities]
+    .sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0))
+    .find((city) => city.name && text.includes(city.name))?.name;
   const point = match
     ? { x: Number(match[1]), y: Number(match[2]) }
-    : position(
-        [...cities]
-          .sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0))
-          .find((city) => city.name && text.includes(city.name))
-      );
+    : position(uniqueNamed(cities, name));
   return point && tiles.some((tile) => same(tile, point)) ? point : undefined;
 }
 
@@ -138,8 +137,8 @@ export function goalState(g: Goal, turn: number) {
 
 // Count only links visible on this map. No inference across a fog gap or map seam.
 export function linkedCities({ tiles, cities }: GameView) {
-  const paths = new Set(tiles.filter((t) => t.f & 18).map(key));
-  const towns = new Set(cities.map(key).filter((k) => paths.has(k)));
+  const towns = new Set(cities.map(key));
+  const paths = new Set(tiles.filter((t) => (t.f & 16) || ((t.f & 2) && towns.has(key(t)))).map(key));
   let largest = 0;
   for (const city of cities) {
     const start = position(city);
@@ -178,11 +177,11 @@ export function evidence(goal: Goal, row: Row, frame: GameView) {
       source: "局面记录",
       point,
       text: site
-        ? `${key(point)} 现有己方城市${site.name}，人口 ${site.size ?? "未知"}`
+        ? `${key(point)} 现有己方城市${site.name}，规模 ${site.size ?? "未知"}`
         : `${key(point)} 未见己方城市`,
     };
   }
-  if (exact && frame.cities.length > 1 && /(?:道路|公路|修路)/u.test(text) && /连|通/u.test(text)) {
+  if (exact && frame.tiles.length && frame.cities.length > 1 && /(?:道路|公路|修路)/u.test(text) && /连|通/u.test(text)) {
     return {
       source: "按可见道路推算",
       text: `最大连通范围覆盖 ${linkedCities(frame)} / ${frame.cities.length} 座己方城市`,
@@ -191,11 +190,11 @@ export function evidence(goal: Goal, row: Row, frame: GameView) {
   const town = row.cities
     ?.filter((c) => c.name && text.includes(c.name))
     .sort((a, b) => b.name!.length - a.name!.length)[0];
-  if (town) {
+  if (town && uniqueNamed(row.cities, town.name)) {
     return {
       source: "局面记录",
       point,
-      text: [town.name, town.size != null && "人口 " + town.size, town.building && "正在生产" + town.building]
+      text: [town.name, town.size != null && "规模 " + town.size, town.building && "正在生产" + town.building]
         .filter(Boolean)
         .join(" · "),
     };

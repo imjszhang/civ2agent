@@ -1,5 +1,6 @@
+import { reviewBoard, reviewSession, visibleTurn } from "./visible.js";
 import { createHash } from "node:crypto";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateRawSync, gunzipSync, gzipSync } from "node:zlib";
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
@@ -140,9 +141,17 @@ async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
       if (!entry.isFile()) continue;
       if (review && !/^(session\.json|turns\.jsonl|snapshots\/T\d+\.json(\.gz)?)$/u.test(name)) continue;
       let data = await readFile(path.join(dir, name));
+      if (review && name.startsWith("snapshots/")) {
+        const gz = name.endsWith(".gz");
+        const frame = JSON.parse((gz ? gunzipSync(data,{maxOutputLength:16*1024*1024}) : data).toString());
+        data = Buffer.from(JSON.stringify(reviewBoard(frame)));
+        if (gz) data = gzipSync(data);
+      }
+      if (review && name === "turns.jsonl") {
+        data = Buffer.from(data.toString().split("\n").filter(l=>l.trim()).map(l=>JSON.stringify(visibleTurn(JSON.parse(l)))+"\n").join(""));
+      }
       if (review && name === "session.json") {
-        const { id, title, turn, year, identity, created } = JSON.parse(data.toString());
-        data = Buffer.from(JSON.stringify({ id, title, turn, year, identity, created, status: "paused", review_only: true }));
+        data = Buffer.from(JSON.stringify(reviewSession(JSON.parse(data.toString()))));
       }
       total += data.length;
       if (total > PACK_LIMIT || out.length > 8000) throw new Error("这一局太大，打不成包");

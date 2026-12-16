@@ -2,6 +2,7 @@
 #include "background.h"
 
 #include <iostream>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -13,6 +14,91 @@ void Expect(bool ok, const char* what) {
   if (ok) return;
   std::cerr << "FAIL " << what << "\n";
   ++g_failed;
+}
+
+// Data-only game image. None of these paths needs an executable Civ2
+// function or a running game. Exercise the same entry points as the DLL.
+void TestPlayerGates() {
+  using namespace civ2::detail;
+  std::vector<std::uint8_t> image(kVaHumanCiv - kImageBase + 4096, 0);
+  g_base = image.data();
+  g_hash_ok = g_limits_ok = true;
+  auto* game = G();
+  game->turn = 10;
+  game->total_units = game->total_cities = 3;
+  game->active_unit = 1;
+  game->some_civ = 2;
+  *At<int>(kVaHumanCiv) = 2;
+  MapH()->size_x = MapH()->size_y = 10;
+  for (int i = 0; i < 2; ++i) {
+    Units()[i].id = Cities()[i].id = 10 + i;
+    Units()[i].civ = Cities()[i].owner = static_cast<std::uint8_t>(i + 2);
+  }
+  std::memcpy(Cities()[0].name, "Allowed", 8);
+  std::memcpy(Cities()[1].name, "Forbidden", 10);
+  Expect(OwnCityCount() == 1 && ActiveOwnUnit() == -1, "never count or select a foreign slot");
+  game->active_unit = 0;
+  Expect(ActiveOwnUnit() == 0, "owned active unit available");
+  game->some_civ = 3;
+  Expect(ActiveOwnUnit() == -1, "selection hidden outside the player's turn");
+  game->some_civ = 2;
+  std::string first_unit, first_city;
+  for (int i : {1, 2, 3, -1}) {
+    std::string err;
+    Expect(!OwnUnit(i, err), "non-owned unit refused");
+    ActArgs args;
+    args.city = i;
+    const auto refused = BeginProduce(args);
+    if (first_unit.empty()) first_unit = err;
+    if (first_city.empty()) first_city = refused;
+    Expect(err == first_unit && refused == first_city &&
+           err.find("\"dispatched\":false") != std::string::npos &&
+           refused.find("\"dispatched\":false") != std::string::npos,
+           "unavailable targets have indistinguishable failures");
+  }
+
+  *At<int>(kVaCityWindow + kCityWinCityIndex) = 0;
+  *At<int>(kVaLockCityWindow) = 1;
+  *At<int>(kVaCityWindow + kCityWinHidden) = 1;
+  const auto hidden = CityWindowJson();
+  Expect(hidden.find("\"city\":null") != std::string::npos && hidden.find("Allowed") == std::string::npos,
+         "a lock is not proof the city is visible");
+  *At<int>(kVaCityWindow + kCityWinHidden) = 0;
+  Expect(CityWindowJson().find("Allowed") != std::string::npos, "visible own city name");
+  *At<int>(kVaCityWindow + kCityWinCityIndex) = 1;
+  Expect(CityWindowJson() == hidden, "no foreign city via window");
+  auto report = ViewJson();
+  CivAt(2)->treaties[3] = kTreatyContact | kTreatyEmbassy;
+  CivAt(3)->gold = 777777;
+  CivAt(3)->researching = 5;
+  Expect(report == ViewJson() && report.find("\"text\":\"\"") != std::string::npos,
+         "viewer is close-only even with an embassy");
+
+  RefreshShadow();
+  Expect(g_own_cities.size() == 1 && g_own_cities.count(10) &&
+         g_own_units.size() == 1 && g_own_units.count(10), "only owned entities cached");
+  Cities()[1].owner = 4;
+  Units()[1].hp_lost = 3;
+  Units()[0].hp_lost = 2;
+  RefreshShadow();
+  Expect(g_events.empty(), "no off-screen transfers or exact damage events");
+  Cities()[0].owner = 3;
+  std::memcpy(Cities()[0].name, "Forbidden", 10);
+  RefreshShadow();
+  Expect(g_events.size() == 1 && g_events[0].find("Allowed") != std::string::npos &&
+         g_events[0].find("Forbidden") == std::string::npos && g_events[0].find("owner") == std::string::npos,
+         "lost event uses only previously visible facts");
+  *At<int>(kVaHumanCiv) = 4;
+  RefreshShadow();
+  Expect(g_events.empty() && !g_own_units.count(10), "observer switch drops old events and roster");
+  PushEvent("{}");
+  game->turn = 9;
+  RefreshShadow();
+  Expect(g_events.empty(), "older turn clears newer observations");
+  g_base = nullptr;
+  g_hash_ok = g_limits_ok = false;
+  CheckObservationScope();
+  Expect(!g_shadow_ready && g_own_cities.empty() && g_events.empty(), "match exit clears player information");
 }
 
 // Only this worker changes its own desktop association. Never switch the
@@ -138,6 +224,7 @@ int main() {
   }
   Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
   Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");
+  TestPlayerGates();
   if (g_failed) {
     std::cerr << g_failed << " failed\n";
     return 1;

@@ -16,7 +16,7 @@ const facts = [
   [
     "先让罗马长大",
     "优先积累粮食，留出人口生产移民。维持科研投入，暂缓向外扩张。",
-    "把罗马人口提升到 3",
+    "把罗马规模提升到 3",
     "在西部平原建立第二座城",
     "沿河流发展农业和道路",
   ],
@@ -209,9 +209,8 @@ export function demoFrame(turn: number): GameView {
     size,
     x: locations[n][0],
     y: locations[n][1],
-    food: size * 3,
-    shields: size * 5,
-    improvements: [n === 0 ? 13 : 0],
+    output: { food: size * 2 + 2, shields: size + 1, trade: size * 2 },
+    improvement_names: n === 0 ? ["宫殿", "谷仓", "神殿"] : [],
     building_name: [i < 3 ? "移民" : "图书馆", "移民", "谷仓", "战士"][n],
   }));
   return {
@@ -221,7 +220,7 @@ export function demoFrame(turn: number): GameView {
     year: -4000 + turn * 50,
     cities,
     tiles: terrain(i),
-    units: i === 3 ? [{ index: 3, x: 32, y: 32, name: "移民", role: 5, moves_left: 3 }] : [],
+    units: i === 3 ? [{ index: 3, x: 32, y: 32, name: "移民", moves_left: 3 }] : [],
     civ: {
       name: "罗马共和国",
       leader: "凯撒",
@@ -229,6 +228,7 @@ export function demoFrame(turn: number): GameView {
       gold: [36, 63, 87, 118, 146][i],
       research_name: ["制陶", "字母", "书写", "贸易", "贸易"][i],
       techs: [1, 2, 3, 4].slice(0, Math.min(4, i + 1)),
+      tech_names: ["青铜器", "制陶", "字母", "书写"].slice(0, i + 1),
       beakers: [14, 26, 29, 12, 46][i],
       research_cost: [24, 40, 52, 72, 72][i],
       tax_rate: 4,

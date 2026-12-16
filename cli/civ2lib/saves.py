@@ -100,11 +100,11 @@ def write_save(target, turn, guard, reference=None):
 
 def turn_line(state):
     civ = state.get("civ") or {}
-    return {"time": now(), "turn": state.get("turn"), "year": state.get("year"), "gold": civ.get("gold"),
+    return {"time": now(), "player_view": state.get("player_view"), "turn": state.get("turn"), "year": state.get("year"), "gold": civ.get("gold"),
             "tax": civ.get("tax_rate"), "science": civ.get("science_rate"), "lux": civ.get("lux_rate"),
             "government": civ.get("government"), "research": civ.get("research_name"),
             "beakers": civ.get("beakers"), "cost": civ.get("research_cost"),
-            "techs": len(civ.get("techs") or []), "units": len(state.get("units") or []),
+            "techs": len(civ["techs"]) if isinstance(civ.get("techs"), list) else None, "units": len(state.get("units") or []),
             "cities": [{"name": c.get("name"), "size": c.get("size"), "building": c.get("building_name")}
                        for c in state.get("cities") or []],
             "foreign_cities": len(state.get("foreign_cities") or []), "diplomacy": state.get("diplomacy")}

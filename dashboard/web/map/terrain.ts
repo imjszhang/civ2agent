@@ -1,6 +1,6 @@
 import type { TileBrief } from "../../src/types";
 import { key, type Point } from "../model";
-import { bounds, outlines, random, W, H } from "./grid";
+import { bounds, outlines, random, terrainIndex, W, H } from "./grid";
 import { farm, line, oval, peak, pen, tree, works, type Brush } from "./art";
 
 function surface(width: number, height: number) {
@@ -47,8 +47,8 @@ function shape(tiles: TileBrief[], rough: boolean) {
 }
 
 type Test = (t: TileBrief) => boolean;
-const river: Test = (t) => (t.t & 128) !== 0;
-const road: Test = (t) => (t.f & 18) !== 0;
+const river: Test = (t) => t.t != null && terrainIndex(t.t) >= 0 && (t.t & 128) !== 0;
+const road: Test = (t) => (t.f & 16) !== 0;
 const rail: Test = (t) => (t.f & 48) === 48;
 const dirs = [
   [1, -1],
@@ -76,12 +76,12 @@ function network(all: Map<string, TileBrief>, test: Test) {
     );
     const ends: Point[] = neighbors.filter((t, i): t is TileBrief => !!links[i] && !!t);
     nodes.set(tile, ends);
-    if (!ends.length && !(tile.f & 2)) {
+    if (!ends.length) {
       path.moveTo(x * W - 10, y * H);
       path.quadraticCurveTo(x * W, y * H - 5, x * W + 10, y * H);
     }
     if (water && ends.length < 2) {
-      const i = neighbors.findIndex((t) => t && (t.t & 15) === 10);
+      const i = neighbors.findIndex((t) => t && terrainIndex(t.t) === 10);
       if (i >= 0) {
         ends.push({ x: x + dirs[i][0] * 0.68, y: y + dirs[i][1] * 0.68 });
       }
@@ -125,7 +125,7 @@ const hues = [
 function shade(c: Brush, tile: TileBrief) {
   const x = tile.x * W,
     y = tile.y * H,
-    type = tile.t & 15;
+    type = terrainIndex(tile.t);
   c.save();
   c.translate(x, y);
   c.scale(1, 0.58);
@@ -139,7 +139,7 @@ function shade(c: Brush, tile: TileBrief) {
 }
 
 function detail(c: Brush, t: TileBrief, seed = 13671 + Math.imul(t.x, 45343) + Math.imul(t.y, 39701)) {
-  const type = t.t & 15,
+  const type = terrainIndex(t.t),
     rnd = random(seed);
   c.save();
   c.translate(t.x * W, t.y * H);
@@ -186,7 +186,7 @@ function detail(c: Brush, t: TileBrief, seed = 13671 + Math.imul(t.x, 45343) + M
 // Reuse a bounded set of the same drawings, independent of the explored area.
 const stamps = new Map<number, ReturnType<typeof surface>>();
 function stamp(c: Brush, t: TileBrief) {
-  const type = t.t & 15;
+  const type = terrainIndex(t.t);
   if (t.f & 4 || (type !== 3 && type !== 4 && type !== 5 && type !== 9)) return detail(c, t);
   const variant = Math.floor(random(Math.imul(t.x, 45343) ^ Math.imul(t.y, 39701))() * 24);
   const id = type * 24 + variant;
@@ -219,10 +219,14 @@ export function makeRelief(tiles: TileBrief[], pixelLimit: number) {
   c.scale(canvas.width / width, canvas.height / height);
   c.translate(-origin.x, -origin.y);
   c.lineCap = c.lineJoin = "round";
-  const ground = tiles.filter((t) => (t.t & 15) !== 10).sort((a, b) => a.y - b.y || a.x - b.x);
-  const known = shape(tiles, false),
+  const surveyed = tiles.filter((t) => terrainIndex(t.t) >= 0);
+  const ground = surveyed.filter((t) => terrainIndex(t.t) !== 10).sort((a, b) => a.y - b.y || a.x - b.x);
+  const explored = shape(tiles, false),
+    known = surveyed.length === tiles.length ? explored : shape(surveyed, false),
     land = shape(ground, true);
-  pen(c, known, "#d3bc82", "#e5ca8d", 5);
+  // Keep explored but unverified terrain neutral. Neither the ocean
+  // background nor a null coerced to desert should label these squares.
+  pen(c, explored, "#a59e88", "#e5ca8d", 5);
   c.save();
   c.clip(known);
 
@@ -234,8 +238,8 @@ export function makeRelief(tiles: TileBrief[], pixelLimit: number) {
   c.fillRect(origin.x, origin.y, width, height);
   const ripples = new Path2D(),
     shadows = new Path2D();
-  for (const t of tiles) {
-    if ((t.t & 15) !== 10) continue;
+  for (const t of surveyed) {
+    if (terrainIndex(t.t) !== 10) continue;
     const rnd = random(137620 + Math.imul(t.x, 6733) + Math.imul(t.y, 6151));
     for (let i = 0; i < 3; i++) {
       const x = t.x * W + (rnd() - 0.5) * 57 - 8,

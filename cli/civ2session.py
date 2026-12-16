@@ -218,7 +218,7 @@ def setup(path):
                 result["next"] = "回答这个对话框，再运行 civ2session.py checkpoint"
         else:
             result["checkpoint"] = checkpoint(path, session)
-        result.update(turn=session.get("turn"), year=session.get("year"))
+        result.update(turn=session.get("turn"), year=session.get("year"), player_view=status.get("player_view"))
         return result
 
 
@@ -308,7 +308,7 @@ def cmd_resume(args):
             session.setdefault("saved_year", session.get("year"))
         result = {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
                   "game_pid": session["game_pid"], "instance_id": session["instance_id"],
-                  "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
+                  "player_view": state.get("player_view"), "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
         receipt = auto_checkpoint(path, session, state)
         if receipt:
             # Until a blocked turn is saved, leave the durable turn pointing

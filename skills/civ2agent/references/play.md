@@ -16,7 +16,8 @@
 | 工具 | 参数与核对 |
 |---|---|
 | start_game、resume_game、import_save | 开局传 spec，续玩传目标 id，导入传新 id 和 data。记录开局或续玩回执中的 id、instance_id、game_pid 和 turn。 |
-| write_strategy、write_notes | 传本次运行的 id、instance_id、text，全文替换。 |
+| write_notes | 传本次运行的 id、instance_id、text，全文替换。 |
+| write_strategy | 传 id、instance_id、turn、text、steps，可附 reason。保留上版并返回 plan_id。旧局省略结构化字段，沿用文本策略。 |
 | events、局内动作、checkpoint、close_game | 传 id、instance_id 和最新现场 turn。用 game_status 的活动局信息与 state 里的 game_pid、turn 核实归属。events 会消费队列，不能用来恢复核查。 |
 | respond、窗口内的 close-city、rates、produce | 除局内参数外，还要从 dialog 重新取 dialog_id。即使窗口标题相同也先重读。 |
 | recover_exited | 传 id、instance_id，仅在确认本局已退出、获授权恢复时使用。核对 restored 和 unlocked，以 latest_save 为准。 |
@@ -28,6 +29,13 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 用 respond 选择当前真实选项，move 使用 state 返回的单位编号和相邻坐标，produce 使用城市编号和项目名称。用 end-turn 前核对尚未行动的单位和用户限制。观察到 game_over 后不要在主菜单继续回答。手动移交期间保持只读。
 
 策略首行写「# 第 42 回合 · 本回合目标」，下设「## 这一回合的做法」「## 法则核对」。笔记记录文明、最近确认回合、长期目标、重要决策和下一步。
+
+## 回合记录
+
+1. 用 server_info.turn_records 和 game_status.session.turn_records 核实能力。值都为 1 时，开局、续玩或动作回执中的 checkpoint.verified=true 表示回合档已核实。核对实际 turn 和 latest_save。读请求不自动存盘。旧局仍在干净画面使用 checkpoint。
+2. 若有必须处理的窗口，先读 dialog，给 respond 等操作传 decision 说明本次选择。之后核对新回合及存盘。pending 时先核查现场，不能把上一轮状态当成本回合基线。无未决操作、确已轮到玩家且所有窗口已关时可用 checkpoint 核查缺档。不得为补存盘重发动作。
+3. 例如 write_strategy 传 steps=["建城","选择生产","结束回合"]。每条动作附本次返回的 plan_id 和 step（从 1 开始）。改变计划时重新提交完整顺序，skipped、cancelled 分别列出上一版跳过和取消的步骤编号。新的运行实例重新规划。临时应答可以单独提供 decision。只写简短目标与公开依据，排除凭据和内部推理。
+4. record_seq 是该局记录进度。record_error 表示记录待核实，保留原请求号并查验，不能据此认定游戏操作失败。确认收到原操作的 acknowledgement 不重复计算推进。
 
 ## 跨进程接续
 

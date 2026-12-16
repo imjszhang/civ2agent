@@ -114,8 +114,13 @@ def memory(op, a):
             file = (path if field == "brief" else agent) / (field + ".md")
             result[field] = file.read_text(encoding="utf-8") if file.is_file() else ""
         return result
-    active, _ = require_active(a["id"], a.get("instance_id"))
+    active, session = require_active(a["id"], a.get("instance_id"))
     check(active == path, "只能记录当前对局")
+    if op == "write_strategy" and any(k in a for k in ("steps", "turn", "reason", "skipped", "cancelled")):
+        from civ2lib.turn_records import write_plan
+        check(session.get("turn_records") == 1, "旧局仅支持文本策略")
+        text(a["text"])
+        return write_plan(path, session, a)
     write(agent / (op.removeprefix("write_") + ".md"), text(a["text"]))
     return {"id": path.name}
 

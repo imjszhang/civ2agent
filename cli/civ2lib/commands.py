@@ -13,7 +13,7 @@ from civ2lib.dialogs import (
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
 from civ2lib.store import SessionError, require_active, started
-from civ2lib import receipts
+from civ2lib import receipts, turn_records
 
 class UsageError(Exception):
     pass
@@ -76,7 +76,7 @@ def build_respond(command, args):
 STATE_FIELDS = ("civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
                 "city_window", "tax_window", "notice", "dialog")
 STATE_ALWAYS = ("ok", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit",
-                "move_unit", "game_pid", "dialog_id")
+                "move_unit", "game_pid", "dialog_id", "human_turn")
 
 
 def build_state(command, args):
@@ -451,10 +451,15 @@ def run(command, args, connect_s):
             refused = respond_guard(connect_s, req)
         if refused:
             response = receipts.blocked(command.name, refused)
-        elif command.answers_dialog:
-            response = choose(req, connect_s=connect_s)
         else:
-            response = receipts.execute(command.name, req, connect_s, transact)
+            def dispatch():
+                if command.answers_dialog:
+                    return choose(req, connect_s=connect_s)
+                return receipts.execute(command.name, req, connect_s, transact)
+
+            lock = active_session()
+            response = (turn_records.act(command.name, req, dispatch, transact)
+                        if lock and lock.get("instance_id") else dispatch())
     elif command.name == "events":
         # This read consumes the queue. Check identity without draining it.
         expected = {}
@@ -486,11 +491,20 @@ def replay(path, record, connect_s):
             req = item.get("request", item)
             if req.get("op") in ("lease", "desktop") or "lease" in req or "switch_id" in req:
                 return emit(fail("illegal", "不能回放操作权或桌面控制命令", dispatched=False))
-            if req.get("op") == "act" and req.get("name") == "respond":
-                if not req.get("dialog_id"):
-                    response = receipts.blocked("respond", fail("stale_dialog", "回放缺少原窗口编号，未执行操作"))
-                else:
-                    response = choose(req, connect_s=connect_s)
+            name = "end-turn" if req.get("op") in ("end_turn", "end-turn") else \
+                str(req.get("name", "")).replace("_", "-") if req.get("op") == "act" else ""
+            if name == "respond" and not req.get("dialog_id"):
+                response = receipts.blocked("respond", fail("stale_dialog", "回放缺少原窗口编号，未执行操作"))
+            elif name in receipts.TRACKED and (active_session() or {}).get("instance_id"):
+                def play():
+                    if name == "respond":
+                        refused = respond_guard(connect_s, req)
+                        return receipts.blocked(name, refused) if refused else choose(req, connect_s=connect_s)
+                    return receipts.execute(name, req, connect_s, transact)
+
+                response = turn_records.act(name, req, play, transact)
+            elif name == "respond":
+                response = choose(req, connect_s=connect_s)
             else:
                 response = transact(req, connect_s=connect_s)
             if emit(response, record, req) != EXIT_OK:

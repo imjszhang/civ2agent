@@ -43,6 +43,19 @@ export function corroborate(root: string, item: Pending, live: CliResult) {
     if (item.command === "write_notes" || item.command === "write_strategy") {
       const text = readFileSync(join(dir, "agent", item.command.slice(6) + ".md"), "utf8");
       if (fingerprint(item.source, item.command, { id, instance_id, text }) === item.digest) return { id, instance_id };
+      if (item.command === "write_strategy" && item.turn === live.turn && item.turn === session.turn &&
+          typeof item.turn === "number" && Number.isSafeInteger(item.turn)) {
+        const tag = "T" + String(item.turn).padStart(4, "0");
+        const markdown = readFileSync(join(dir, "agent", "strategy", tag + ".md"), "utf8");
+        const plans = readFileSync(join(dir, "agent", "decisions", tag + ".jsonl"), "utf8")
+          .trim().split("\n").map(line => JSON.parse(line)).filter(row => row.kind === "plan");
+        const plan = plans.at(-1);
+        if (plan?.request_id !== item.request_id || plan?.instance_id !== instance_id || plan.id !== id ||
+            plan.turn !== item.turn || plan.text !== text || markdown !== text) return;
+        const { steps, reason, skipped, cancelled, turn } = plan;
+        if (fingerprint(item.source, item.command, { id, instance_id, text, steps, reason, skipped, cancelled, turn }) === item.digest)
+          return { id, instance_id };
+      }
       return;
     }
     const command = SESSION.get(item.command);

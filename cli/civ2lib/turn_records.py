@@ -1,0 +1,293 @@
+"""Private turn records. Keep request order independent of Gate receipt updates."""
+import json
+import os
+import tempfile
+import uuid
+from contextlib import contextmanager
+
+from civ2lib import receipts, record_check, saves
+from civ2lib.board import without_lease
+from civ2lib.pipe import fail
+from civ2lib.store import SessionError, now, require_active
+
+
+def _replace(path, data, staging):
+    with tempfile.NamedTemporaryFile(dir=staging, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except OSError:
+            tmp.close()
+            os.unlink(tmp.name)
+            raise
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
+
+def _encode(row):
+    return (json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
+
+
+@contextmanager
+def locked(path, session, *, closing=False):
+    # The web Gate serializes MCP and page writes. A simultaneous direct CLI
+    # process must not dispatch in the gap between our intent and result.
+    with (path.parent / ".turn-writer").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SessionError("busy", "对局记录正在写入", dispatched=False) from exc
+        active, current = require_active(session["id"], session["instance_id"])
+        if active != path or (not closing and current.get("status") != "active"):
+            raise SessionError("wrong_game", "对局已变化", dispatched=False)
+        yield Records(path, current)
+
+
+class Records:
+    def __init__(self, path, session):
+        self.path, self.session = path, session
+        self.folder = path / "agent" / "decisions"
+        if self.folder.resolve() != self.folder:
+            raise ValueError("invalid decision directory")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.files = {}
+        for f in self.folder.iterdir():
+            if f.is_symlink() or not f.is_file():
+                raise ValueError("invalid decision path")
+            self.files[record_check.PREFIX + f.name] = f.read_bytes()
+        # A process can die between the two atomic replaces. Finish only a
+        # verified extension of this game's exact prefix, never resend an action.
+        self.pending = path.parent / (".turn-" + path.name + ".pending")
+        if self.pending.exists():
+            self._install(json.loads(self.pending.read_bytes()))
+        self.rows = record_check.ordered_rows(self.files, path.name)
+
+    def _install(self, row):
+        tag = f"T{row['turn']:04d}.jsonl"
+        key = record_check.PREFIX + tag
+        head = record_check.HEAD
+        body = self.files.get(key, b"")
+        line = _encode(row)
+        if not body.endswith(line):
+            body += line
+        updated = {**self.files, key: body, head: _encode(dict(seq=row["seq"], hash=row["hash"]))}
+        rows = record_check.ordered_rows(updated, self.path.name)
+        if head in self.files:
+            old = json.loads(self.files[head])
+            if old not in ({"seq": row["seq"]-1, "hash": row["prev"]},
+                           {"seq": row["seq"], "hash": row["hash"]}):
+                raise ValueError("conflicting decision head")
+        elif row["seq"] != 1:
+            raise ValueError("missing decision head")
+        if not self.pending.exists():
+            _replace(self.pending, line, self.path.parent)
+        if row["kind"] == "plan":
+            # Both Markdown views are projections of this exact revision.
+            # Crash recovery can finish them from the same private pending row.
+            strategy = self.path / "agent" / "strategy"
+            if strategy.resolve() != strategy:
+                raise ValueError("invalid strategy path")
+            strategy.mkdir(exist_ok=True)
+            data = row["text"].encode()
+            _replace(strategy / f"T{row['turn']:04d}.md", data, self.path.parent)
+            _replace(strategy.parent / "strategy.md", data, self.path.parent)
+        for name in (key, head):
+            if updated[name] != self.files.get(name):
+                _replace(self.path / name, updated[name], self.path.parent)
+        self.pending.unlink()
+        self.files, self.rows = updated, rows
+
+    def add(self, kind, source, turn, rid, **payload):
+        row = dict(v=1, id=self.path.name, instance_id=self.session["instance_id"],
+                   turn=turn, seq=len(self.rows)+1, at=now(), source=source, kind=kind,
+                   request_id=rid, prev=self.rows[-1]["hash"] if self.rows else "", **payload)
+        row["hash"] = record_check.digest(row)
+        self._install(row)
+
+    def latest(self, kind, turn=None):
+        return next((r for r in reversed(self.rows) if r["kind"] == kind and
+                     (turn is None or r["turn"] == turn)), None)
+
+
+def finish(path, session, result):
+    """Publish any interrupted append before releasing the lock. Never infer a result."""
+    if session.get("turn_records") != 1:
+        return
+    try:
+        with locked(path, session, closing=True) as log:
+            result["record_seq"] = len(log.rows)
+            pending = sum(r["kind"] == "intent" for r in log.rows) - sum(r["kind"] == "result" for r in log.rows)
+            if pending:
+                result.update(record_error="result_unverified", pending_records=pending)
+    except (SessionError, ValueError, KeyError, TypeError, OSError):
+        result["record_error"] = "history_unverified"
+
+
+def _phrase(s):
+    if not isinstance(s, str) or not s.strip() or len(s) > 1024:
+        raise ValueError("需提供简短的非空说明")
+    return s
+
+
+def write_plan(path, session, args):
+    turn, steps, rid = args.get("turn"), args.get("steps"), args.get("request_id")
+    if type(turn) is not int or not isinstance(steps, list) or not 1 <= len(steps) <= 128:
+        raise ValueError("结构化计划需提供 turn 和 1 至 128 个步骤")
+    fields = dict(text=args["text"], steps=[_phrase(s) for s in steps], plan_id=rid)
+    if "reason" in args:
+        fields["reason"] = _phrase(args["reason"])
+    with locked(path, session) as log:
+        if turn != log.session.get("saved_turn") or turn != log.session.get("turn"):
+            raise SessionError("wrong_game", "请核实当前回合及存档", dispatched=False)
+        old = log.latest("plan", turn)
+        if old:
+            fields["replaces"] = old["plan_id"]
+        seen = set()
+        for key in ("skipped", "cancelled"):
+            if key in args:
+                values = args[key]
+                if not isinstance(values, list):
+                    raise ValueError("需提供步骤编号列表")
+                for n in values:
+                    if type(n) is not int or not old or not 1 <= n <= len(old["steps"]) or n in seen:
+                        raise ValueError("上一版步骤编号无效或重复")
+                    seen.add(n)
+                fields[key] = values
+        log.add("plan", args.get("source", "cli"), turn, rid, **fields)
+        return dict(id=path.name, turn=turn, plan_id=rid, record_seq=len(log.rows))
+
+
+_ARGUMENTS = ("unit", "x", "y", "city", "order", "item", "item_id", "tax", "science",
+              "dialog_id", "option", "text", "edits")
+_RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
+           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
+           "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error")
+
+
+def _intent(log, name, req, before, source):
+    fields = dict(command=name, args={k: req[k] for k in _ARGUMENTS if k in req})
+    turn = before["turn"]
+    if source == "mcp":
+        meta = json.loads(os.environ.get("CIV2_DECISION", "{}"))
+        if "decision" in meta:
+            fields["decision"] = _phrase(meta["decision"])
+        if "plan_id" in meta or "step" in meta:
+            plan = log.latest("plan", turn)
+            step = meta.get("step")
+            if not plan or meta.get("plan_id") != plan["plan_id"] or type(step) is not int or \
+                    not 1 <= step <= len(plan["steps"]) or plan["instance_id"] != log.session["instance_id"]:
+                raise SessionError("usage", "请关联本实例当前回合最新计划及有效步骤", dispatched=False)
+            fields.update(plan_id=plan["plan_id"], step=step)
+    if log.session.get("saved_turn") != turn:
+        fields["snapshot"] = without_lease(before)
+    else:
+        fields["context"] = {k: before[k] for k in
+                             ("dialog", "city_window", "tax_window", "notice") if before.get(k)}
+    return fields
+
+
+def _evidence(log, source, turn, rid, result):
+    fields = without_lease({k: result[k] for k in _RESULT if k in result})
+    fields["command"] = result["command"]
+    if result.get("acknowledgement"):
+        # Never skip an intervening uncertain attempt to confirm an older advance.
+        attempts = {r["request_id"]: r for r in log.rows if r["kind"] == "result"}
+        for row in reversed(log.rows):
+            if row["kind"] != "intent" or row["command"] != "end-turn" or row["request_id"] == rid:
+                continue
+            prior = attempts.get(row["request_id"], {})
+            if prior.get("acknowledgement") or prior.get("dispatched") is False:
+                continue
+            if (prior.get("dispatched") is True and row["turn"] + 1 == turn
+                    and row["instance_id"] == log.session["instance_id"]):
+                fields["confirms"] = row["request_id"]
+            break
+    log.add("result", source, turn, rid, **fields)
+    after = result.get("turn_after")
+    if type(after) is int and after > turn and result.get("turn_before") == turn:
+        log.add("arrival", source, after, rid, from_turn=turn)
+    # Advancing or answering a prompt permits continuation. It need not
+    # establish the original action's effect.
+    if result.get("window_resolved") or result.get("turn_advanced") or (
+            result.get("action_applied") and result.get("requires_response") is False):
+        done = {r["request_id"] for r in log.rows if r["kind"] == "resolution"}
+        for r in log.rows:
+            if (r["kind"] == "result" and r.get("effect") == "unknown" and r["request_id"] not in done
+                    and r["instance_id"] == log.session["instance_id"] and r["request_id"] != rid
+                    and (r.get("requires_response") or result.get("turn_advanced"))):
+                log.add("resolution", source, r["turn"], r["request_id"], evidence_request_id=rid,
+                        observed_turn=after, effect="unknown")
+
+
+def act(name, req, dispatch, transact):
+    """Entry for an already admitted action, inside the desktop writer guard."""
+    try:
+        path, session = require_active(os.environ.get("CIV2_EXPECTED_ID"), os.environ.get("CIV2_EXPECTED_INSTANCE"))
+    except SessionError as exc:
+        return receipts.blocked(name, exc.response)
+    if session.get("turn_records") != 1 or session.get("status") in ("setup", "starting", "failed"):
+        return dispatch()
+    source = os.environ.get("CIV2_ACTION_SOURCE", "cli")
+    rid = os.environ.get("CIV2_REQUEST_ID") or uuid.uuid4().hex
+    result = None
+    try:
+        with locked(path, session) as log:
+            before = receipts.observe(transact, 5)
+            bad = receipts.guard(req, before) if before.get("ok") else before
+            if bad:
+                return receipts.blocked(name, bad)
+            turn = before["turn"]
+            session = log.session
+            if session.get("saved_turn") != turn and (
+                    before.get("dialog") or before.get("city_window") or before.get("tax_window")):
+                full = receipts.send(transact, {"op":"snapshot"}, 5)
+                bad = receipts.guard(req, full) if full.get("ok") else full
+                if bad:
+                    return receipts.blocked(name, bad)
+                before = full
+            cp = saves.auto_checkpoint(path, session, before)
+            if cp and not cp.get("verified") and not (
+                    cp.get("error") == "modal_open" and name in ("respond", "close-city", "rates", "produce")):
+                return receipts.blocked(name, fail(cp["error"], "回合存盘待核实，未派发", checkpoint=cp), before)
+            if cp and cp.get("redirected"):
+                return receipts.blocked(name, fail("wrong_game", "首盘已重载，请刷新实体后重新决策", checkpoint=cp), before)
+            fields = _intent(log, name, req, before, source)
+            log.add("intent", source, turn, rid, **fields)
+            try:
+                result = dispatch()
+            except Exception:
+                # Once dispatch starts, never report a safe-to-retry refusal.
+                result = fail("cli_fault", "派发结果未核实，请核对原请求",
+                              effect="unknown", dispatched=None, turn_before=turn)
+            try:
+                _evidence(log, source, turn, rid, dict(result, command=name))
+                result["record_seq"] = len(log.rows)
+                if cp:
+                    result["checkpoint"] = cp
+                if result.get("effect") not in ("unknown", "blocked") and (
+                        result.get("turn_advanced") or session.get("saved_turn") != turn or name == "respond"):
+                    after = receipts.observe(transact, 5)
+                    if after.get("ok") and after["turn"] != session.get("saved_turn"):
+                        saved = saves.auto_checkpoint(path, session, after)
+                        if saved:
+                            result["checkpoint"] = saved
+                    elif not after.get("ok"):
+                        result["checkpoint"] = dict(verified=False, pending=True, error=after.get("error"))
+            except (OSError, ValueError, SessionError, KeyError, TypeError):
+                result["record_error"] = "result_unverified"
+            return result
+    except (OSError, ValueError, KeyError, TypeError, SessionError) as exc:
+        if result is not None:
+            return dict(result, record_error="result_unverified")
+        error = exc.response if isinstance(exc, SessionError) else fail("record_error", "无法核实决策记录，未派发")
+        return receipts.blocked(name, error)

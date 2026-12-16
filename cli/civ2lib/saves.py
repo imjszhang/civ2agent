@@ -1,11 +1,13 @@
 """Back up the install, put it back, and checkpoint through the game menu."""
 import gzip
 import json
+import os
 import re
 import hashlib
 import struct
 import uuid
 
+from civ2lib.board import complete_snapshot
 from civ2lib.dialogs import current_dialog, game_pid, load_game, save_game
 from civ2lib.pipe import transact
 from civ2lib.registry import IDENTITY_KEYS, identity_of, same_identity
@@ -109,7 +111,10 @@ def turn_line(state):
 
 
 def prune(path, session):
-    """Turn saves this game made: keep the last KEEP_RECENT and every tenth turn."""
+    """The old thinning policy is only for games predating per-turn records."""
+    # A successful local save says nothing about the client's last download.
+    if session.get("turn_records") == 1:
+        return []
     mine = sorted(n for n in session.get("saves", []) if re.fullmatch(r"T\d{4}\.SAV", n))
     keep = set(mine[-KEEP_RECENT:]) | {n for n in mine if int(n[1:5]) % 10 == 0}
     removed = [n for n in mine if n not in keep]
@@ -201,6 +206,94 @@ def save_snapshot(path, state):
         tmp.replace(compressed)
 
 
+def _check_turn(session, state, expected_turn=None):
+    if not state.get("ok") or not state.get("in_game"):
+        raise SessionError(state.get("error", "not_in_game"), "读不到对局现场")
+    turn = state.get("turn")
+    if type(turn) is not int or turn < 0 or (expected_turn is not None and turn != expected_turn):
+        raise SessionError("wrong_game", "现场回合不符，未存盘")
+    if not session.get("game_pid") or state.get("game_pid") != session["game_pid"]:
+        raise SessionError("wrong_game", "游戏进程不符，未存盘")
+    check_same_game(session, state)
+    if state.get("desktop_paused"):
+        raise SessionError("desktop_paused", "前台接管或交还核验中，暂停存盘")
+    return turn
+
+
+def _check_ready(session, state):
+    if state.get("dialog") or state.get("city_window") or state.get("tax_window"):
+        raise SessionError("modal_open", "先处理对话框、城市或税率窗口，再存盘")
+    if state.get("human_turn") is False:
+        raise SessionError("not_your_turn", "尚未轮到玩家，暂缓存盘")
+    if session.get("turn_records") == 1 and state.get("human_turn") is not True:
+        raise SessionError("protocol_mismatch", "游戏端未提供玩家行动阶段，请核对 DLL 版本")
+
+
+def _checkpoint_state(session, expected_turn):
+    # The caller's sample can omit tiles. Always request a complete map here.
+    state = transact({"op": "snapshot"}, connect_s=10)
+    _check_turn(session, state, expected_turn)
+    _check_ready(session, state)
+    if session.get("turn_records") == 1 and not complete_snapshot(state):
+        raise SessionError("game_fault", "局面字段不完整，不能作为本回合快照")
+    return state
+
+
+def _check_history(path, session, turn):
+    """A later board must never fill a missing part of an earlier checkpoint."""
+    tag = f"T{turn:04d}"
+    recorded = tag + ".SAV" in session.get("save_receipts", {})
+    snapshots = path / "snapshots"
+    present = [snapshots / (tag + ext) for ext in (".json", ".json.gz") if (snapshots / (tag + ext)).exists()]
+    rows = sum(row.get("turn") == turn for row in read_jsonl(path / "turns.jsonl"))
+    if len(present) != int(recorded) or rows != int(recorded) or any(
+            p.is_symlink() or not p.is_file() for p in present):
+        raise SessionError("game_fault", "回合快照、索引与存档回执不一致，保留现场")
+
+
+def auto_checkpoint(path, session, state):
+    """A managed write may discover a new turn before or after dispatch.
+
+    Never turn a failed save into a failed or replayable game action. Callers
+    may handle a pending window, but must wait for a verified baseline before
+    dispatching ordinary play. This function is never invoked by a read.
+    """
+    if session.get("turn_records") != 1:
+        return None
+    turn = state.get("turn")
+    try:
+        if session.get("status") != "active":
+            raise SessionError("wrong_game", "仅在已核实的活动对局自动存盘")
+        _check_turn(session, state)
+        if session.get("saved_turn") == turn:
+            name = f"T{turn:04d}.SAV"
+            if not session.get("save_receipts", {}).get(name) or not (path / "saves" / name).is_file():
+                raise SessionError("game_fault", "回合存档或回执已丢失，保留现场")
+            return None
+        _check_ready(session, state)
+        active, current = require_active(session["id"], session["instance_id"])
+        if active != path.resolve() or current.get("game_pid") != session["game_pid"] or \
+                current.get("saved_turn") != session.get("saved_turn"):
+            raise SessionError("wrong_game", "自动存盘前现场已改变，请重新核对")
+        previous = os.environ.get("CIV2_EXPECTED_PID")
+        pid = str(session["game_pid"])
+        if previous is not None and previous != pid:
+            raise SessionError("wrong_game", "游戏进程已变化")
+        os.environ["CIV2_EXPECTED_PID"] = pid
+        try:
+            receipt = checkpoint(path, current, expected_turn=turn)
+        finally:
+            if previous is None:
+                os.environ.pop("CIV2_EXPECTED_PID", None)
+        session.update(current)
+        return receipt
+    except SessionError as exc:
+        error = exc.response["error"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        error = "game_fault"
+    return {"ok": False, "verified": False, "pending": True, "turn": turn, "error": error}
+
+
 def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
     """Save this turn into saves/ through the game's menu, one line in
     turns.jsonl, a visible snapshot every turn. The first time, the save is also
@@ -221,21 +314,16 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
     if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
         raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
                            city_window=status.get("city_window"), tax_window=status.get("tax_window"))
-    state = transact({"op": "snapshot"}, connect_s=10)
-    if not state.get("ok") or not state.get("in_game"):
-        raise SessionError("not_in_game", "读不到局面", state=state)
-    check_same_game(session, state)
+    state = _checkpoint_state(session, expected_turn)
     turn = state["turn"]
-    if type(turn) is not int or turn < 0 or (expected_turn is not None and turn != expected_turn):
-        raise SessionError("wrong_game", "现场回合不符，未存盘")
     pid = session.get("game_pid")
-    if not pid or state.get("game_pid") != pid:
-        raise SessionError("wrong_game", "游戏进程不符，未存盘")
 
     def guard():
         require_active(session["id"], session["instance_id"])
 
     guard()
+    if session.get("turn_records") == 1:
+        _check_history(path, session, turn)
     result = {"ok": True, "turn": turn, "year": state.get("year"), "strategy": archive_strategy(path),
               "id": session["id"], "instance_id": session["instance_id"], "game_pid": pid}
     if not session.get("redirected"):
@@ -246,9 +334,14 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         validate_native(start, turn)
         guard()
         loaded = load_game(start)
-        if not loaded.get("ok"):
+        if not loaded.get("ok") or loaded.get("file") != str(start):
             raise SessionError(loaded.get("error", "game_fault"), "读回开局存档失败：" + loaded.get("reason", ""),
                                load=loaded)
+        # Civ2 may reassign unit/city IDs during load. The player acts on
+        # the reloaded board, so its IDs must be the ones in the first file.
+        guard()
+        state = _checkpoint_state(session, turn)
+        result["year"] = state.get("year")
         # This file has been loaded by Civ2. Use this match's layout, not a guessed global size.
         session["save_layout"] = mge_layout(start)
         session["redirected"] = True

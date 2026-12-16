@@ -111,7 +111,7 @@ function field(prop: SchemaProp): z.ZodType {
   if (prop.type === "integer") return z.number().int();
   if (prop.type === "number") return z.number();
   if (prop.type === "boolean") return z.boolean();
-  if (prop.type === "array") return z.array(z.string());
+  if (prop.type === "array") return z.array(prop.items?.type === "integer" ? z.number().int() : z.string());
   if (prop.type === "object") return z.record(z.string(), z.unknown());
   return z.string();
 }
@@ -182,8 +182,16 @@ export function sessionTools(): McpToolDoc[] {
       toolDoc("list_" + kind, "列出资料库 " + kind, false, {}, []),
       toolDoc("read_" + kind.slice(0, -1), "按名称读取 " + kind, false, { name: { type: "string" } }, ["name"]),
     ]),
-    ...["write_notes", "write_strategy"].map(name => toolDoc(name, "全文替换当前局的笔记或策略。先核对 id。", true,
-      { id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP }, ["id", "text", "lease"])),
+    toolDoc("write_notes", "全文替换当前局的笔记。先核对 id。", true,
+      { id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP }, ["id", "text", "lease"]),
+    toolDoc("write_strategy", "写入本回合策略。新局请同时给 turn、steps，返回 plan_id。改策时提交完整新顺序，保留旧版本。", true, {
+      id: { type: "string" }, text: { type: "string" }, lease: LEASE_PROP,
+      turn: { type: "integer", description: "已核验的当前回合" },
+      steps: { type: "array", items: {type:"string"}, description: "按计划先后排列的非空步骤" },
+      reason: { type: "string", description: "简述本次目标依据或修改原因" },
+      skipped: { type: "array", items: {type:"integer"}, description: "本次跳过的上一版步骤编号，从 1 开始" },
+      cancelled: { type: "array", items: {type:"integer"}, description: "本次取消的上一版步骤编号，从 1 开始" },
+    }, ["id", "text", "lease"]),
     toolDoc("list_saves", "列出原生存档。", false, { id: { type: "string" } }, ["id"]),
     toolDoc("import_save", "导入用户提供的 base64 SAV 为独立新局，不启动游戏。", true,
       { id: { type: "string" }, data: { type: "string" }, lease: LEASE_PROP }, ["id", "data", "lease"]),
@@ -234,7 +242,7 @@ export function sessionTools(): McpToolDoc[] {
       lease: LEASE_PROP,
       id: { type: "string", description: "games 目录下的一层目录名" },
     }, ["lease", "id"]),
-    toolDoc("checkpoint", "存盘点：存这一回合、记一行。回合开始、没有对话框也没有城市窗口时调用，每回合一次。", true, {
+    toolDoc("checkpoint", "手动核实回合存档。新局在首次可操作时自动存盘，查看动作回执中的 checkpoint。", true, {
       lease: LEASE_PROP,
     }, ["lease"]),
     toolDoc("close_game", "收尾：存盘点，离开并退出游戏，恢复用户的文件，解锁。status 为 paused 或 ended。", true, {
@@ -251,6 +259,11 @@ export function mcpTools(playTools: CtlTool[]): McpToolDoc[] {
     const properties = { ...(tool.input_schema.properties ?? {}) };
     const required = [...(tool.input_schema.required ?? [])];
     const lease = needsLease(tool);
+    if (tool.kind === "act") {
+      properties.plan_id = { type: "string", description: "本回合最新版 write_strategy 返回的 plan_id，搭配 step" };
+      properties.step = { type: "integer", description: "对应计划步骤，从 1 开始" };
+      properties.decision = { type: "string", description: "临时应答或计划外动作时简述目标与依据，或补充计划步骤" };
+    }
     if (lease && !required.includes("lease")) {
       properties.lease = LEASE_PROP;
       required.push("lease");
@@ -301,7 +314,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
     }, handler);
   };
 
-  on("server_info", async () => asTool({ ok: true, protocol: GAME_PROTOCOL, tools: mcpTools(deps.playTools).map(t => t.name) }));
+  on("server_info", async () => asTool({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, tools: mcpTools(deps.playTools).map(t => t.name) }));
   on("get_context", async args => {
     const result = await library(deps, "get_context", { id: args.id });
     if (args.compact !== true || result.ok !== true) return asTool(result);
@@ -314,7 +327,11 @@ export function createMcpServer(deps: McpDeps): McpServer {
     on("read_" + kind.slice(0, -1), async args => asTool(await library(deps, "read", { kind, name: args.name })));
   }
   for (const op of ["write_notes", "write_strategy"]) {
-    on(op, async args => asTool(await mutate(op, args, () => library(deps, op, { id: args.id, instance_id: args.instance_id, text: args.text }))));
+    on(op, async args => asTool(await mutate(op, args, () => library(deps, op, {
+      id: args.id, instance_id: args.instance_id, text: args.text,
+      ...(op === "write_strategy" && { request_id: args.request_id, source: "mcp", turn: args.turn,
+        steps: args.steps, reason: args.reason, skipped: args.skipped, cancelled: args.cancelled }),
+    }))));
   }
   on("list_saves", async args => asTool(await library(deps, "saves", { id: args.id })));
   on("import_save", async args =>
@@ -433,9 +450,10 @@ export function createMcpServer(deps: McpDeps): McpServer {
           reason => asTool({ ok: false, error: "busy", reason, game: gameBrief(deps.readSnapshot(), reason) }),
         );
       }
-      const timeout = tool.kind === "act" ? actTimeoutMs(args) : 8000;
+      const timeout = tool.kind === "act" ? actTimeoutMs(args) + CHECKPOINT_MS : 8000;
       const connect = tool.kind === "act" ? 10 : 2;
-      return asTool(await mutate(tool.name, args, lease => runCli(deps.python, deps.ctl, callArgs(tool.name, args, connect), timeout, sessionEnv(deps.gamesDir, lease, args))));
+      return asTool(await mutate(tool.name, args, lease => runCli(deps.python, deps.ctl,
+        callArgs(tool.name, args, connect), timeout, sessionEnv(deps.gamesDir, lease, args, "mcp"))));
     });
   }
 

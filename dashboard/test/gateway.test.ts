@@ -12,9 +12,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { runCli } from "../src/cli.js";
 import { Gate, runMutation, whenIdle } from "../src/gate.js";
 import { listenLines } from "../src/lan.js";
-import { PAGE_COOKIE_MAX_AGE, bindAllowed, createMcpHandler, inputShape, mcpTools } from "../src/mcp.js";
-import { needsLease, toolDescription, visiblePlayTools, type CtlTool } from "../src/play.js";
-import { openGame, resolveGameDir } from "../src/session.js";
+import { PAGE_COOKIE_MAX_AGE, bindAllowed, createMcpHandler, inputShape, mcpTools, shapeFrom } from "../src/mcp.js";
+import { callArgs, needsLease, toolDescription, visiblePlayTools, type CtlTool } from "../src/play.js";
+import { openGame, resolveGameDir, sessionEnv } from "../src/session.js";
 import { startDashboard, type DashboardOptions } from "../src/server.js";
 
 const fixture: CtlTool[] = [
@@ -249,6 +249,30 @@ test("play tools omit saves, loads, quits and launch commands", () => {
   const respond = visible.find(tool => tool.name === "respond");
   assert.ok(respond);
   assert.match(toolDescription(respond), /后台应答，不接管系统鼠标/);
+});
+
+test("turn plans are typed, scoped to actions and never sent to the DLL or public receipts", async () => {
+  const tools = mcpTools(fixture);
+  const plan = shapeFrom(tools.find(t => t.name === "write_strategy")!.input_schema);
+  assert.deepEqual(plan.steps.parse(["建城", "结束回合"]), ["建城", "结束回合"]);
+  assert.deepEqual(plan.cancelled.parse([1]), [1]);
+  assert.throws(() => plan.skipped.parse(["1"]));
+  assert.ok(inputShape(fixture[0]).plan_id);
+  assert.equal(tools.find(t => t.name === "events")!.input_schema.properties.decision, undefined);
+  const args = { id:"match", lease:"private", request_id:"r1", turn:1, instance_id:"i1",
+    plan_id:"p1", step:1, decision:"explore", unit:1, x:2, y:2 };
+  assert.deepEqual(JSON.parse(callArgs("move", args, 10).at(-1)!), {unit:1, x:2, y:2});
+  const env = sessionEnv(".", args.lease, args, "mcp");
+  assert.deepEqual(JSON.parse(env.CIV2_DECISION!), {plan_id:"p1", step:1, decision:"explore"});
+  assert.equal(sessionEnv(".", args.lease, args, "page").CIV2_DECISION, undefined);
+  assert.equal(sessionEnv(".").CIV2_ACTION_SOURCE, undefined);
+  const gate = new Gate(60_000);
+  const lease = String(gate.claim("A", "mcp").lease);
+  const send = async () => ({ok:true, record_seq:3, checkpoint:{turn:2, verified:true}});
+  const result = await runMutation(gate,"move",lease,"mcp",send,undefined,"r1",args);
+  assert.equal(result.record_seq, 3);
+  assert.equal(JSON.stringify(gate.writeStatus()).includes("explore"), false);
+  assert.equal(gate.begin("move",lease,"mcp","r1",{...args, step:2}).error, "request_conflict");
 });
 
 test("the MCP catalog documents every registered tool and hides the session commands", () => {

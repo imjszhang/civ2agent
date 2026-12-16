@@ -295,6 +295,7 @@ std::string GameSnapshotJson(bool tiles) {
   out += "\"in_game\":true,\"turn\":" + std::to_string(game->turn);
   out += ",\"year\":" + std::to_string(GameYear());
   out += ",\"human\":" + std::to_string(human);
+  out += std::string(",\"human_turn\":") + (HumansTurn() ? "true" : "false");
   out += ",\"difficulty\":" + std::to_string(game->difficulty);
   out += ",\"active_unit\":" + std::to_string(game->active_unit);
   out += ",\"move_unit\":" + std::to_string(MoveUnit());

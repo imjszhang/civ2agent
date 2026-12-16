@@ -22,6 +22,29 @@ function host(dir: string, synced = true) {
 }
 const noWrite = async (): Promise<never> => assert.fail("a blocked operation ran");
 
+test("a lost strategy reply requires the exact ordered steps and both projections", async t => {
+  const root = temp(t);
+  const agent = join(root, ctx.id, "agent");
+  mkdirSync(join(agent, "decisions"), {recursive:true});
+  mkdirSync(join(agent, "strategy"));
+  const plan = {...ctx, text:"T1", steps:["建城", "结束回合"], reason:"首都"};
+  const live = {...ctx, active:true, in_game:true, game_pid:42};
+  writeFileSync(join(root, ctx.id, "session.json"), JSON.stringify(live));
+  writeFileSync(join(agent, "strategy.md"), plan.text);
+  writeFileSync(join(agent, "strategy", "T0001.md"), plan.text);
+  await host(root).submit("lost-plan", async () => ({ok:false, error:"timeout"}), plan, "write_strategy");
+  const {gate,lease,submit} = host(root);
+  const recover = () => runMutation(gate, "recover_game", lease, "mcp",
+    async () => ({ok:true,...live}), undefined, undefined, {...ctx, resolve_request_id:"lost-plan"});
+  const publish = (steps: string[]) => writeFileSync(join(agent, "decisions", "T0001.jsonl"),
+    JSON.stringify({...plan, steps, kind:"plan", request_id:"lost-plan"}) + "\n");
+  publish([...plan.steps].reverse());
+  assert.equal((await recover()).recovery_required, true);
+  publish(plan.steps);
+  assert.equal((await recover()).recovery_required, false);
+  assert.equal((await submit("lost-plan", noWrite, plan, "write_strategy")).error, "duplicate_request");
+});
+
 test("lost replies, 512 newer operations and a restart cannot replay a logical write", async t => {
   const dir = temp(t);
   const { gate, lease, submit } = host(dir);

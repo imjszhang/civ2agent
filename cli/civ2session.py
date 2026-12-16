@@ -9,7 +9,7 @@ resumed from its folder.
     civ2session.py new --spec spec.json [--title T] [--request TEXT] [--guide jin-yuan]
     civ2session.py new --request TEXT [--guide jin-yuan]   # the agent writes spec.json, then: setup
     civ2session.py setup DIR
-    civ2session.py checkpoint                  # once a turn, by the agent
+    civ2session.py checkpoint                  # verify or explicitly save the current turn
     civ2session.py resume DIR [--guide jin-yuan]
     civ2session.py close [--expected-dir DIR] [--status paused|ended] [--keep-running]
     civ2session.py recover-exited --expected-id ID --expected-instance INSTANCE
@@ -35,6 +35,8 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from civ2lib.board import without_lease
+from civ2lib import turn_records
 from civ2lib.config import active_session, games_dir
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
 from civ2lib.desktop import writer_guard
@@ -44,7 +46,7 @@ from civ2lib.registry import (
     place_guide, place_rules, read_spec, rule_record, rule_state, same_identity, use_rule, write_brief,
     write_rule_text,
 )
-from civ2lib.saves import archive_strategy, check_same_game, checkpoint, latest_file, note_game_over, prune
+from civ2lib.saves import archive_strategy, auto_checkpoint, check_same_game, checkpoint, latest_file, note_game_over, prune
 from civ2lib.preservation import backup, reconcile, verify_backup
 from civ2lib.screen import (
     NOTES_SEED, city_names, diplomacy_text, government_text, live_screen, rate_text,
@@ -77,7 +79,7 @@ def cmd_new(args):
     session = {"id": sid, "title": title, "created": now(), "updated": now(), "status": "setup",
                "request": args.request, "spec": spec, "setup": [], "identity": None, "prefix": None,
                "redirected": False, "saves": [], "turn": None, "year": None, "latest_save": None,
-               "segments": 0, "exe_hash": None, "guide": guide, "rule": rule}
+               "segments": 0, "exe_hash": None, "guide": guide, "rule": rule, "turn_records": 1}
     save(path, session)
     write_brief(path, session)
     place_guide(path / "agent", session)
@@ -201,7 +203,19 @@ def setup(path):
                   "setup": steps, "backup": files, "instance_id": session["instance_id"], "game_pid": session["game_pid"]}
         if waiting:
             result["dialog"] = waiting
-            result["next"] = "回答这个对话框，再运行 civ2session.py checkpoint"
+            if session.get("turn_records") == 1:
+                state = transact({"op": "snapshot", "tiles": False})
+                bind_process(session, state)
+                check_same_game(session, state)
+                if type(state.get("turn")) is not int or not state.get("in_game"):
+                    raise SessionError("game_fault", "开局后无法核实当前回合")
+                session.update(turn=state["turn"], year=state.get("year"))
+                save(path, session)
+                result["checkpoint"] = {"ok": False, "pending": True, "verified": False,
+                                        "turn": state["turn"], "error": "modal_open"}
+                result["next"] = "先核对并回答开局对话框，窗口关闭后将自动存盘"
+            else:
+                result["next"] = "回答这个对话框，再运行 civ2session.py checkpoint"
         else:
             result["checkpoint"] = checkpoint(path, session)
         result.update(turn=session.get("turn"), year=session.get("year"))
@@ -292,11 +306,18 @@ def cmd_resume(args):
         if attached and session.get("latest_save"):
             session.setdefault("saved_turn", session.get("turn"))
             session.setdefault("saved_year", session.get("year"))
-        session.update(turn=turn, year=state.get("year"), updated=now())
-        save(path, session)
-        return {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
-                "game_pid": session["game_pid"], "instance_id": session["instance_id"],
-                "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
+        result = {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
+                  "game_pid": session["game_pid"], "instance_id": session["instance_id"],
+                  "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
+        receipt = auto_checkpoint(path, session, state)
+        if receipt:
+            # Until a blocked turn is saved, leave the durable turn pointing
+            # to the last verified save. The response reports the live turn.
+            result["checkpoint"] = receipt
+        else:
+            session.update(turn=turn, year=state.get("year"), updated=now())
+            save(path, session)
+        return result
 
 
 def cmd_checkpoint(args):
@@ -379,6 +400,7 @@ def close_locked(args, path, active, session, result):
         if args.keep_running:
             # The installation still belongs to this live game, including its DAT backups.
             guard()
+            turn_records.finish(path, session, result)
             result.update(ok=True, active=True)
             return result
         guard()
@@ -407,6 +429,7 @@ def close_locked(args, path, active, session, result):
         raise SessionError("game_fault", "未确认文件恢复完成")
     result["restored"] = True
     exited_guard()
+    turn_records.finish(path, session, result)
     got_going = session["status"] not in ("setup", "starting", "failed")
     final = "ended" if session["status"] == "ended" else args.status if got_going else "failed"
     session.update(status=final, closed=now(), updated=now(), restored_instance=active["instance_id"])
@@ -727,7 +750,7 @@ def execute(argv):
             if os.environ.get("CIV2_REQUEST_ID"):
                 row.update(request_id=os.environ["CIV2_REQUEST_ID"], session_id=folder.name,
                            instance_id=response.get("instance_id") or getattr(args, "expected_instance", None))
-            append_jsonl(folder / "log.jsonl", row)
+            append_jsonl(folder / "log.jsonl", without_lease(row))
         except OSError:
             pass  # the log must not change the command's outcome
     return exit_code(response)

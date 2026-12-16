@@ -131,7 +131,7 @@ python cli\civ2session.py list
 
 `new --spec` 会备份用户的 `.SAV`、`CIV2.DAT` 和 `HALLFAME.DAT`，启动游戏，并回答开局对话框。第一个真正要选择的对话框（通常是研究项）留给玩家。`new --request` 只建目录；下一步是写 `spec.json`，再运行 `setup`。
 
-`checkpoint` 在回合开始、没有对话框、也没有城市窗口时运行一次。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每回合在 `snapshots/` 保存玩家可见的局面。同一回合再存一次什么也不做。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
+新建受管对局在首次可操作时自动运行 `checkpoint`，如有弹窗则先处理。旧局继续手动调用。它经游戏菜单存成 `saves/T0042.SAV`，在 `turns.jsonl` 加一行，每回合在 `snapshots/` 保存玩家可见的局面。同一回合再存一次什么也不做。第一次还会先存 `saves/start.SAV` 再读回来，让之后的自动存档写进 `saves/`，而不是安装目录。`close` 会把 `CIV2.DAT` 和 `HALLFAME.DAT` 放回去，agent 的这一局不改用户的设置，也不进名人堂。
 
 同时只有一局在进行（`~/.civ2agent/games/.active`）。锁还在别的局上时，`new`、`setup`、`resume` 会拒绝。
 
@@ -157,7 +157,8 @@ python cli\civ2session.py list
 | `session.json` | 状态、spec、文明和领袖、回合、存档列表。 |
 | `brief.md`、`spec.json` | 用户的要求和开局设置。 |
 | `agent/` | agent 的工作目录。`notes.md` 和 `strategy.md` 由 agent 写。每段会刷新 `playbook.md`、`context.md` 和所选 `guide.md`。`rule.md` 保留玩家的修改。 |
-| `agent/strategy/T####.md` | 上一回合的策略，由 `checkpoint` 归档。这一回合已经有文件就不覆盖。 |
+| `agent/strategy/T####.md` | 本回合最新结构化策略，旧局按原逻辑归档。 |
+| `agent/decisions/T####.jsonl` | 本回合按序追加的计划、改策、动作、回执与跨回合引用，仅随私人完整包导出。 |
 | `snapshots/` | 首回合和每十回合为 `T####.json`，其余回合为 `T####.json.gz`。快照不含操作租约。 |
 | `saves/` | 只放 `.SAV`。游戏会把存档所在目录当成场景目录（里面有 `GAME.TXT` 就用它），所以这里不能放别的。 |
 | `turns.jsonl`、`log.jsonl`、`runs.jsonl` | 每回合一行、每次命令、每一段 agent。 |
@@ -216,7 +217,7 @@ npm start
 
 1. 连接游戏主机的 `/mcp`，用唯一的 `client` 名称调用 `claim`，保存返回的 `lease`。业务写入都要带上它和全局唯一的 `request_id`。
 2. 新局调用 `start_game` 并传入 `spec`，参数见上面的 `spec.json`。续玩时用 `list_games` 找到对局编号，传给 `resume_game` 的 `id`。续玩会接入同局现场或读取最近的存档，客户端自行管理 Agent 的会话上下文。
-3. 记录开局或续玩回执的 `id`、`instance_id`。局内操作、存盘和关局都传入这两个字段和当前 `turn`。每步先读 `state`、`dialog`，回答窗口时还需传最新 `dialog_id`。每回合开始时，等对话框和城市窗口关闭后调用一次 `checkpoint`。
+3. 记录开局或续玩回执的 `id`、`instance_id`。局内操作、存盘和关局都传入这两个字段和当前 `turn`。每步先读 `state`、`dialog`，回答窗口时还需传最新 `dialog_id`。新局核实开局或动作回执中的 `checkpoint.verified` 和回合。用 `write_strategy` 提交 `turn`、`text`、有序 `steps`，每个动作附 `plan_id` 和 `step`，临时选择可单传 `decision`。详见[操作参考](skills/civ2agent/references/play.md)。
 4. 暂停或结束时调用 `close_game`，分别核对 `saved`、`exited`、`restored` 和 `unlocked`，再用 `release` 交回操作权。若只想让人接手当前现场，直接 `release` 即可。
 
 `list_games`、`game_status`、`read_game` 不需要租约。`status`、`state`、`dialog` 也不需要。有命令正在改局面时它们返回 `busy` 和上一份快照，不再发命令。`respond`、`move` 这类代打需要租约。网关上没有 `save-game`、`load-game`、`quit-game`，用 `checkpoint`、`resume_game`、`close_game`。

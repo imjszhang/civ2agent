@@ -5,6 +5,7 @@ import re
 import time
 from pathlib import Path
 
+from civ2lib.board import without_lease
 from civ2lib.config import active_session
 
 PIPE = r"\\.\pipe\civ2agent-v6"
@@ -52,7 +53,7 @@ def log_session(name, req, response):
         entry["request_id"] = request_id
     try:
         with open(Path(session["dir"]) / "log.jsonl", "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            handle.write(json.dumps(without_lease(entry), ensure_ascii=False) + "\n")
     except OSError:
         pass  # the log must not change the command's outcome
 

@@ -57,6 +57,17 @@ def native(turn):
     return bytes(data)
 
 
+def recording_board(turn):
+    return dict(
+        ok=True, in_game=True, turn=turn, year=turn * 10 - 4000, human=1, difficulty=5,
+        game_pid=4242, human_turn=True, desktop_paused=False, background=True,
+        active_unit=1, move_unit=1, dialog=None, dialog_id=None, city_window=None, tax_window=None, notice=None,
+        cities=[], units=[], foreign_units=[], foreign_cities=[], diplomacy=[], tiles=[dict(x=0, y=0, t=1, f=0)],
+        civ=dict(name="罗马人", leader="凯撒", title="国王", gold=10, tax_rate=4, science_rate=6, lux_rate=0,
+                 government=1, research=0, research_name="字母", beakers=0, research_cost=10, future_techs=0, techs=[]),
+    )
+
+
 class ProcessSnapshot(unittest.TestCase):
     def test_process_context_cannot_replace_another_bound_process(self):
         with mock.patch.dict(os.environ, CIV2_EXPECTED_PID="4242"), mock.patch("builtins.open") as connect:
@@ -289,6 +300,7 @@ class Lifecycle(unittest.TestCase):
         code, out = run(["new", "--request", "用罗马人玩国王难度", "--id", "Romans King"])
         self.assertEqual((code, out["status"]), (0, "setup"))
         folder = Path(out["dir"])
+        self.assertEqual(session.load(folder)["turn_records"], 1)
         self.assertTrue(folder.name.endswith("-romans-king"))
         self.assertIn("用罗马人玩国王难度", (folder / "brief.md").read_text(encoding="utf-8"))
         self.assertTrue((folder / "agent" / "notes.md").exists())
@@ -631,6 +643,129 @@ class MatchIdentity(unittest.TestCase):
         self.assertEqual((code, out["turn"], out["saved"]), (0, 223, "T0223.SAV"))
         saved = self.saved()
         self.assertEqual((saved["turn"], saved["game_pid"]), (223, 4242))
+
+    def managed(self, **changes):
+        record = dict(self.saved(), turn_records=1, turn=None, year=None)
+        record.update(changes)
+        session.save(self.folder, record)
+        return record
+
+    def test_automatic_saves_keep_twelve_turns_without_a_download(self):
+        record = self.managed()
+        for turn in range(1, 13):
+            board = dict(recording_board(turn), lease={"id": "private"})
+            sample = dict(board, tiles=[])
+            with self.game({"ok": True, "in_game": True}, board):
+                receipt = matchsaves.auto_checkpoint(self.folder, record, sample)
+                self.assertTrue(receipt["verified"], receipt)
+                self.assertEqual(receipt["saved"], f"T{turn:04}.SAV")
+                self.assertIsNone(matchsaves.auto_checkpoint(self.folder, record, sample))
+            target = self.folder / "snapshots" / f"T{turn:04}.json"
+            data = target.read_bytes() if turn in (1, 10) else gzip.decompress(target.with_suffix(".json.gz").read_bytes())
+            self.assertEqual(json.loads(data), recording_board(turn))
+        self.assertEqual(len(list((self.folder / "saves").glob("T*.SAV"))), 12)
+        self.assertEqual(len(list((self.folder / "snapshots").iterdir())), 12)
+        self.assertEqual([r["turn"] for r in session.read_jsonl(self.folder / "turns.jsonl")], list(range(1, 13)))
+        self.assertEqual(len(self.saved()["save_receipts"]), 12)
+
+    def test_automatic_saves_wait_for_the_player_and_a_complete_board(self):
+        record = self.managed()
+        board = recording_board(1)
+        for changes, err in (
+            ({"dialog": {"title": "科技"}}, "modal_open"), ({"city_window": {"city": 2}}, "modal_open"),
+            ({"tax_window": {"tax_rate": 5}}, "modal_open"), ({"human_turn": False}, "not_your_turn"),
+            ({"desktop_paused": True}, "desktop_paused"), ({"game_pid": 99}, "wrong_game"),
+            ({"human_turn": None}, "protocol_mismatch"),
+        ):
+            with self.subTest(changes=changes), mock.patch.object(matchsaves, "checkpoint") as save:
+                receipt = matchsaves.auto_checkpoint(self.folder, record, dict(board, **changes))
+                self.assertEqual((receipt["verified"], receipt["pending"], receipt["error"]), (False, True, err))
+                save.assert_not_called()
+        for changed in (dict(board, turn=2), dict(board, human_turn=False), dict(board, dialog=dialog("科技")),
+                        {k: v for k, v in board.items() if k != "tiles"}, dict(board, civ={"name": "罗马人", "leader": "凯撒"})):
+            with self.game({"ok": True, "in_game": True}, changed):
+                self.assertTrue(matchsaves.auto_checkpoint(self.folder, record, board)["pending"])
+        self.assertEqual(list((self.folder / "saves").iterdir()), [])
+        with self.game({"ok": True, "in_game": True}, board):
+            self.assertTrue(matchsaves.auto_checkpoint(self.folder, record, board)["verified"])
+
+    def test_first_snapshot_uses_the_actual_post_load_ids(self):
+        record = self.managed(redirected=False)
+        board = recording_board(1)
+        board["units"] = [{"id": 1, "index": 3}]
+
+        def reload(file):
+            board["units"] = [{"id": 55, "index": 3}]
+            return {"ok": True, "file": str(file)}
+
+        with self.game({"ok": True, "in_game": True}, board), mock.patch.object(matchsaves, "load_game", reload):
+            receipt = matchsaves.auto_checkpoint(self.folder, record, board)
+        self.assertTrue(receipt["verified"], receipt)
+        self.assertTrue(receipt["redirected"])
+        kept = json.loads((self.folder / "snapshots" / "T0001.json").read_bytes())
+        self.assertEqual(kept["units"][0]["id"], 55)
+
+    def test_reloading_a_different_turn_does_not_publish_a_snapshot(self):
+        record = self.managed(redirected=False)
+        board = recording_board(1)
+
+        def reload(file):
+            board["turn"] = 2
+            return {"ok": True, "file": str(file)}
+
+        with self.game({"ok": True, "in_game": True}, board), mock.patch.object(matchsaves, "load_game", reload):
+            receipt = matchsaves.auto_checkpoint(self.folder, record, board)
+        self.assertEqual(receipt["error"], "wrong_game")
+        self.assertFalse((self.folder / "saves" / "T0001.SAV").exists())
+        self.assertFalse((self.folder / "turns.jsonl").exists())
+
+    def test_attaching_restores_automatic_saves_after_a_required_answer(self):
+        record = self.managed()
+        with self.game({"ok": True, "in_game": True}, recording_board(1)):
+            self.assertTrue(matchsaves.auto_checkpoint(self.folder, record, recording_board(1))["verified"])
+        board = recording_board(2)
+        board["dialog"] = dialog("研究")
+        with self.game({"ok": True, "in_game": True}, board):
+            code, result = run(["resume", str(self.folder)])
+        self.assertEqual((code, result["turn"], result["checkpoint"]["error"]), (0, 2, "modal_open"))
+        self.assertEqual(self.saved()["turn"], 1)
+        board["dialog"] = None
+        with self.game({"ok": True, "in_game": True}, board):
+            code, result = run(["resume", str(self.folder)])
+            self.assertEqual((code, result["checkpoint"]["saved"]), (0, "T0002.SAV"))
+            self.assertNotIn("checkpoint", run(["resume", str(self.folder)])[1])
+
+    def test_auto_save_failure_never_claims_a_verified_checkpoint(self):
+        record = self.managed()
+        with self.game({"ok": True, "in_game": True}, recording_board(1)), \
+                mock.patch.object(matchsaves, "save_game", side_effect=OSError("disk full")):
+            receipt = matchsaves.auto_checkpoint(self.folder, record, recording_board(1))
+        self.assertEqual((receipt["pending"], receipt["verified"], receipt["error"]), (True, False, "game_fault"))
+        self.assertIsNone(self.saved()["turn"])
+        self.assertFalse((self.folder / "turns.jsonl").exists())
+
+    def test_explicit_checkpoint_cannot_recreate_an_earlier_snapshot(self):
+        record = self.managed()
+        board = recording_board(1)
+        with self.game({"ok": True, "in_game": True}, board):
+            self.assertTrue(matchsaves.auto_checkpoint(self.folder, record, board)["verified"])
+            target = self.folder / "snapshots" / "T0001.json"
+            target.unlink()
+            board["civ"]["gold"] += 1
+            self.assertEqual(run(["checkpoint"])[1]["error"], "game_fault")
+            self.assertFalse(target.exists())
+
+    def test_neither_command_log_keeps_lease_metadata(self):
+        req = {"lease": "secret", "op": "menu"}
+        reply = {"ok": True, "windows": [{"lease": {"client": "private"}}]}
+        matchpipe.log_session("dialog", req, reply)
+        self.assertIn("lease", req)
+        self.assertIn("lease", reply["windows"][0])
+        with self.game({"ok": False, "error": "timeout", "lease": {"client": "private"}}):
+            self.assertEqual(run(["checkpoint"])[1]["error"], "timeout")
+        rows = session.read_jsonl(self.folder / "log.jsonl")
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("lease", json.dumps(rows))
 
     def test_resume_reports_only_failures_after_taking_the_lock_as_active(self):
         with self.game({"ok": True, "in_game": True}), mock.patch.object(session, "same_game", return_value=False):

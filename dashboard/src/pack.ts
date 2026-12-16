@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { resolveGameDir } from "./session.js";
@@ -154,10 +154,24 @@ async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
 }
 
 export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number; sha256: string }> {
+  // The private journal publishes a turn file and its head in separate
+  // atomic replacements. A crashed writer may still have a pending entry.
+  async function checkPending() {
+    if (review) return;
+    const pending = path.join(path.dirname(dir), ".turn-" + path.basename(dir) + ".pending");
+    try { await lstat(pending); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    throw new Error("决策记录尚未完成，暂不导出");
+  }
+  await checkPending();
   const files = await filesOf(dir, review);
   const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
   // Recheck names and contents before publishing a live directory.
   const check = await filesOf(dir, review);
+  await checkPending();
   if (check.length !== files.length || check.some((f, i) =>
     f.name !== files[i]?.name || !f.data.equals(files[i]!.data))) {
     throw new Error("对局正在更新，请重试");

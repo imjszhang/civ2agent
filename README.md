@@ -131,7 +131,7 @@ python cli\civ2session.py list
 
 `new --spec` backs up the user's `.SAV` files, `CIV2.DAT`, and `HALLFAME.DAT`, starts the game, and answers the opening dialogs. The first dialog that is a real choice (usually research) is left for the player. `new --request` only creates the folder; the next step is to write `spec.json` and run `setup`.
 
-`checkpoint` runs once at the start of a turn, with no dialog and no city window open. It saves `saves/T0042.SAV` through the game menu, appends `turns.jsonl`, and records the visible board in `snapshots/` each turn. The same turn saved again is a no-op. The first checkpoint also saves `saves/start.SAV` and reloads it, so later autosaves land in `saves/` instead of the install directory. On `close`, `CIV2.DAT` and `HALLFAME.DAT` are put back, so the agent's match does not change the user's preferences or hall of fame.
+New managed games run `checkpoint` automatically at the first playable point of each turn, after mandatory dialogs. Older games still use explicit checkpoints. It saves `saves/T0042.SAV` through the game menu, appends `turns.jsonl`, and records the visible board in `snapshots/` each turn. The same turn saved again is a no-op. The first checkpoint also saves `saves/start.SAV` and reloads it, so later autosaves land in `saves/` instead of the install directory. On `close`, `CIV2.DAT` and `HALLFAME.DAT` are put back, so the agent's match does not change the user's preferences or hall of fame.
 
 Only one match is active (`~/.civ2agent/games/.active`). `new`, `setup`, and `resume` refuse while another match holds the lock.
 
@@ -157,7 +157,8 @@ Inside a match folder:
 | `session.json` | Status, spec, identity, turn, save list. |
 | `brief.md`, `spec.json` | The request and the settings. |
 | `agent/` | Where the agent works. `notes.md` and `strategy.md` are the agent's. Each stretch refreshes `playbook.md`, `context.md` and the selected `guide.md`. Edits to `rule.md` persist. |
-| `agent/strategy/T####.md` | The previous turn's strategy, archived by `checkpoint`. An existing file for that turn is kept. |
+| `agent/strategy/T####.md` | Latest structured plan for that turn. Legacy games retain their original behavior. |
+| `agent/decisions/T####.jsonl` | Ordered plans, revisions, actions, outcomes and turn transitions. Only full private packs include these files. |
 | `snapshots/` | Visible state, excluding the lease. Turn 1 and every tenth turn use `T####.json`. Other turns use `T####.json.gz`. |
 | `saves/` | Only `.SAV` files. The game treats a save's directory as a scenario folder when `GAME.TXT` is present, so nothing else goes here. |
 | `turns.jsonl`, `log.jsonl`, `runs.jsonl` | One turn, every command, every agent stretch. |
@@ -212,7 +213,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 1. Connect to `/mcp` on the game host. Call `claim` with a unique `client` name. Include the returned `lease` and a globally unique `request_id` in each game or record mutation.
 2. Call `start_game` with a `spec` using the `spec.json` fields above. To resume, find the match in `list_games` and pass its `id` to `resume_game`. This attaches to the same live match or loads the latest save. The client manages the agent’s conversation history.
-3. Keep the `id` and `instance_id` from the start or resume result. Supply both with the current `turn` on each action, checkpoint and close. Read `state` and `dialog` before acting. Include the latest `dialog_id` when calling `respond`. Call `checkpoint` once at the start of each turn with dialogs and city windows closed.
+3. Keep the `id` and `instance_id` from the start or resume result. Supply both with the current `turn` on each action, checkpoint and close. Read `state` and `dialog` before acting. Include the latest `dialog_id` when calling `respond`. For new games check `checkpoint.verified` and the turn in the start or action response. Use `write_strategy` with `turn`, `text` and ordered `steps`. Link actions with `plan_id` and a one-based `step`, or supply a short `decision` for an unplanned choice.
 4. To pause or finish, call `close_game`, check `saved`, `exited`, `restored` and `unlocked`, then call `release`. To hand off a live match, just call `release`.
 
 `list_games`, `game_status`, and `read_game` need no lease. `status`, `state`, and `dialog` need no lease either. While a command is changing the game they return `busy` and the last snapshot instead of sending another command. Play commands such as `respond` and `move` need the lease. `save-game`, `load-game`, and `quit-game` are not on the gateway. Use `checkpoint`, `resume_game`, and `close_game`.

@@ -20,6 +20,9 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 from urllib.parse import urlsplit
 from collections import Counter
 
+from civ2lib import record_check
+from civ2lib.board import complete_snapshot
+
 LIMIT = 128 * 1024**2
 
 
@@ -125,16 +128,37 @@ def read_version(root, gid):
         if p.is_file():
             files[p.relative_to(target).as_posix()] = p.read_bytes()
     require(manifest(files) == meta["files"], "checksum mismatch")
-    session = inspect(files, gid, meta["title"])
+    session, decisions = _inspect(files, gid, meta["title"])
     require(
         all(session[k] == meta[k] for k in ("turn", "status", "created", "updated")),
         "wrong manifest",
     )
+    # Older manifests stay immutable on disk. Expose their missing history explicitly.
+    require(meta.setdefault("decisions", decisions) == decisions, "wrong decision manifest")
     return meta, files
 
 
+def snapshot(files, turn):
+    name = f"snapshots/T{turn:04}.json"
+    require((name in files) != (name + ".gz" in files), "missing or duplicate snapshot")
+    if name in files:
+        data = files[name]
+    else:
+        with gzip.GzipFile(fileobj=io.BytesIO(files[name + ".gz"])) as stream:
+            data = stream.read(16 * 1024**2 + 1)
+            require(len(data) <= 16 * 1024**2, "snapshot too large")
+    board = json.loads(data, object_pairs_hook=record_check.archive_object)
+    require(isinstance(board, dict) and type(board.get("turn")) is int and board["turn"] == turn,
+            "wrong snapshot")
+    return board
+
+
 def inspect(files, gid, title):
-    session = json.loads(files["session.json"])
+    return _inspect(files, gid, title)[0]
+
+
+def _inspect(files, gid, title):
+    session = json.loads(files["session.json"], object_pairs_hook=record_check.archive_object)
     require(
         session["id"] == gid
         and (title is None or session["title"] == title)
@@ -144,6 +168,18 @@ def inspect(files, gid, title):
     )
     turn = session["turn"]
     require(type(turn) is int and 1 <= turn <= 9999, "invalid turn")
+    recorded = "turn_records" in session
+    if recorded:
+        require(type(session["turn_records"]) is int and session["turn_records"] == 1,
+                "unknown decision format")
+        # The legacy diagnostic log may contain a public lease view. Managed
+        # writers strip it recursively, including from command diagnostics.
+        for line in files.get("log.jsonl", b"").splitlines():
+            try:
+                json.loads(line, object_pairs_hook=record_check.archive_object)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # Diagnostics are best-effort. Replay reports truncated lines.
+                continue
     latest = session["latest_save"]
     require(latest == f"T{turn:04}.SAV" or re.fullmatch(rf"P{turn:04}(?:-[0-9a-f]{{8}})?\.SAV", latest),
             "inconsistent save")
@@ -152,10 +188,12 @@ def inspect(files, gid, title):
         receipt = session.get("save_receipts", {}).get(latest)
         require(data and receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
                 "unverified latest save")
-    turns = [json.loads(line)["turn"] for line in files["turns.jsonl"].splitlines()]
+    hook = record_check.archive_object if recorded else None
+    turns = [json.loads(line, object_pairs_hook=hook)["turn"] for line in files["turns.jsonl"].splitlines()]
     require(
         turns
         and all(type(t) is int for t in turns)
+        and (not recorded or turns[0] == 1)
         and 1 <= turns[0] <= turn
         and turns == list(range(turns[0], turn + 1)),
         "missing turn",
@@ -165,18 +203,16 @@ def inspect(files, gid, title):
         data = files.get(f"saves/{tag}.SAV")
         require(data, "missing save")
         receipt = session.get("save_receipts", {}).get(tag + ".SAV")
-        if receipt is not None:
+        if recorded or receipt is not None:
             require(receipt == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()},
                     "turn save changed")
-        name = f"snapshots/{tag}.json"
-        if name in files:
-            data = files[name]
-        else:
-            with gzip.GzipFile(fileobj=io.BytesIO(files[name + ".gz"])) as stream:
-                data = stream.read(16 * 1024**2 + 1)
-                require(len(data) <= 16 * 1024**2, "snapshot too large")
-        require(json.loads(data)["turn"] == t, "wrong snapshot")
-    return session
+        board = snapshot(files, t)
+        if recorded:
+            require(complete_snapshot(board), "incomplete player snapshot")
+    decisions = record_check.validate(files, gid)
+    require(recorded or not decisions["seq"], "unversioned decisions")
+    decisions["format"] = "v1" if recorded else "legacy"
+    return session, decisions
 
 
 def sync(
@@ -210,7 +246,13 @@ def sync(
                 require(files.setdefault(n, b) == b, "historical save conflict")
             elif n.startswith("snapshots/"):
                 require(files.setdefault(n, b) == b, "historical snapshot conflict")
-        s = inspect(files, gid, title)
+            elif n.startswith(record_check.PREFIX) and n.endswith(".jsonl"):
+                # A consistent new chain alone cannot rule out replacement of a
+                # previously verified line. Keep the prior bytes as the trust anchor.
+                require(files.get(n, b"").startswith(b), "historical decision conflict")
+        s, decisions = _inspect(files, gid, title)
+        if prev and prev["decisions"]["format"] == "v1":
+            require(decisions["format"] == "v1", "decision format downgrade")
         require(s["turn"] >= minimum, "behind checkpoint")
         if validate:
             validate(s, files)
@@ -225,6 +267,7 @@ def sync(
             updated=s["updated"],
             retained=sorted(set(files) - source),
             files=manifest(files),
+            decisions=decisions,
         )
         if prev:
             require(
@@ -252,33 +295,61 @@ def sync(
         return meta
 
 
-def review(root, gid):
+def review(root, gid, turn=None):
+    """Summarize locally. Return private decision text and full state only for a requested turn."""
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", gid), "invalid id")
     meta, files = read_version(root, gid)
     require(meta, "not archived")
     session = json.loads(files["session.json"])
     rows = [json.loads(line) for line in files["turns.jsonl"].splitlines()]
-    commands = Counter(
-        json.loads(line).get("command", "unknown")
-        for line in files.get("log.jsonl", b"").splitlines()
-        if line.strip()
-    )
+    if turn is not None:
+        require(type(turn) is int and 1 <= turn <= 9999, "invalid replay turn")
+        rows = [row for row in rows if row["turn"] == turn]
+        # An early prompt can precede the first safe save for this turn.
+        if not rows:
+            require(f"agent/decisions/T{turn:04}.jsonl" in files, "turn not archived")
+            rows = [{"turn": turn}]
+    # The older diagnostic log is best-effort. A partial last line must not
+    # conceal a separately verified decision chain or a stable player board.
+    commands = Counter()
+    invalid_commands = 0
+    for line in files.get("log.jsonl", b"").splitlines():
+        if not line.strip():
+            continue
+        try:
+            command = json.loads(line)["command"]
+            require(isinstance(command, str), "invalid command")
+        except (KeyError, ValueError, TypeError):
+            invalid_commands += 1
+        else:
+            commands[command] += 1
     report = dict(
         id=gid,
         status=session["status"],
         config=session.get("spec"),
         latest_save="saves/" + session["latest_save"],
         commands=commands,
+        invalid_commands=invalid_commands,
+        decisions=meta["decisions"],
         turns=[],
     )
     for row in rows:
-        turn = row["turn"]
+        tag = f'T{row["turn"]:04}'
         entry = {
             k: row.get(k)
             for k in ("turn", "year", "gold", "research", "beakers", "cities", "units")
         }
-        name = f"agent/strategy/T{turn:04}.md"
+        name = f"agent/strategy/{tag}.md"
         entry["strategy"] = name if files.get(name) else None
+        name = f"agent/decisions/{tag}.jsonl"
+        lines = files.get(name, b"")
+        entry["decision_file"] = name if lines else None
+        entry["decision_count"] = lines.count(b"\n")
+        saved = f"saves/{tag}.SAV"
+        entry["save"] = saved if saved in files and row["turn"] <= session["turn"] else None
+        if turn is not None:
+            entry["snapshot"] = snapshot(files, turn) if entry["save"] else None
+            entry["decisions"] = [json.loads(line) for line in lines.splitlines()]
         report["turns"].append(entry)
     return report
 
@@ -309,7 +380,9 @@ def main():
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--host-id")
+    parser.add_argument("--turn", type=int, help="replay only: include this turn's private decisions and state")
     args = parser.parse_args()
+    require(args.turn is None or args.action == "replay", "--turn requires replay")
     root = args.root.resolve()
     if args.action == "sync":
         require(args.url, "--url required")
@@ -320,7 +393,7 @@ def main():
     elif args.action == "verify":
         result = verify(root, args.id)
     else:
-        result = review(root, args.id)
+        result = review(root, args.id, args.turn)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

@@ -228,7 +228,7 @@ python civ2agent\cli\civ2ctl.py skip-intro
 python civ2agent\cli\civ2session.py new --spec spec.json [--title 名字] [--request 用户的原话] [--guide jin-yuan]
 python civ2agent\cli\civ2session.py new --request 用户的原话 [--guide jin-yuan]   # 之后写 spec.json，再 setup
 python civ2agent\cli\civ2session.py setup 目录
-python civ2agent\cli\civ2session.py checkpoint                    # 每回合一次
+python civ2agent\cli\civ2session.py checkpoint                    # 核实当前回合存档，旧局每回合一次
 python civ2agent\cli\civ2session.py resume 目录 [--guide jin-yuan]
 python civ2agent\cli\civ2session.py close [--expected-dir DIR] [--status paused|ended] [--keep-running]
 python civ2agent\cli\civ2session.py status [目录]
@@ -237,7 +237,7 @@ python civ2agent\cli\civ2session.py guides
 ```
 
 - `new --spec`：建目录，备份用户的文件，启动游戏，按 spec 回答开局对话框，进入第一回合。游戏开局时的消息（「在一开始」、初学者指导）按确定，内容记进 `session.json` 的 `setup`；第一个要做选择的对话框（如研究项）留给 agent，返回 `dialog`。spec 没写到、又要做选择的开局对话框返回 `modal_open`：用 `civ2ctl.py respond` 回答，再运行 `setup 目录` 接着开局。
-- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同回合的存盘点保留首份），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。`.SAV` 只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
+- `checkpoint`：回合开始、没有对话框也没有城市窗口时运行。经游戏菜单存成 `saves/T0042.SAV`（同回合的存盘点保留首份），在 `turns.jsonl` 记一行，每回合将同一份玩家可见局面去掉 `lease` 后存到 `snapshots/`。首回合和整十回合沿用 `T####.json`，其余回合为 `T####.json.gz`。已有快照不覆盖。新受管局保留全部回合档，旧局只保留最近 10 回合和每第 10 回合。存盘前核对游戏里的就是这一局：文明、领袖、玩家编号、难度（这局记下的才比，`title` 随政体变，不比），且回合不早于这局记下的回合；对不上返回 `wrong_game`，什么也不写。
 - 局结束：`session.json` 记下游戏进程号 `game_pid`。这局已经开始后，同一个游戏进程不在对局里（回到主菜单）时，`checkpoint` 和 `context` 把局标成 `ended`，在 `end` 里记时间、回合、年份和原因，`checkpoint` 返回 `game_over`。进程号不同或认不出（游戏重开过）时只返回 `not_in_game`，不改状态。已经 `ended` 的局，`checkpoint` 和 `resume` 都拒绝，`close` 保留 `ended`。
 - `respond`：这局已经开始（有身份、状态不是 `setup`、`starting`、`failed`），而游戏不在对局里时返回 `session_policy`，不回答主菜单和开局对话框，避免在别的局上点下去。开局阶段的 `respond` 照常。
 - `resume 目录`：启动游戏（已在运行且就是这局时直接接上），只读 session.json 中的 latest_save。核对已登记的长度、哈希、存档回合、读入后的文明及领袖。损坏或缺失时保留现场，不回退到旧档。重新启动或重载产生新的 instance_id，连接到已经核实的同一进程则保留原值。
@@ -321,7 +321,7 @@ npm start
 ### MCP 客户端
 
 1. 用唯一的 `client` 名称（去掉首尾空格后不超过 80 个 UTF-16 代码单元）调用 `claim`，保存返回的 `lease`。续领和交回都要提交手里的租约，同名客户端无法取得或释放已有租约。
-2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。每回合开始、没有对话框和城市窗口时调用 `checkpoint`。
+2. 携带 `lease`、`request_id` 调用 `start_game` 或 `resume_game`。记录返回的 `id`、`instance_id`、`game_pid` 和 `turn`。每次读档后更新实例和实体编号。对启用逐回合记录的新局检查自动存盘回执，旧局在回合开始且没有对话框和城市窗口时调用 `checkpoint`。
 3. 暂停或结束时调用 `close_game`，核对存盘、进程、文件和活动锁的结果，随后用 `release` 交回租约。只移交现场时直接 `release`。
 
 网关一次只执行一条变更。执行期间第二条变更、交回和接管都立即返回 `busy`，不会排队。其他调用方领取已有租约时返回 `busy`、`holder` 和 `source`，不返回租约号。页面和 MCP 的租约不能互用，来源或租约号不匹配的写入返回 `illegal`。游戏断线不会转移操作权。没有命令在执行时，租约空闲满 10 分钟后自动失效（`GATE_LEASE_IDLE_MS`）。交回或到期只影响操作权，游戏局的 `.active` 锁仍由 Python 管理。
@@ -373,6 +373,16 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 - 游戏进程首次人工接管前，如果没有持有人，DLL 可以从第一条带 `lease` 的写请求接续租约。执行 `freeze` 后，该进程已使用过的租约失效。暂停期间，写入和普通 `lease` 请求均返回 `desktop_paused`。返回后按[人工切换游戏桌面](#人工切换游戏桌面)核验现场，此后写入须有网关登记的新租约。
 - `op=lease` 的 `hold` 和 `release` 在管道线程上执行。`hold` 还带 `client` 和 `idle_ms`（默认 600000）。同一租约再次 `hold` 会刷新空闲计时并记下 `client`。具名登记可以替换仅从写请求接续的无名租约。已有其他具名持有人时，`hold` 返回 `busy`。`release` 必须匹配当前租约，否则返回 `illegal`。空闲达到 `idle_ms` 后租约失效。
 - 网关在领取和交回时发送这两条命令，转移操作权时先释放原租约再同步新租约。每次向运行中的游戏派发写操作前须确认 DLL 接受租约，否则返回 `lease_unsynced`。游戏尚未启动时，网关先记录租约，此时没有 DLL 阻止其他进程抢先开局。若启动后 `hello` 或 `snapshot` 里的 `lease` 仍为 `null`，网关会补发 `hold`。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
+
+## 自动存盘与决策记录 v1
+
+`server_info.turn_records=1` 表示网关支持，新建受管对局的 `session.turn_records=1` 表示启用。配套 DLL 在 snapshot 增加布尔字段 `human_turn`。缺失时无法证明可操作，停止自动存盘并报告版本问题。旧局和导入单个 SAV 的对局保留原流程。
+
+- 开局、续局和受管动作在写入保护内核对游戏身份、现场回合与可操作状态。首次安全时点保存完整玩家可见局面、摘要与原生档。首次重载后重新采集。核对返回的 `checkpoint.verified`、`turn` 与 `latest_save`。同回合已存时普通动作可省略 checkpoint。先有窗口时记录必要应答前的可见局面，处理后再存。保存未完成时回传 `checkpoint.pending` 与错误，动作效果仍以原回执为准。读请求不存盘，不为记档消费 events。
+- `write_strategy` 在原参数上增加实际 `turn` 和非空字符串数组 `steps`（1–128 步），可带简短 `reason`。返回的 `plan_id` 等于本次 `request_id`。改策时给出新顺序，`skipped` 与 `cancelled` 为上一版互不重复的步骤编号。未传这些字段的旧调用只替换文本。
+- 局内动作可附 `plan_id`、`step`（从 1 开始），只引用当前局、实例、回合的最新计划。临时决定可直接附 `decision`。不传时标为未关联，禁止事后从命令猜测意图。决策参数只进私人档案，不进游戏管道。回执 `record_seq` 表示本局记录进度，`record_error` 表示记录未核实。先查原编号和现场，勿重发。
+- `agent/decisions/T####.jsonl` 按局连续编号。计划 plan、派发前 intent、原始结果 result、到达新回合 arrival、后续证据 resolution 通过 request_id 对应。intent 包含来源和游戏参数，result 分别保留派发、效果、弹窗及前后回合。补确认引用前一操作，未知结果不推定为成功。对每行除 hash 外的字段按键排序、紧凑 UTF-8 JSON 编码求 SHA-256，prev 为前一行哈希，首行为空串。`head.json` 保存最后的 seq 和 hash。历史版本逐字节核对追加前缀。
+- 记录仅涵盖经受管入口观测到的游戏动作。网关准入前拒绝、人工桌面上的输入、模型内部推理均不作为已执行动作。前台及交还冻结期间不接管、不写入。原生档全量保留增加磁盘需求，完整包仍受大小与文件数限制。
 
 ## 资料与交接
 
@@ -432,9 +442,12 @@ Mac 或 Linux 客户端只需 Python 3.9+ 标准库和支持符号链接的本�
 python3 cli/civ2archive.py sync "$ID" --root "$HOME/civ2-archive" --url "$GATEWAY" --token-file "$TOKEN_FILE"
 python3 cli/civ2archive.py verify "$ID" --root "$HOME/civ2-archive"
 python3 cli/civ2archive.py replay "$ID" --root "$HOME/civ2-archive"
+python3 cli/civ2archive.py replay "$ID" --root "$HOME/civ2-archive" --turn 3
 ```
 
 - sync 只读下载完整包。可用 `--sha256` 指定 pack_game 版本。默认按 URL 区分来源，确认多个地址属于同一台设备时可统一指定 `--host-id`。
-- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者输出配置、回合、策略路径和命令计数。旧清单可能没有源包摘要。
-- 每次存盘后同步。要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足远端裁剪。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。
+- verify 与 replay 仅读本地文件。前者输出逐文件大小、SHA-256 和来源，后者默认输出配置、回合、策略路径、决策记录数和命令计数。指定 `--turn 3` 才会输出该回合的完整玩家视角 `snapshot` 和私人决策流水 `decisions`。若新回合已有应答记录且仍在等待首次安全存盘，该回合的 `snapshot`、`save` 均为空。
+- 三个命令的顶层 `decisions` 给出记录格式 `format`、已核验的全局序号 `seq`、末条摘要 `hash` 和未见对应结果的意图数 `pending`。已有结果但效果未知时查看原始 `effect` 与后续核查记录。旧局显示 `format=legacy`，不会从策略或命令日志推测决策。
+- 首次存盘后，在决策更新、后续存盘、交接和退出时同步。允许合并下载并按序号核对进度。记录按局形成 SHA-256 链，逐回合文件只能追加。序号缺失、重排或历史冲突时保留上次有效版本。
+- 要求从首条回合记录到最新回合连续，逐回合有原生存档和快照。已归档的历史文件可补足旧局的远端裁剪。缺失且未归档的历史、仅供分享的 review 包均不能作为完整归档。
 - 当前版本为 `<root>/games/<id>`，校验后原子切换。保留 `games/.versions` 下的独立版本，备份整个 games 目录，注意磁盘用量。失败不会重放游戏操作。归档含私人文件，请勿提交到 Git。

@@ -19,6 +19,9 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
   const id = "kept";
   await mkdir(path.join(source, "backup"), { recursive: true });
   await mkdir(path.join(source, "saves"), { recursive: true });
+  await mkdir(path.join(source, "agent", "decisions"), { recursive: true });
+  const log = path.join("agent", "decisions", "T0001.jsonl");
+  await writeFile(path.join(source, log), '{"decision":"private plan"}\n');
   await mkdir(games, { recursive: true });
   await writeFile(path.join(source, "session.json"), JSON.stringify({ id, title: "样例", status: "paused" }));
   await writeFile(path.join(source, "agent-note.txt"), "笔记");
@@ -28,11 +31,17 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
     const review = unzipFiles((await packGame(source, true)).zip);
     assert.deepEqual(review.map(f => f.name), ["session.json"]);
     assert.equal(JSON.parse(review[0].data.toString()).review_only, true);
+    const pending = path.join(root, ".turn-from.pending");
+    await writeFile(pending, "interrupted");
+    await assert.rejects(packGame(source), /决策记录/);
+    await rm(pending);
     await mkdir(path.join(games, "exists"));
     const clash = zipFiles([{name:"session.json",data:Buffer.from('{"id":"exists"}')}]);
     assert.equal((await unpackGame(games, clash, null)).ok, false);
     const packed = await packGame(source);
-    assert.equal(packed.files, 3);
+    assert.equal(packed.files, 4);
+    assert.equal(unzipFiles(packed.zip).find(file => file.name === "agent/decisions/T0001.jsonl")
+      ?.data.toString(), '{"decision":"private plan"}\n');
     const imported = await unpackGame(games, packed.zip, null);
     assert.equal(imported.ok, true);
     assert.equal(imported.id, id);

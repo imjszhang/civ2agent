@@ -367,7 +367,12 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 每个工具的返回内容是命令行的那一行 JSON。`ok` 不为 true 时，MCP 结果标为错误。
 
-管道没有身份校验，租约由注入的 DLL 执行，不写文件。请求可以带 `lease`（字符串）。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段；没有这个变量就原样发送。写操作是 `act`、`end_turn`、`skip_intro`。已有租约而这次写操作的 `lease` 对不上时，DLL 直接返回 `busy`，带 `holder` 和 `reason`（`租约在某人手里`），不进游戏线程。读操作（`hello`、`snapshot`、`menu`、`events`）始终放行。没人持有、而这张请求带了 `lease` 时，DLL 采用它：游戏由持有租约的进程启动，或 DLL 重新注入之后，第一次这样的写操作就接上。`op` 为 `lease`、`action` 为 `hold` 或 `release` 时在管道线程上回答，不进队列。`hold` 还带 `client` 和 `idle_ms`（不给则 600000）。同一张租约再 `hold` 一次会刷新空闲计时并记下 `client`。别人持有时 `hold` 返回 `busy`。`release` 的 `lease` 必须是当前这张，否则 `illegal`。空闲达到 `idle_ms` 后租约失效，避免网关退出后游戏一直被锁住。网关在领取和交回时发这两条，接管时先释放原租约再同步新租约。每次派发已运行游戏的写操作前须重新确认 DLL 接受租约，否则返回 `lease_unsynced`，不派发。游戏还没开就先记下，`hello` 或 `snapshot` 里的 `lease` 仍是 `null` 时再补发 `hold`。游戏还没启动时没有 DLL，挡不住另一个进程抢先开局。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
+管道没有身份校验。租约由注入的 DLL 在内存中管理。请求可以带字符串 `lease`。环境变量 `CIV2AGENT_LEASE` 有值时，命令行给每次请求加上这个字段，否则原样发送。
+
+- `hello`、`snapshot`、`menu` 不需要租约。`act`、`end_turn`、`skip_intro` 和 `events` 受写入保护。`events` 会取走并清空队列。已有租约时，如果写请求的 `lease` 不匹配，DLL 返回 `busy`，带 `holder` 和 `reason`，不派发给游戏线程。
+- 游戏进程首次人工接管前，如果没有持有人，DLL 可以从第一条带 `lease` 的写请求接续租约。执行 `freeze` 后，该进程已使用过的租约失效。暂停期间，写入和普通 `lease` 请求均返回 `desktop_paused`。返回后按[人工切换游戏桌面](#人工切换游戏桌面)核验现场，此后写入须有网关登记的新租约。
+- `op=lease` 的 `hold` 和 `release` 在管道线程上执行。`hold` 还带 `client` 和 `idle_ms`（默认 600000）。同一租约再次 `hold` 会刷新空闲计时并记下 `client`。具名登记可以替换仅从写请求接续的无名租约。已有其他具名持有人时，`hold` 返回 `busy`。`release` 必须匹配当前租约，否则返回 `illegal`。空闲达到 `idle_ms` 后租约失效。
+- 网关在领取和交回时发送这两条命令，转移操作权时先释放原租约再同步新租约。每次向运行中的游戏派发写操作前须确认 DLL 接受租约，否则返回 `lease_unsynced`。游戏尚未启动时，网关先记录租约，此时没有 DLL 阻止其他进程抢先开局。若启动后 `hello` 或 `snapshot` 里的 `lease` 仍为 `null`，网关会补发 `hold`。`hello`、`snapshot` 和主菜单上的对话框状态都带 `lease`。
 
 ## 资料与交接
 

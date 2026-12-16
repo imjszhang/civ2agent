@@ -27,7 +27,22 @@ const allowed = new Set(["server_info", "read_game", "list_games", "game_status"
   "get_context", "write_notes", "write_strategy", "read_record", "state", "status", "dialog",
   ...catalog, ...actions]);
 
-export function playerTools(docs: McpToolDoc[]): McpToolDoc[] {
+export type RecordMode = "managed" | "generic";
+const privateTools = new Set(["write_strategy", "write_notes", "read_record", ...catalog]);
+const privateFields = new Set(["guide", "rule", "request", "plan_id", "step", "decision", "record_mode"]);
+
+export function matchesFormat(row: CliResult, mode?: RecordMode) {
+  return mode ? row.turn_records === 2 && row.record_mode === mode
+    : row.turn_records === 1 && row.record_mode === undefined;
+}
+
+export function playerTools(docs: McpToolDoc[], mode?: RecordMode): McpToolDoc[] {
+  if (mode) return docs.filter(d => allowed.has(d.name) && !privateTools.has(d.name)).map(d => {
+    const properties = Object.fromEntries(Object.entries(d.input_schema.properties)
+      .filter(([key]) => !privateFields.has(key)));
+    return { ...d, ...(d.name === "get_context" && { description: "读取本局当前回合与状态。" }),
+      input_schema: { ...d.input_schema, properties } };
+  });
   return docs.filter(tool => allowed.has(tool.name)).map(doc => {
     if (doc.name !== "read_record") return doc;
     const { id, turn } = doc.input_schema.properties;
@@ -115,7 +130,7 @@ export class PlayerScope {
   private plan?: { id: string; turn: number };
 
   constructor(private readonly deps: McpDeps, private readonly lifecycle?: PlayerLifecycle,
-      private readonly generation = 0, previous?: PlayerMemory) {
+      private readonly generation = 0, previous?: PlayerMemory, readonly recordMode?: RecordMode) {
     this.match = previous?.match && { ...previous.match };
     this.notes = previous?.notes;
     this.strategies = new Map(previous?.strategies);
@@ -187,7 +202,8 @@ export class PlayerScope {
     if (!lock || lock.id !== match.id || lock.instance_id !== match.instance_id) return false;
     const s = await readSession(lock.dir, lock);
     return this.match === match && !match.pausedSave && s?.instance_id === match.instance_id
-      && s.game_pid === match.game_pid && s.status === "active";
+      && s.game_pid === match.game_pid && s.status === "active"
+      && (this.recordMode ? s.turn_records === 2 && s.record_mode === this.recordMode : s.turn_records !== 2);
   }
 
   /** Reload only a pause produced by this credential, with its original identity. */
@@ -196,7 +212,7 @@ export class PlayerScope {
     const file = path.join(this.deps.gamesDir, match.id, "session.json");
     const saved = JSON.parse(await readFile(file, "utf8"));
     return saved.id === match.id && saved.instance_id === match.instance_id && saved.turn === match.turn
-      && saved.status === "paused" && saved.latest_save === match.pausedSave && saved.turn_records === 1;
+      && saved.status === "paused" && saved.latest_save === match.pausedSave && matchesFormat(saved, this.recordMode);
   }
 
   private readGame(request: unknown): CliResult {
@@ -247,7 +263,7 @@ export class PlayerScope {
     const match = { id, instance_id, game_pid, turn, title: paused?.title ?? String(args.title ?? "") };
     if (this.generation) {
       const owner = JSON.parse(await readFile(path.join(this.deps.gamesDir, id, "session.json"), "utf8"));
-      if (owner.turn_records !== 1 || owner.review_only || typeof owner.title !== "string" ||
+      if (!matchesFormat(owner, this.recordMode) || owner.review_only || typeof owner.title !== "string" ||
           !owner.created || (paused && owner.title !== paused.title)) return unavailable;
       match.title = owner.title;
     }
@@ -291,6 +307,7 @@ export class PlayerScope {
       return { ok: true, saves };
     }
     if (r.id !== match.id || r.turn !== match.turn) return unavailable;
+    if (this.recordMode) return pick(r, "ok id status turn year compact");
     const out = pick(r, "ok id status turn year compact guide rule");
     if (this.notes && markdown(r.notes) === this.notes) out.notes = r.notes;
     const latest = [...this.strategies.values()].at(-1);
@@ -311,6 +328,7 @@ export class PlayerScope {
 
   private async authorized(name: string, args: CliResult, run: Run): Promise<CliResult> {
     if (!allowed.has(name)) return denied;
+    if (this.recordMode && (privateTools.has(name) || Object.keys(args).some(k => privateFields.has(k)))) return denied;
     if (name === "server_info") return run(args);
     if (name === "read_game") return this.readGame(args.request_id);
     if (this.blockedByDesktop(name)) return pausedDesktop;
@@ -356,11 +374,11 @@ export class PlayerScope {
         !this.requests.has(String(args.resolve_request_id))) return denied;
     if (this.generation) {
       const answering = (name === "respond" || name === "close-city") && args.dialog_id &&
-        typeof args.decision === "string" && args.decision.trim();
+        (this.recordMode || (typeof args.decision === "string" && args.decision.trim()));
       if (this.verification && !(answering && this.verification === "state") &&
           (actions.has(name) || ["write_strategy","write_notes","close_game"].includes(name)))
         return { ...denied, error: "verification_required", next: this.verification };
-      if (actions.has(name)) {
+      if (actions.has(name) && !this.recordMode) {
         if ((!answering || args.plan_id !== undefined || args.step !== undefined) &&
             (!this.plan || args.plan_id !== this.plan.id || this.plan.turn !== match.turn ||
              !Number.isSafeInteger(args.step) || Number(args.step) < 1)) return { ...denied, error: "plan_required" };

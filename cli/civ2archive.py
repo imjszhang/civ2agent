@@ -95,6 +95,7 @@ def unpack(raw):
                     "snapshots",
                     "pauses",
                     "agent",
+                    "executions",
                     "runs",
                 )
                 and stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFREG),
@@ -182,7 +183,7 @@ def _check_pauses(files, session, decisions):
     if "lifecycle" not in session and "pause" not in session:
         return
     require(type(session.get("lifecycle")) is int and session["lifecycle"] == 1, "unknown lifecycle")
-    rows = record_check.ordered_rows(files, session["id"])
+    rows = record_check.ordered_rows(files, session["id"], session["turn_records"], mode=session.get("record_mode"))
     if "saved_seq" in session or "saved_hash" in session:
         saved = session.get("saved_seq")
         require(type(saved) is int and 0 <= saved <= len(rows)
@@ -223,10 +224,13 @@ def _inspect(files, gid, title):
     )
     turn = session["turn"]
     require(type(turn) is int and 1 <= turn <= 9999, "invalid turn")
-    recorded = "turn_records" in session
+    version = record_check.version(session)
+    recorded = version != 0
+    if version == 2:
+        require("saved_seq" in session and "saved_hash" in session, "missing execution position")
+        require(not any(path.split("/")[0].casefold() in ("agent", "runs", "runs.jsonl", "brief.md")
+                        for path in files), "private files in v2 archive")
     if recorded:
-        require(type(session["turn_records"]) is int and session["turn_records"] == 1,
-                "unknown decision format")
         # The legacy diagnostic log may contain a public lease view. Managed
         # writers strip it recursively, including from command diagnostics.
         for line in files.get("log.jsonl", b"").splitlines():
@@ -266,11 +270,11 @@ def _inspect(files, gid, title):
             require(complete_snapshot(board), "incomplete player snapshot")
         elif "player_view" in board:
             require(player_snapshot(board), "invalid player snapshot")
-    decisions = record_check.validate(files, gid)
+    decisions = record_check.validate(files, gid, version or 1, mode=session.get("record_mode"))
     if recorded:
         _check_pauses(files, session, decisions)
     require(recorded or not decisions["seq"], "unversioned decisions")
-    decisions["format"] = "v1" if recorded else "legacy"
+    decisions["format"] = f"v{version}" if recorded else "legacy"
     return session, decisions
 
 
@@ -305,14 +309,16 @@ def sync(
                 require(files.setdefault(n, b) == b, "historical save conflict")
             elif n.startswith(("snapshots/", "pauses/")):
                 require(files.setdefault(n, b) == b, "historical snapshot conflict")
-            elif n.startswith(record_check.PREFIX) and n.endswith(".jsonl"):
+            elif n.startswith((record_check.PREFIX, record_check.EXECUTIONS)) and n.endswith(".jsonl"):
                 # A consistent new chain alone cannot rule out replacement of a
                 # previously verified line. Keep the prior bytes as the trust anchor.
                 require(files.get(n, b"").startswith(b), "historical decision conflict")
         s, decisions = _inspect(files, gid, title)
-        if prev and prev["decisions"]["format"] == "v1":
-            require(decisions["format"] == "v1", "decision format downgrade")
-            if "lifecycle" in json.loads(old["session.json"]):
+        if prev and prev["decisions"]["format"] in ("v1", "v2"):
+            require(decisions["format"] == prev["decisions"]["format"], "decision format downgrade")
+            prior = json.loads(old["session.json"])
+            require(s.get("record_mode") == prior.get("record_mode"), "execution mode changed")
+            if "lifecycle" in prior:
                 require(s.get("lifecycle") == 1, "lifecycle downgrade")
         require(s["turn"] >= minimum, "behind checkpoint")
         if validate:
@@ -403,7 +409,7 @@ def _visible_decision(row, verified):
     out = _pick(row, "v id instance_id turn seq kind request_id at source prev hash plan_id text replaces "
                 "reason decision step command ok error effect raw_ok raw_error dispatched acknowledgement "
                 "action_applied requires_response window_resolved turn_before turn_after turn_advanced "
-                "observation_error confirms from_turn evidence_request_id observed_turn resolved")
+                "observation_error confirms from_turn evidence_request_id observed_turn resolved action_digest")
     for key, item_type in (("steps", str), ("cancelled", int), ("skipped", int)):
         if isinstance(row.get(key), list) and all(type(x) is item_type for x in row[key]):
             out[key] = row[key]
@@ -439,13 +445,15 @@ def review(root, gid, turn=None):
     meta, files = read_version(root, gid)
     require(meta, "not archived")
     session = json.loads(files["session.json"])
+    v2 = session.get("turn_records") == 2
+    prefix = record_check.EXECUTIONS if v2 else record_check.PREFIX
     rows = [json.loads(line) for line in files["turns.jsonl"].splitlines()]
     if turn is not None:
         require(type(turn) is int and 1 <= turn <= 9999, "invalid replay turn")
         rows = [row for row in rows if row["turn"] == turn]
         # An early prompt can precede the first safe save for this turn.
         if not rows:
-            require(f"agent/decisions/T{turn:04}.jsonl" in files, "turn not archived")
+            require(f"{prefix}T{turn:04}.jsonl" in files, "turn not archived")
             rows = [{"turn": turn}]
     # The older diagnostic log is best-effort. A partial last line must not
     # conceal a separately verified decision chain or a stable player board.
@@ -471,6 +479,9 @@ def review(root, gid, turn=None):
         decisions=meta["decisions"],
         turns=[],
     )
+    if v2:
+        report["executions"] = report.pop("decisions")
+        report["record_mode"] = session["record_mode"]
     for row in rows:
         tag = f'T{row["turn"]:04}'
         entry = _pick(row, "turn time year gold tax science lux government research techs units")
@@ -483,19 +494,21 @@ def review(root, gid, turn=None):
             if (all(type(row.get(k)) is int for k in ("beakers", "cost"))
                     and row["cost"] > 0 and 0 <= row["beakers"] <= row["cost"]):
                 entry.update(_pick(row, "beakers cost"))
-        name = f"agent/strategy/{tag}.md"
-        entry["strategy"] = name if files.get(name) else None
-        name = f"agent/decisions/{tag}.jsonl"
+        if not v2:
+            name = f"agent/strategy/{tag}.md"
+            entry["strategy"] = name if files.get(name) else None
+        name = f"{prefix}{tag}.jsonl"
         lines = files.get(name, b"")
-        entry["decision_file"] = name if lines else None
-        entry["decision_count"] = lines.count(b"\n")
+        label = "execution" if v2 else "decision"
+        entry[label + "_file"] = name if lines else None
+        entry[label + "_count"] = lines.count(b"\n")
         saved = f"saves/{tag}.SAV"
         entry["save"] = saved if saved in files and row["turn"] <= session["turn"] else None
         if turn is not None:
             board = _visible_board(snapshot(files, turn)) if entry["save"] else None
             entry["snapshot"] = board
             verified = board is not None and board.get("player_view") == 1
-            entry["decisions"] = [_visible_decision(json.loads(line), verified) for line in lines.splitlines()]
+            entry[label + "s"] = [_visible_decision(json.loads(line), verified) for line in lines.splitlines()]
         report["turns"].append(entry)
     return report
 

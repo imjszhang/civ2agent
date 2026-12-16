@@ -1,4 +1,4 @@
-"""Private turn records. Keep request order independent of Gate receipt updates."""
+"""Append v1 decisions or v2 executions in order, independent of Gate receipt updates."""
 import json
 import os
 import tempfile
@@ -62,32 +62,38 @@ def locked(path, session, *, closing=False):
 class Records:
     def __init__(self, path, session):
         self.path, self.session = path, session
-        self.folder = path / "agent" / "decisions"
+        self.version = record_check.version(session)
+        self.prefix = record_check.EXECUTIONS if self.version == 2 else record_check.PREFIX
+        self.folder = path / self.prefix
         if self.folder.resolve() != self.folder:
             raise ValueError("invalid decision directory")
-        self.folder.mkdir(parents=True, exist_ok=True)
+        if self.version == 1:
+            self.folder.mkdir(parents=True, exist_ok=True)
         self.files = {}
         for f in self.folder.iterdir():
             if f.is_symlink() or not f.is_file():
                 raise ValueError("invalid decision path")
-            self.files[record_check.PREFIX + f.name] = f.read_bytes()
+            self.files[self.prefix + f.name] = f.read_bytes()
         # A process can die between the two atomic replaces. Finish only a
         # verified extension of this game's exact prefix, never resend an action.
         self.pending = path.parent / (".turn-" + path.name + ".pending")
         if self.pending.exists():
             self._install(json.loads(self.pending.read_bytes()))
-        self.rows = record_check.ordered_rows(self.files, path.name)
+        self.rows = self._validate(self.files)
+
+    def _validate(self, files):
+        return record_check.ordered_rows(files, self.path.name, self.version, mode=self.session.get("record_mode"))
 
     def _install(self, row):
         tag = f"T{row['turn']:04d}.jsonl"
-        key = record_check.PREFIX + tag
-        head = record_check.HEAD
+        key = self.prefix + tag
+        head = self.prefix + "head.json"
         body = self.files.get(key, b"")
         line = _encode(row)
         if not body.endswith(line):
             body += line
         updated = {**self.files, key: body, head: _encode(dict(seq=row["seq"], hash=row["hash"]))}
-        rows = record_check.ordered_rows(updated, self.path.name)
+        rows = self._validate(updated)
         if head in self.files:
             old = json.loads(self.files[head])
             if old not in ({"seq": row["seq"]-1, "hash": row["prev"]},
@@ -114,7 +120,7 @@ class Records:
         self.files, self.rows = updated, rows
 
     def add(self, kind, source, turn, rid, **payload):
-        row = dict(v=1, id=self.path.name, instance_id=self.session["instance_id"],
+        row = dict(v=self.version, id=self.path.name, instance_id=self.session["instance_id"],
                    turn=turn, seq=len(self.rows)+1, at=now(), source=source, kind=kind,
                    request_id=rid, prev=self.rows[-1]["hash"] if self.rows else "", **payload)
         row["hash"] = record_check.digest(row)
@@ -146,7 +152,7 @@ def check_position(rows, session, turn):
 
 def finish(path, session, result, *, reserved=False):
     """Publish any interrupted append before releasing the lock. Never infer a result."""
-    if session.get("turn_records") != 1:
+    if session.get("turn_records") not in (1, 2):
         return
     try:
         with (nullcontext(Records(path, session)) if reserved else locked(path, session, closing=True)) as log:
@@ -165,6 +171,8 @@ def _phrase(s):
 
 
 def write_plan(path, session, args):
+    if session.get("turn_records") != 1:
+        raise SessionError("usage", "仅 v1 对局接收主机策略", dispatched=False)
     turn, steps, rid = args.get("turn"), args.get("steps"), args.get("request_id")
     if type(turn) is not int or not isinstance(steps, list) or not 1 <= len(steps) <= 128:
         raise ValueError("结构化计划需提供 turn 和 1 至 128 个步骤")
@@ -195,17 +203,17 @@ def write_plan(path, session, args):
         return dict(id=path.name, turn=turn, plan_id=rid, record_seq=len(log.rows))
 
 
-_ARGUMENTS = ("unit", "x", "y", "city", "order", "item", "item_id", "tax", "science",
-              "dialog_id", "option", "text", "edits")
-_RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
-           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
-           "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error")
-
-
 def _intent(log, name, req, before, source):
-    fields = dict(command=name, args={k: req[k] for k in _ARGUMENTS if k in req})
+    fields = dict(command=name, args={k: req[k] for k in record_check.ARGUMENTS if k in req})
     turn = before["turn"]
-    if source == "mcp":
+    if source == "mcp" and log.version == 2:
+        if json.loads(os.environ.get("CIV2_DECISION", "{}")) != {} or not os.environ.get("CIV2_REQUEST_ID"):
+            raise SessionError("usage", "v2 需要原请求编号且不接受私人策略参数", dispatched=False)
+        if log.session["record_mode"] == "managed":
+            # The gateway authorizes player-facing references; args contains
+            # their native equivalents. Never include a private plan here.
+            fields["action_digest"] = os.environ.get("CIV2_ACTION_DIGEST")
+    elif source == "mcp":
         meta = json.loads(os.environ.get("CIV2_DECISION", "{}"))
         if "decision" in meta:
             fields["decision"] = _phrase(meta["decision"])
@@ -225,7 +233,7 @@ def _intent(log, name, req, before, source):
 
 
 def _evidence(log, source, turn, rid, result):
-    fields = without_lease({k: result[k] for k in _RESULT if k in result})
+    fields = without_lease({k: result[k] for k in record_check.RESULT if k in result})
     fields["command"] = result["command"]
     if result.get("acknowledgement"):
         # Never skip an intervening uncertain attempt to confirm an older advance.
@@ -291,7 +299,7 @@ def act(name, req, dispatch, transact):
         path, session = require_active(os.environ.get("CIV2_EXPECTED_ID"), os.environ.get("CIV2_EXPECTED_INSTANCE"))
     except SessionError as exc:
         return receipts.blocked(name, exc.response)
-    if session.get("turn_records") != 1 or session.get("status") in ("setup", "starting", "failed"):
+    if session.get("turn_records") not in (1, 2) or session.get("status") in ("setup", "starting", "failed"):
         return dispatch()
     source = os.environ.get("CIV2_ACTION_SOURCE", "cli")
     rid = os.environ.get("CIV2_REQUEST_ID") or uuid.uuid4().hex

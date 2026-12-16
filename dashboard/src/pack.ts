@@ -162,6 +162,20 @@ async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
   return out;
 }
 
+/** A v2 archive is execution-only. Never downgrade an unrecognized session
+ * or export a mixed private/game folder. The CLI separately validates the
+ * complete journal hash chain when reading it. */
+function supported(session: Record<string,unknown>, files: Entry[]) {
+  if (session.turn_records === 2) {
+    if (session.lifecycle !== 1 || (session.record_mode !== "managed" && session.record_mode !== "generic") ||
+        ["request","guide","rule","strategy","notes","last_run"].some(k => k in session)) return false;
+    return files.every(({name}) =>
+      /^(?:session\.json|spec\.json|turns\.jsonl|log\.jsonl|executions\/(?:T\d{4}\.jsonl|head\.json)|(?:snapshots|pauses)\/[^/]+\.json(?:\.gz)?|saves\/[^/]+\.[Ss][Aa][Vv])$/u.test(name));
+  }
+  return (session.turn_records === undefined || session.turn_records === 1) &&
+    session.record_mode === undefined && !files.some(f => /^executions\//iu.test(f.name));
+}
+
 export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number; sha256: string }> {
   // The private journal publishes a turn file and its head in separate
   // atomic replacements. A crashed writer may still have a pending entry.
@@ -177,6 +191,10 @@ export async function packGame(dir: string, review = false): Promise<{ zip: Buff
   }
   await checkPending();
   const files = await filesOf(dir, review);
+  // reviewSession removes internal format and binding fields intentionally.
+  const session = JSON.parse((await readFile(path.join(dir,"session.json"))).toString());
+  if (!supported(session, files)) throw new Error("对局记录格式未知或混入了其他记录");
+  if (session.review_only && !review) throw new Error("仅复盘包不能导出游戏原件");
   const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
   // Recheck names and contents before publishing a live directory.
   const check = await filesOf(dir, review);
@@ -224,6 +242,9 @@ export async function unpackGame(gamesDir: string, zip: Buffer, activeId: string
   } catch {
     return usage("session.json 不是 JSON");
   }
+  if (!supported(session,files)) return usage("记录版本或文件不符");
+  if (session.review_only && files.some(f => !/^(session\.json|turns\.jsonl|snapshots\/T\d+\.json(\.gz)?)$/u.test(f.name)))
+    return usage("复盘包不能包含游戏原件");
   const id = typeof session.id === "string" ? session.id : "";
   const placed = resolveGameDir(gamesDir, id);
   if (placed.ok !== true) return placed;

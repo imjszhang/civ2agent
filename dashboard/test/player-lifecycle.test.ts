@@ -363,3 +363,88 @@ test("protect is restricted to a live owned match and stale management operation
   assert.ok((await b.mutate(q, "write_notes", lease, { request_id: "note", text: "memo" }, raw({ ok: true }))).ok);
   assert.equal(b.control("revoke", { generation: second.generation }).held, false);
 });
+
+test("managed v2 can answer each confirmed dialog while the new turn checkpoint is pending", async t => {
+  const f = fixture(t), a = f.gateway();
+  const g = a.grant("seg", {record_mode:"managed"});
+  const p = a.player("seg"), lease = await a.claim(p);
+  const active = {...base, turn_records:2, record_mode:"managed"};
+  const result = await a.mutate(p, "start_game", lease, {request_id:"start"}, async () => {
+    mkdirSync(f.dir);
+    write(f.session,active);
+    write(f.lock,{id,instance_id,dir:f.dir});
+    return {ok:true,...active};
+  });
+  assert.ok(result.ok);
+  await p.call("state",{},raw(board));
+  async function act(action:string, expected:number, parameters:CliResult, outcome:CliResult) {
+    const request_id = randomUUID();
+    const reg = a.control("register",{generation:g.generation, action_request_id:request_id, action,
+      id,instance_id,turn:expected,parameters});
+    assert.ok(reg.registered,JSON.stringify(reg));
+    const r = await a.mutate(p,action,lease,{...parameters,request_id,turn:expected}, async ()=>{
+      if(outcome.checkpoint)write(f.session,{...active,turn:outcome.turn_after});
+      return {dispatched:true,turn_before:expected,game_pid:base.game_pid,...outcome};
+    });
+    assert.ok(r.dispatched,JSON.stringify(r));
+  }
+  const modal = (dialog_id:string,turn_after:number) => ({
+    ok:true,action_applied:true,turn_after,dialog_id,requires_response:true,
+  });
+  const answered=(turn_after:number)=>({
+    ok:true,turn_after,requires_response:false,action_applied:true,window_resolved:true,
+    checkpoint:{verified:true,turn:turn_after},
+  });
+  const dialog = (turn:number)=>p.call("dialog",{},raw({...base,turn,ok:true}));
+  const page=(turn:number,dialog_id:string,outcome:CliResult)=>act("respond",turn,{dialog_id,option:1},outcome);
+  await act("end-turn",3,{},modal("first",4));
+  await dialog(4);
+  await page(4,"first",modal("second",4));
+  await dialog(4);
+  await page(4,"second",answered(4));
+  assert.equal(a.control("status").status,"active");
+  await act("end-turn",4,{}, {...modal("third",4),ok:false,effect:"unknown",error:"modal_open",action_applied:null});
+  assert.equal(a.control("status").recovery_required,true);
+  await dialog(4);
+  await page(4,"third",modal("fourth",4));
+  await dialog(4);
+  await page(4,"fourth",modal("last",4));
+  await dialog(4);
+  await page(4,"last",answered(5));
+  assert.equal(a.control("status").recovery_required,false);
+  assert.equal(a.control("status").turn,5);
+});
+
+test("registration cannot survive a restart or new grant and cannot be reassigned",async t=>{
+  const f = fixture(t), a=f.gateway();
+  const g=a.grant("old",{record_mode:"managed"});
+  const p=a.player("old"),lease=await a.claim(p);
+  const active={...base,turn_records:2,record_mode:"managed"};
+  await a.mutate(p,"start_game",lease,{request_id:"start"},async()=>{
+    mkdirSync(f.dir);
+    write(f.session,active);
+    write(f.lock,{id,instance_id,dir:f.dir});
+    return {ok:true,...active};
+  });
+  const reg={generation:g.generation,id,instance_id,turn,action_request_id:"planned",action:"end-turn",parameters:{}};
+  assert.equal(a.control("register",reg).error,"verification_required");
+  await p.call("state",{},raw(board));
+  assert.equal(a.control("register",reg).registered,true);
+  write(f.session,{...active,record_mode:"generic"});
+  const switched = await a.mutate(p,"end-turn",lease,{request_id:"planned"},async()=>assert.fail("mode switched"));
+  assert.equal(switched.ok,false);
+  assert.equal(a.gate.writeStatus("planned").requested_write,null);
+  write(f.session,active);
+  const b=f.gateway();
+  assert.equal(b.lifecycle.authenticate("old"),undefined);
+  assert.equal(b.grant("new",{id,record_mode:"generic"}).error,"wrong_record_mode");
+  const second=b.grant("new",{id,record_mode:"managed"});
+  const q=b.player("new"),current=await b.claim(q);
+  await q.call("recover_game",{id,instance_id,turn,lease:current},raw({...active,ok:true,state:board}));
+  await q.call("state",{},raw(board));
+  assert.equal(b.control("register",reg).error,"wrong_generation");
+  assert.equal(b.control("register",{...reg,generation:second.generation}).error,"duplicate_request");
+  const refused=await b.mutate(q,"end-turn",current,{request_id:"planned"},async()=>assert.fail("stale dispatch"));
+  assert.equal(refused.error,"registration_required");
+  assert.equal(b.gate.writeStatus("planned").requested_write,null);
+});

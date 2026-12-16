@@ -249,17 +249,25 @@ Player `read_game` is a restricted status summary. Read the current board with `
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v1 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-1.0.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v1/v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-1.1.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+
+### Independent executions (v2)
+
+Choose `recordMode: 'managed'` or `'generic'` in the trusted supervisor for a new task. Pass `record_mode` to preflight and require `execution_records: 2`. Keep the same mode when resuming. Omission retains the v1 protocol. The original game rules, access checks, grant deadlines and per-turn budget apply to all modes.
+
+In v2 the host records game facts in `executions/`. It needs no strategy library. Private plans, justifications and handoff notes belong to the player. For managed actions, persist the decision locally before invoking the supplied `register` callback. Bind the same action request ID, player-visible parameters, game, instance and turn on the player MCP. A registration is single-use and does not execute anything. Generic grants skip registration. Keep uncertain outcomes pending and check the original request before taking further action.
+
+Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes v1. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 
 ```js
 import { createClient, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
 const client = createClient({ url, credential, root, hostId });
-const capabilities = await client.preflight({ guide, rule });
+const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
 Provide a gateway origin without `/mcp`, the absolute path to a regular administrator token file, an absolute archive root and a stable source ID. The read-only preflight checks the administrator role, protocol, tools, optional library entries and occupancy. It does not issue a player grant. Confirm the player role separately for each segment. Keep the administrator token, client object and archive away from the model.
 
-Pass `client.control`, `client.sync`, `stateDigest` and your runtime's `execute` callback to [runTask](cli/lifecycle.mjs). Use `await skillText()` for the operating instructions. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play. Before resuming, call `await client.verifyLocal(task)` on the original task record. This checks the local archive without reading the token file or connecting to the gateway. Remote ownership and live state still need to match.
+Pass `client.control`, `client.sync`, `stateDigest` and your runtime's `execute` callback to [runTask](cli/lifecycle.mjs). For v1, call `await skillText()` for the operating instructions. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play. Before resuming, call `await client.verifyLocal(task)` on the original task record. This checks the local archive without reading the token file or connecting to the gateway. Remote ownership and live state still need to match.
 
 1. Issue one grant per segment. On a live handoff keep the same process and instance. The next agent claims a new lease, calls `recover_game` and reads a full `state` without `only`. Check `game_status`, `dialog`, compact context, notes and strategy. Get fresh entity references and submit a plan for the remaining steps.
 2. To pause, verify the save, exit, file restoration and lock release. On `resume_game` require a new instance, the same match, `pause_verified=true`, the exact filename and the expected `record_seq`. Finish pausing A before explicitly starting B. Select A’s original task to return to it.

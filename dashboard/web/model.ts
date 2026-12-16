@@ -61,6 +61,8 @@ export function unitText(u: UnitBrief & ForeignUnitBrief, move?: number | null) 
 }
 
 export type Game = {
+  turn_records?: number;
+  record_mode?: "managed" | "generic";
   review_only?: boolean;
   id: string;
   title: string;

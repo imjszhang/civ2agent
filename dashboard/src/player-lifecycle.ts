@@ -7,9 +7,16 @@ import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
-import { PlayerScope, type PlayerMemory, type Run } from "./player.js";
+import { fingerprint } from "./journal.js";
+import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
+type Registration = {
+  generation: number; request_id: string; action_digest: string; lease_revision: number;
+  consumed: boolean;
+};
 type Task = {
+  record_mode?: RecordMode;
+  registrations?: Registration[];
   task_id: string;
   generation: number;
   grant_request_id?: string;
@@ -99,7 +106,7 @@ export class PlayerLifecycle {
         !proof.instance_id || !instance.test(proof.instance_id)) return;
     const mem = task.memory;
     const row = read(path.join(this.deps.gamesDir, proof.id, "session.json"));
-    if (row.id !== proof.id || row.instance_id !== proof.instance_id || row.turn_records !== 1 ||
+    if (row.id !== proof.id || row.instance_id !== proof.instance_id || !matchesFormat(row, task.record_mode) ||
         !positive(row.turn) || !positive(row.game_pid) || !row.created || typeof row.title !== "string") return;
     if (command === "start_game" || command === "resume_game") {
       if (row.status !== "active" || (!proof.ok && !proof.resolved)) return;
@@ -174,6 +181,7 @@ export class PlayerLifecycle {
     const match = task?.memory.match;
     const result: CliResult = { ok: true, task_id: taskId, generation: task?.generation ?? 0,
       grant_request_id: task?.grant_request_id,
+      ...(task?.record_mode && { record_mode: task.record_mode }),
       granted: !!grant && this.now() < grant.expires, stopping: grant?.stopping ?? false,
       held: !!view.holder, busy: !!this.busy || !!view.command, recovery_required: view.recovery_required,
       status: task ? "new" : "absent", ...(grant && this.budget(grant)) };
@@ -184,7 +192,7 @@ export class PlayerLifecycle {
         const dir = path.join(this.deps.gamesDir, id);
         const row = read(path.join(dir, "session.json"));
         if (row.id !== id || row.instance_id !== instance_id || row.game_pid !== game_pid ||
-            row.created !== task?.created || row.title !== title || row.turn_records !== 1 ||
+            row.created !== task?.created || row.title !== title || !matchesFormat(row, task?.record_mode) ||
             row.review_only || row.progress_gap || row.turn !== turn) throw Error();
         if (save(row.latest_save, turn)) result.latest_save = row.latest_save;
         const active = path.join(this.deps.gamesDir, ".active");
@@ -232,13 +240,23 @@ export class PlayerLifecycle {
     if (task) this.reconcileIfIdle(task);
     if (this.broken) return denied("registry_error");
     const status = this.status(task_id, task);
-    if (op === "status") return status;
+    if (op === "status") {
+      if (task && validRequestId(args.action_request_id)) {
+        const reg = task.registrations?.find(r => r.request_id === args.action_request_id);
+        if (reg) return { ...status, action_request_id: reg.request_id, registered: true,
+          registration_generation: reg.generation, action_digest: reg.action_digest, consumed: reg.consumed };
+      }
+      return status;
+    }
     if (!validRequestId(request_id)) return denied("usage");
     if (this.db.controls.includes(request_id)) return denied("duplicate_request");
     if (args.id !== undefined && args.id !== status.id) return denied("wrong_game");
     if (args.generation !== undefined && args.generation !== task?.generation) return denied("wrong_generation");
     try {
       if (op === "grant") {
+        const mode = args.record_mode;
+        if (mode !== undefined && mode !== "managed" && mode !== "generic") return denied("usage");
+        if (task && task.record_mode !== mode) return denied("wrong_record_mode");
         if (!positive(ttl_seconds) || ttl_seconds > 86400 || (turn_limit !== undefined && !positive(turn_limit)) ||
             (action_turn_limit !== undefined && !positive(action_turn_limit)) ||
             typeof token_sha256 !== "string" || !sha.test(token_sha256)) return denied("usage");
@@ -256,16 +274,23 @@ export class PlayerLifecycle {
         if (token_sha256 === digest(this.admin) || token_sha256 === digest(this.player ?? "") ||
             this.db.used.includes(token_sha256)) return denied("forbidden");
         if (!task) {
-          task = { task_id, generation: 0, memory: { strategies: [], requests: [] } };
+          task = { task_id, record_mode: mode, generation: 0, memory: { strategies: [], requests: [] } };
           this.db.tasks.push(task);
         }
         task.generation = this.db.used.push(token_sha256);
         task.grant_request_id = request_id;
-        this.current = { scope: new PlayerScope(this.deps, this, task.generation, task.memory),
+        this.current = { scope: new PlayerScope(this.deps, this, task.generation, task.memory, task.record_mode),
           task, digest: token_sha256, turn_limit, action_turn_limit, stopping: false, protect: args.protect === true,
           expires: this.now() + ttl_seconds * 1000 };
       } else {
         if (!task || this.current?.task !== task) return denied("wrong_game");
+        if (op === "register") {
+          const result = this.register(this.current, status, args);
+          if (!result.ok) return result;
+          this.db.controls.push(request_id);
+          this.persist();
+          return { ...status, ...result, request_id };
+        }
         if (op === "stop") {
           this.current.rotating = args.rotate === true && (!this.current.stopping || this.current.rotating === true);
           this.current.stopping = true;
@@ -279,6 +304,71 @@ export class PlayerLifecycle {
       this.persist();
       return { ...this.status(task_id, task), request_id };
     } catch { return denied("registry_error"); }
+  }
+
+  /** Register one player-facing request. A registration never grants game control.
+   * Persist only a digest of the approved parameters, before translating object refs. */
+  private register(g: Grant, status: CliResult, args: CliResult): CliResult {
+    const task = g.task;
+    const { action, action_request_id: request, parameters, id, instance_id, turn } = args;
+    const match = task.memory.match;
+    if (task.record_mode !== "managed" || !status.granted || !status.held_by_task || this.deps.gate.desktopPaused)
+      return denied("forbidden");
+    if (this.busy || status.busy || this.exclusive || task.pending) return denied("busy");
+    if (!match || match.pausedSave || !id || id !== match.id || instance_id !== match.instance_id ||
+        turn !== match.turn || args.generation !== task.generation) return denied("wrong_game");
+    if (typeof action !== "string" || !actions.has(action) || !validRequestId(request) || request === args.request_id ||
+        !parameters || typeof parameters !== "object" || Array.isArray(parameters) ||
+        Object.keys(parameters).some(k => ["request_id","lease","id","instance_id","turn","plan_id","step","decision",
+          "record_mode","guide","rule","request"].includes(k))) return denied("usage");
+    const payload: CliResult = { ...parameters, id, instance_id, turn };
+    const refused = this.blocked(g, action, payload);
+    if (refused) return refused;
+    const answer = ["respond", "close-city", "rates"].includes(action) && !!payload.dialog_id;
+    if (status.verification_required && !(answer && status.verification_required === "state"))
+      return denied("verification_required");
+    const gate = this.deps.gate;
+    const journal = gate.writeStatus(request);
+    if (journal.journal_error || (journal.recovery_required && !(answer && journal.unresolved.every(w =>
+      w.id === id && w.instance_id === instance_id && w.requires_response === true &&
+      (!w.dialog_id || w.dialog_id === payload.dialog_id))))) return denied("recovery_required");
+    if (status.status !== "active") {
+      // A dialog can already show the next turn while its checkpoint is pending.
+      // Only an answer to that live dialog may precede the checkpoint.
+      const last = journal.last_write;
+      if (!answer || !last?.requires_response || last.id !== id || last.instance_id !== instance_id ||
+          last.turn_after !== turn || (last.dialog_id && last.dialog_id !== payload.dialog_id))
+        return denied("recovery_required");
+      const dir = path.join(this.deps.gamesDir, match.id);
+      const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
+      if (lock.id !== id || lock.instance_id !== instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
+          s.id !== id || s.instance_id !== instance_id || s.game_pid !== match.game_pid ||
+          s.created !== task.created || s.title !== match.title || !matchesFormat(s, task.record_mode) ||
+          s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1)
+        return denied("wrong_game");
+    }
+    if (journal.requested_write || this.db.controls.includes(request) ||
+        this.db.tasks.some(t => t.registrations?.some(r => r.request_id === request))) return denied("duplicate_request");
+    const lease_revision = gate.view().revision;
+    const registrations = task.registrations ??= [];
+    if (registrations.some(r => r.generation === task.generation && !r.consumed && r.lease_revision === lease_revision))
+      return denied("registration_pending");
+    const action_digest = fingerprint("mcp", action, payload);
+    registrations.push({ generation: task.generation, request_id: request, action_digest, lease_revision, consumed: false });
+    return { ok: true, registered: true, action_request_id: request, action_digest };
+  }
+
+  /** Recheck expiration and stop after the gate has synchronized the DLL lease.
+   * The request is already reserved, so any refusal here remains non-replayable. */
+  dispatchAuthorization(scope: PlayerScope, name: string, args: CliResult): CliResult {
+    const g = this.current;
+    if (!g || g.scope !== scope || !scope.ownsLease() || this.blocked(g, name, args)) return denied("forbidden");
+    if (g.task.record_mode === "generic") return { ok: true };
+    const approved = g.task.registrations?.at(-1);
+    if (!approved?.consumed || approved.request_id !== args.request_id || g.task.pending?.command !== name ||
+        g.task.pending.request_id !== args.request_id || approved.generation !== g.task.generation ||
+        approved.lease_revision !== this.deps.gate.view().revision) return denied("forbidden");
+    return { ok: true, action_digest: approved.action_digest };
   }
 
   private budget(g: Grant) {
@@ -328,7 +418,18 @@ export class PlayerLifecycle {
         if (writes.has(name)) {
           const request_id = args.request_id;
           if (!validRequestId(request_id)) return denied("usage");
-          if (!this.deps.gate.writeStatus(request_id).requested_write) {
+          const prior = this.deps.gate.writeStatus(request_id).requested_write;
+          const registration = task.registrations?.find(r => r.request_id === request_id);
+          if (task.record_mode === "managed" && actions.has(name)) {
+            if (!registration || registration.generation !== task.generation ||
+                registration.lease_revision !== this.deps.gate.view().revision || !scope.ownsLease())
+              return { ...denied("registration_required"), request_id };
+            if (registration.action_digest !== fingerprint("mcp", name, args))
+              return { ...denied("registration_mismatch"), request_id };
+            if (registration.consumed || prior) return { ...denied("duplicate_request"), request_id };
+            registration.consumed = true;
+          } else if (registration) return { ...denied("registration_mismatch"), request_id };
+          if (!prior) {
             task.pending = { command: name, request_id };
             if ((name === "write_notes" || name === "write_strategy") && typeof args.text === "string") {
               task.pending.hash = digest(args.text.replace(/\r\n?/g, "\n"));
@@ -343,7 +444,7 @@ export class PlayerLifecycle {
       const match = memory.match;
       if (match && !task.memory.match) {
         const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
-        if (name !== "start_game" || !result.ok || !row.created || row.turn_records !== 1 || row.review_only ||
+        if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(row, task.record_mode) || row.review_only ||
             typeof row.title !== "string" || this.db.tasks.some(t => t.memory.match?.id === match.id))
           return denied("recovery_required");
         task.created = row.created;

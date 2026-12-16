@@ -10,6 +10,7 @@ import Census from "./Census.vue";
 import Run from "./Run.vue";
 
 const a = useAtlas();
+const gameOnly = computed(() => a.book?.index.turn_records === 2);
 const tabs: [Panel, string][] = [
   ["journal", "决策手记"],
   ["cities", "城市"],
@@ -21,7 +22,7 @@ const scroll = ref<HTMLElement>(),
 const activeGoal = computed(() => a.strategy.goals[0]);
 const excerpt = computed(
   () =>
-    a.strategy.plan ||
+    gameOnly.value ? "本局仅展示游戏现场与回合变化。" : a.strategy.plan ||
     (a.strategy.raw
       ? "未识别本回合做法，可查看策略原文。"
       : a.atLive && !a.history
@@ -127,7 +128,7 @@ function articleLabel() {
       :aria-pressed="tab === k"
       @click="a.selectPanel(k)"
     >
-      {{ label }}
+      {{ gameOnly && k === "journal" ? "游戏纪事" : label }}
     </button>
   </div>
   <div class="pages" ref="scroll">
@@ -207,7 +208,7 @@ function articleLabel() {
           }}<Icon name="chev" :size="14" />
         </button>
       </div>
-      <button class="audit" @click="a.selectPanel('checks')">
+      <button v-if="!gameOnly" class="audit" @click="a.selectPanel('checks')">
         <i :class="{ passed: checks.passed }"
           ><Icon :name="a.strategy.checks.length ? 'book' : 'scroll'" :size="15"
         /></i>
@@ -231,7 +232,7 @@ function articleLabel() {
             ><button @click="currentText">最新策略原文</button><span>·</span></template
           >
           <button @click="a.selectPanel('cities')">{{ a.demo ? "示例局面" : "可见局面" }}</button>
-          <template v-if="a.source.id"><span>·</span><button @click="documentPart('notes')">笔记</button></template>
+          <template v-if="a.source.id && !gameOnly"><span>·</span><button @click="documentPart('notes')">笔记</button></template>
         </div>
       </div>
     </template>

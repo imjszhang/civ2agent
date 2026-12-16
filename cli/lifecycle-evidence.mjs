@@ -6,8 +6,8 @@ export const digest = value => createHash('sha256').update(value).digest('hex');
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
 const writes = new Set([...actions,'start_game','resume_game','write_strategy','write_notes','close_game']);
 const popup = new Set(['respond','close-city']);
-const identifiers = ['id','request_id','session_id','instance_id','plan_id','latest_save','loaded','error','raw_error','effect','pending_action'];
-const flags = ('ok turn year player_view turn_records busy running connected inGame in_game recovery_required admitted dispatched ' +
+const identifiers = ['id','record_mode','request_id','session_id','instance_id','plan_id','latest_save','loaded','error','raw_error','effect','pending_action'];
+const flags = ('ok turn year player_view turn_records execution_records busy running connected inGame in_game recovery_required admitted dispatched ' +
   'verified record_seq game_pid active attached pause_verified saved exited restored unlocked status turn_limit action_turn_limit ' +
   'stopping turn_limit_reached turn_before turn_after turn_ended turn_advanced action_applied requires_response raw_ok acknowledgement ' +
   'steps_count step changed').split(' ');
@@ -34,6 +34,20 @@ function summary(name, value) {
 
 export function observeSegment({task, segment, stateDigest, event, archive, fail}) {
   const {mode,start,limit,runId} = segment;
+  const v2 = Boolean(task.recordMode);
+  const registrations = new Set();
+  let pending;
+  function registered({action_request_id:key, action, id:gid, instance_id:game, turn:expected}) {
+    if (!lease || !bound || released || closed || task.recordMode!=='managed' ||
+        game!==instance || gid!==id || pending || inflight || !key || registrations.has(key) ||
+        !actions.has(action) || !Number.isSafeInteger(expected) || expected<1 || expected>limit) {
+      fail('invalid_registration');
+      return false;
+    }
+    registrations.add(key);
+    pending={key,action,expected};
+    return true;
+  }
   const previous = task.segments.slice(0,-1);
   const switches = new Set();
   let id = task.id, pid = task.game_pid, instance = task.instance_id;
@@ -43,8 +57,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   let baseline, board, continuity, noteTurn, closed, released, idle, exitRead, exitStatus, stopping;
   const unique = (field, value) => !previous.some(s => s[field] === value);
   const ready = () => player && lease && bound && checked &&
-    (mode === 'new' || (resumed && active && context && dialog &&
-      (segment.protect || task.bootstrap || (notes && (!task.planTurn || strategy)))));
+    (mode === 'new' || (resumed && active && dialog &&
+      (v2 || (context && (segment.protect || task.bootstrap || (notes && (!task.planTurn || strategy)))))));
   const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,planTurn,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
   const sync = phase => archive({...progress(),phase});
@@ -58,6 +72,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   // qualify as proof of a successful operation.
   function onTool(name,phase,value) {
     const row = {name,phase};
+    if (v2 && ['write_notes','write_strategy','read_record','read_rule','read_guide'].includes(name))
+      fail('unexpected_private_tool');
     if (writes.has(name)) {
       if (phase==='started') {
         if (inflight) fail('overlapping_writes');
@@ -77,7 +93,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         (name === 'resume_game' && (mode !== 'paused' || bound))) fail('unexpected_game_switch');
     if ((actions.has(name) || name === 'write_strategy') && !ready() &&
         !(popup.has(name) && bound && (checked || mode === 'new'))) fail('write_before_verification');
-    if (name === 'close_game' && (!ready() || !board || noteTurn !== turn)) fail('close_without_evidence');
+    if (name === 'close_game' && (!ready() || !board || (!v2 && noteTurn !== turn))) fail('close_without_evidence');
     if (phase === 'started') return event(row);
     if (phase !== 'completed') return;
     if (typeof value?.ok !== 'boolean') {
@@ -89,7 +105,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     Object.assign(row,summary(name,value));
     if (name === 'server_info') {
-      player = row.ok && row.access === 'player' && row.player_view === 1 && row.turn_records === 1;
+      player = row.ok && row.access === 'player' && row.player_view === 1 && row.turn_records === 1 && (!v2 || (row.execution_records === 2 && row.record_mode===task.recordMode));
       if (!player) fail('invalid_player_scope');
     } else if (!player) fail('unverified_player_scope');
     if (name === 'claim' && row.ok) {
@@ -140,8 +156,18 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (name === 'dialog') row.clear = dialog = row.in_game && value.dialog === null &&
         value.city_window === null && value.tax_window === null;
     }
+    if (actions.has(name) && task.recordMode==='managed') {
+      // A rejected parameter substitution can echo the registered request ID
+      // without consuming it. Even an admitted, blocked attempt needs a new
+      // execution record, corroborated against the archive at the boundary.
+      if (!pending || pending.key!==row.request_id || pending.action!==name) fail('unregistered_action');
+      else if (row.admitted===false || value.record_error || typeof row.dispatched!=='boolean' ||
+          !Number.isSafeInteger(row.record_seq) || row.record_seq<=sequence ||
+          (row.turn_before!=null && row.turn_before!==pending.expected)) fail('unconfirmed_action');
+      else pending=undefined;
+    }
     if (actions.has(name) && row.dispatched) {
-      if (!popup.has(name) && (row.plan_id !== planId || !planId || !(row.step >= 1))) fail('decision_missing');
+      if (!v2 && !popup.has(name) && (row.plan_id !== planId || !planId || !(row.step >= 1))) fail('decision_missing');
       if (row.turn_after > limit || row.turn_after > turn+1 && turn > 0) fail('turn_out_of_range');
       if (row.action_applied && row.turn_before === start && row.turn_after === start &&
           !popup.has(name) && name!=='activate' && name!=='end-turn') changed = true;
@@ -221,11 +247,12 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   }
   function finish() {
     if (inflight) fail('missing_completion');
-    if (!ready() || !baseline || !board || noteTurn !== turn) fail('incomplete_evidence');
+    if (pending) fail('unmatched_registration');
+    if (!ready() || !baseline || !board || (!v2 && noteTurn !== turn)) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
     if (segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');
     return {...progress(),stopping:Boolean(stopping)};
   }
-  return {onSession,onTool,finish,progress};
+  return {onSession,onTool,finish,progress,registered};
 }

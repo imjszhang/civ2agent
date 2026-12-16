@@ -179,8 +179,14 @@ export function sessionTools(): McpToolDoc[] {
   return [
     toolDoc("server_info", "发现网关能力和版本。", false, {}, []),
     toolDoc("lifecycle_control", "仅管理端。status 查看任务；grant 给新任务或已绑定的指定局授予一段新的玩家权限；stop 停止推进；revoke 注销本段。除 status 外均需新的 request_id。", false, {
-      op: { type: "string", enum: ["status", "grant", "stop", "revoke"] },
+      op: { type: "string", enum: ["status", "grant", "stop", "revoke", "register"] },
       task_id: { type: "string", description: "可信客户端持久保存的任务编号" },
+      record_mode: { type: "string", enum: ["managed", "generic"], description: "授权 v2 游戏时选择，不传为 v1。续玩时须与原模式一致。" },
+      action: { type: "string", description: "register 时传入获准派发的游戏工具名" },
+      action_request_id: REQUEST_PROP,
+      parameters: { type: "object", description: "动作的玩家视角参数，不含凭据、操作编号、局号、实例和回合" },
+      instance_id: { type: "string" },
+      turn: { type: "integer" },
       id: { type: "string", description: "已绑定对局再次 grant 时必填，首次 grant 不传" },
       request_id: REQUEST_PROP,
       token_sha256: { type: "string", description: "grant 时仅传随机玩家令牌的 SHA-256 小写十六进制摘要" },
@@ -321,19 +327,19 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   };
 
   const docs = mcpTools(deps.playTools);
-  const documented = new Map((player ? playerTools(docs) : docs).map(tool => [tool.name, tool]));
+  const documented = new Map((player ? playerTools(docs, player.recordMode) : docs).map(tool => [tool.name, tool]));
   const on = (name: string, handler: (args: CliResult, extra: Extra) => Promise<CliResult>) => {
     const tool = documented.get(name);
     if (!tool) return;
     mcp.registerTool(name, {
       description: tool.description,
-      inputSchema: shapeFrom(tool.input_schema),
+      inputSchema: player?.recordMode ? z.strictObject(shapeFrom(tool.input_schema)) : shapeFrom(tool.input_schema),
     }, async (args: CliResult, extra: Extra) => asTool(player
       ? await player.call(name, args, forwarded => handler(forwarded, extra))
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, tools: [...documented.keys()], ...(player && { access: "player", player_view: 1 }) }));
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, turn_records: 1, execution_records: 2, ...(player?.recordMode && { record_mode: player.recordMode }), tools: [...documented.keys()], ...(player && { access: "player", player_view: 1 }) }));
   on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });
   on("get_context", async args => {
     const result = await library(deps, "get_context", { id: args.id });
@@ -435,6 +441,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
     const result = await mutate("start_game", args, async lease => {
       await notify(extra, "正在开局");
       const argv = startArgs(recordValue(args.spec), optText(args.title), optText(args.request), id);
+      if (player?.recordMode) argv.push("--record-mode", player.recordMode);
       if (args.guide) argv.push("--guide", text(args.guide));
       if (args.rule) argv.push("--rule", text(args.rule));
       return session(argv, SESSION_MS, lease, args.request_id);
@@ -468,8 +475,16 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       }
       const timeout = tool.kind === "act" ? actTimeoutMs(args) + CHECKPOINT_MS : 8000;
       const connect = tool.kind === "act" ? 10 : 2;
-      return mutate(tool.name, args, lease => runCli(deps.python, deps.ctl,
-        callArgs(tool.name, args, connect), timeout, sessionEnv(deps.gamesDir, lease, args, "mcp")));
+      return mutate(tool.name, args, lease => {
+        const actionEnv = sessionEnv(deps.gamesDir, lease, args, "mcp");
+        if (player?.recordMode) {
+          // The lease synchronization can yield. Recheck before launching the worker.
+          const auth = lifecycle?.dispatchAuthorization(player, tool.name, args);
+          if (!auth?.ok) return Promise.resolve({ ok: false, error: "forbidden", dispatched: false });
+          if (typeof auth.action_digest === "string") actionEnv.CIV2_ACTION_DIGEST = auth.action_digest;
+        }
+        return runCli(deps.python, deps.ctl, callArgs(tool.name, args, connect), timeout, actionEnv);
+      });
     });
   }
 

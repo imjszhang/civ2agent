@@ -395,3 +395,101 @@ test("foreign journal collisions are opaque while own receipts and idempotency s
   assert.equal((await write("player-notes", "memo")).error, "duplicate_request");
   assert.equal((await write("player-notes", "different")).error, "request_conflict");
 });
+
+for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes through the scoped MCP without private text", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ-v2-"));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const options = opts(dir);
+  const fake = `
+    const fs = require("node:fs"), path = require("node:path");
+    const args = process.argv.slice(2), root = process.env.CIV2AGENT_GAMES_DIR;
+    const out = v => console.log(JSON.stringify(v));
+    const session = ${JSON.stringify({...base,turn_records:2, created:"today", title:"test", record_mode:mode})};
+    const {id,instance_id}=session;
+    if(args[0]==="tools")out({ok:true,tools:[
+      {name:"state",kind:"observe",description:"state",input_schema:{}},
+      {name:"move",kind:"act",description:"move",input_schema:{properties:{unit:{type:"integer"},direction:{type:"string"}},required:["unit","direction"]}},
+      {name:"end-turn",kind:"act",description:"end",input_schema:{}}
+    ]});
+    else if(args[0]==="new"){
+      if(args[args.indexOf("--record-mode")+1]!==session.record_mode) throw Error("wrong mode");
+      const dir=path.join(root,id); fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir,"session.json"),JSON.stringify(session));
+      fs.writeFileSync(path.join(root,".active"),JSON.stringify({id,instance_id,dir}));
+      out({...session,ok:true});
+    }else if(args.includes("state"))
+      out({...session,ok:true,in_game:true,civ:{name:"test"},cities:[],units:[{index:7,id:345}],tiles:[],active_unit:7});
+    else if(args.includes("move")){
+      const inp=JSON.parse(args.at(-1));
+      fs.appendFileSync(path.join(root,"sent"),JSON.stringify({unit:inp.unit, digest:process.env.CIV2_ACTION_DIGEST})+"\\n");
+      out({...session,ok:true,turn_after:3,dispatched:true,record_seq:2});
+    }else out({ok:true});
+  `;
+  await writeFile(options.ctl, fake);
+  const host = await startDashboard(options);
+  t.after(()=>host.close());
+  const owner = await connect(host.url, admin);
+  const token = randomUUID();
+  const control=(op:string,args:CliResult={})=>owner.call("lifecycle_control",
+    {op,task_id:"task",request_id:randomUUID(),...args});
+  const grant=await control("grant",{token_sha256:createHash("sha256").update(token).digest("hex"),record_mode:mode});
+  assert.equal(grant.record_mode,mode);
+  const player=await connect(host.url,token);
+  try {
+    const info=await player.call("server_info");
+    assert.equal(info.execution_records,2);
+    assert.equal(info.record_mode,mode);
+    assert.equal((await owner.call("server_info")).execution_records,2);
+    const docs=await player.client.listTools();
+    for(const name of ["list_guides","read_guide","list_rules","read_rule","write_strategy","write_notes","read_record","lifecycle_control"])
+      assert.ok(!info.tools.includes(name));
+    const move=docs.tools.find(t=>t.name==="move")!;
+    assert.doesNotMatch(JSON.stringify(move.inputSchema),/plan_id|decision|step/);
+    const {lease}=await player.call("claim",{client:"segment"});
+    const start={request_id:"start",lease,title:"test",spec:{}};
+    assert.equal((await player.client.callTool({name:"start_game",arguments:{...start,guide:"test"}})).isError,true);
+    assert.equal((await player.call("start_game",start)).ok,true);
+    const {active_unit:unit}=await player.call("state");
+    assert.ok(typeof unit==="number" && unit !== 7);
+    const request_id="req";
+    const {generation}=grant;
+    const parameters={unit,direction:"N"};
+    const bind={id,instance_id,turn:base.turn};
+    const action={...bind,...parameters,lease,request_id};
+    const reg={...bind,generation,action:"move",action_request_id:request_id,parameters};
+    const sent=path.join(dir,"sent");
+    let digest;
+    if(mode==="managed"){
+      assert.equal((await player.call("move",action)).error,"registration_required");
+      for(const changed of [{generation:0},{instance_id:"wrong"},{turn:1},{id:"foreign"},{task_id:"wrong"},
+        {parameters:{...parameters,plan_id:"forbidden"}}])
+        assert.equal((await control("register",{...reg,...changed})).ok,false);
+      const ack=await control("register",reg);
+      assert.equal(ack.registered,true,JSON.stringify(ack));
+      assert.equal(ack.action_request_id,request_id);
+      digest=ack.action_digest;
+      assert.equal(digest,createHash("sha256").update(JSON.stringify(["mcp","move",
+        {direction:"N",id,instance_id,turn:3,unit}])).digest("hex"));
+      assert.equal((await control("register",reg)).error,"duplicate_request");
+      assert.equal((await control("register",{...reg,action_request_id:"other"})).error,"registration_pending");
+      assert.equal((await player.call("move",{...action,direction:"E"})).error,"registration_mismatch");
+      assert.equal((await player.call("end-turn",{...bind,lease,request_id})).error,"registration_mismatch");
+      await assert.rejects(readFile(sent));
+    } else assert.equal((await control("register",reg)).error,"forbidden");
+    const result=await player.call("move",action);
+    assert.equal(result.dispatched,true,JSON.stringify(result));
+    assert.equal((await player.call("move",action)).error,"duplicate_request");
+    assert.equal((await readFile(sent,"utf8")).trim(),JSON.stringify({unit:7,digest}));
+    if(mode==="managed"){
+      const status=await control("status",{action_request_id:request_id});
+      assert.equal(status.action_digest,digest);
+      assert.equal(status.consumed,true);
+    }
+    assert.equal((await control("revoke",{generation,id})).granted,false);
+    assert.equal((await control("grant",{id,token_sha256:"a".repeat(64)})).error,"wrong_record_mode");
+    assert.equal((await control("grant",{id,record_mode:mode==="managed"?"generic":"managed",token_sha256:"c".repeat(64)})).error,"wrong_record_mode");
+  } finally {
+    await owner.client.close();
+    await player.client.close();
+  }
+});

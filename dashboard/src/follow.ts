@@ -45,6 +45,7 @@ export async function readActive(gamesDir: string): Promise<{ id: string; dir: s
 }
 
 export async function readSession(dir: string, lock: { id: string; since: string; instance_id?: string }): Promise<SessionView> {
+  let executionOnly = false, record_mode: "managed" | "generic" | undefined;
   let title = lock.id, status = "", instance_id: string | undefined, game_pid: number | undefined;
   try {
     const value = JSON.parse(await readFile(path.join(dir, "session.json"), "utf8")) as Record<string, unknown>;
@@ -52,10 +53,12 @@ export async function readSession(dir: string, lock: { id: string; since: string
       instance_id = lock.instance_id;
       if (typeof value.game_pid === "number" && Number.isSafeInteger(value.game_pid) && value.game_pid > 0) game_pid = value.game_pid;
     }
+    executionOnly = value.turn_records === 2;
+    if (value.record_mode === "managed" || value.record_mode === "generic") record_mode = value.record_mode;
     if (typeof value.title === "string") title = value.title;
     if (typeof value.status === "string") status = value.status;
   } catch { /* The lock is enough to show the directory. */ }
-  return { id: lock.id, dir, since: lock.since, title, status, instance_id, game_pid };
+  return { ...(executionOnly && { turn_records: 2, record_mode }), id: lock.id, dir, since: lock.since, title, status, instance_id, game_pid };
 }
 
 /** The events file of the run directory most recently written. */

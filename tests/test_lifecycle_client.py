@@ -77,6 +77,17 @@ class TestLifecycleClient(unittest.TestCase):
         self.assertEqual(probe(), dict(role="admin", protocol=6, turn_records=1, tools=len(names),
                                        active=False, held=False, busy=False))
         self.assertEqual(calls, ["server_info", "read_guide", "read_rule", "read_game", "game_status"])
+        calls.clear()
+        with patch.object(client, "_admin", return_value=nullcontext(rpc)):
+            with self.assertRaisesRegex(ValueError, "missing execution"):
+                client.preflight("http://pc", "admin", dict(record_mode="generic"))
+            replies["server_info"]["execution_records"] = 2
+            for mode in ("generic", "managed"):
+                self.assertEqual(client.preflight("http://pc", "admin", dict(record_mode=mode))["execution_records"], 2)
+            with self.assertRaisesRegex(ValueError, "unexpected host strategy"):
+                client.preflight("http://pc", "admin", dict(record_mode="managed", rule="secret"))
+            self.assertNotIn("read_rule", calls)
+            self.assertNotIn("read_guide", calls)
         replies["read_game"].update(holder="another", source="page")
         replies["game_status"] = dict(ok=True, session=dict(id="unrelated"))
         self.assertTrue(probe()["held"])

@@ -935,3 +935,20 @@ else:
   await expect(drawer).toContainText("核验通过，已恢复后台操作");
   await expect(btn(page, "结束回合")).toBeEnabled();
 });
+
+test("v2 live observation shows game facts and ignores stale private strategy files", async ({ page }) => {
+  const folder = await fixture(true);
+  const file = path.join(folder, "session.json");
+  const session = JSON.parse(await readFile(file, "utf8"));
+  delete session.rule;
+  await writeFile(file, JSON.stringify({ ...session, turn_records: 2, lifecycle: 1, record_mode: "managed" }));
+  await page.goto(dash.url);
+  await expect(page.locator(".identity")).toContainText("测试文明");
+  await expect(btn(page, "游戏纪事")).toBeVisible();
+  await expect(page.locator(".story")).toContainText("游戏现场与回合变化");
+  await expect(btn(page, "法则")).toHaveCount(0);
+  await expect(btn(page, "笔记")).toHaveCount(0);
+  await expect(page.locator(".audit")).toHaveCount(0);
+  await expect(page.locator(".provenance")).not.toContainText("策略原文");
+  await expect(page.locator("body")).not.toContainText("第一条法则");
+});

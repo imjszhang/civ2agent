@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from civ2lib.config import games_dir
+from civ2lib import record_check
 from civ2lib.pipe import fail
 
 class SessionError(Exception):
@@ -64,7 +65,11 @@ def session_dir(text):
 
 
 def load(path):
-    return json.loads((path / "session.json").read_text(encoding="utf-8"))
+    session = json.loads((path / "session.json").read_text(encoding="utf-8"))
+    version = record_check.version(session)
+    if version != 2 and (path / record_check.EXECUTIONS).exists():
+        raise ValueError("execution history on unversioned or v1 game")
+    return session
 
 
 def save(path, session):

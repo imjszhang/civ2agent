@@ -380,12 +380,22 @@ npm start
 | --- | --- |
 | `status` | 查询 `absent`、`new`、`active`、`paused`、`ended` 或 `recovery_required`，以及可用的局号、进程、回合、最新档名、`generation` 和 `grant_request_id`。待核对请求另有 `pending_request_id` 和 `pending_command`。分别检查本任务授权 `granted`、网关持有人 `held`、本任务是否持权 `held_by_task`、执行中 `busy` 和待恢复 `recovery_required`。`verification_required` 提示接手时仍需读取的工具。`plan_authorized` 仅表示授权层允许提交新计划，每次写入仍须核对 DLL 租约和现场。 |
 | `grant` | 首次新建省略 `id`，再次授权已绑定的任务必须传该局 `id`。可信端生成一次性高熵玩家令牌，只提交其小写十六进制 SHA-256 摘要 `token_sha256`。`ttl_seconds` 为 1–86400 秒，默认 2700。校验成功后返回递增的 `generation`。仅对已在运行的同局可传 `protect=true`，限制为核对、记录笔记和安全暂停，禁止游戏动作及新策略。 |
+| `register` | 仅 v2 受管局的管理端。登记下一条请求并返回 `action_request_id`、`action_digest` 和 `registered`。不调用游戏，不代替玩家租约。 |
 | `stop` | 停止接收新的计划和推进动作。`rotate=true` 请求移交运行中的游戏，默认请求暂停。已派发的动作仍须等回执。当前持有人可以记录笔记、处理匹配窗口并收尾。 |
 | `revoke` | 撤销当前任务的本段凭据，忙碌时返回 `busy`。正常交接应先由玩家交回操作权并核对归档回执。撤销不会自动存盘或退出游戏。 |
 
 全网关同一时刻只签发一段有效授权。分段授权占用期间，以及受管活动局或未决归属仍需保护时，静态玩家凭据无法介入。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通计划和行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
 
-#### 交接与暂停的核对顺序
+#### 独立执行记录 v2
+
+- `server_info.turn_records=1` 保留 v1 能力标记。另查 `execution_records=2`。首次 `grant` 可显式指定 `record_mode` 为 `managed` 或 `generic`。省略仍为 v1。后续授权保持同一模式，玩家用 `server_info.record_mode` 复核。玩家不能选模式、变更登记或自行把受管局转为通用局。
+- 两种 v2 模式都无需主机攻略库。开局只提供游戏参数、标题和授权所需字段。策略、法则、计划、步骤、理由和笔记保留在玩家端，主机不接收 v1 策略字段。游戏动作仍由玩家直接调用 MCP。通用模式无需登记，受管模式执行下面的单次登记。
+- 玩家端先将本次意图与依据持久化。可信端用 `lifecycle_control` 的 `register` 传任务、授权代次 `generation`、局号、实例、回合、动作名 `action`、本次动作的 `action_request_id` 和 `parameters`。参数只含玩家可见的动作参数，如 `unit`、`dialog_id`，不含身份、请求编号、回合或租约。管理调用有自己独立的 `request_id`。网关对 `["mcp",动作名,{...parameters,id,instance_id,turn}]` 逐层按键排序、按紧凑 JSON 的 UTF-8 字节计算 SHA-256。
+- 核实回执并落盘后，玩家在同一授权和租约下调用对应游戏工具，使用登记的动作编号作为 `request_id`，逐项原样提供参数。连续弹窗的每一页、补确认都要独立登记。未登记、错号、参数变化、过期引用或旧租约不能派发。回包不明时先用 `status(action_request_id)` 核对登记、用 `read_game(request_id)` 核对实际写入。登记被消费不等于动作已经生效。禁止换号盲重试。
+- 主机对局以 `session.turn_records=2` 和 `session.record_mode` 标记，在 `executions/TNNNN.jsonl` 和 `executions/head.json` 维护执行记录。记录类型为 `intent`、`result`、`arrival`、`resolution`。受管意图保留 `action_digest`。原生存档和原始日志仍仅供可信端归档。历史和 v1 对局保留原格式，未知版本拒绝加载。
+- 下面的现场核对、领取和交还租约、暂停重载、存档核实仍适用。v2 不执行其中的主机笔记、策略与攻略读写。受管模式从本地核实前一段记忆、决策链头、原请求编号、参数摘要与执行回执。任何一端缺失或未决都不能确认交接或继续推进。
+
+#### 交接与暂停的核对顺序（v1）
 
 1. 每段核对 `server_info`，用本段唯一的 `client` 领取新租约。新局只执行一次 `start_game`。原地接手用 `recover_game` 核对同一实例、进程和回合。暂停后只用 `resume_game(id=原局号)`，核对 `attached=false`、`loaded=latest_save`、新实例、`pause_verified=true` 和 `record_seq`。
 2. 持有新租约后读取不带 `only` 的完整 `state`。接手还要核对 `game_status`、`dialog`、`get_context(compact=true)` 和未截断的 `read_record`，比对交接标记、笔记及已有策略。原地交接核对完整局面。重载时单独记录临时 `notice` 的差异，逐项核对城市、单位、`home` 和 `active_unit` 的对应关系。`move_unit` 是每移动一步的点数，直接比较数值。

@@ -287,7 +287,10 @@ test("the MCP catalog documents every registered tool and hides the session comm
   const lifecycle = tools.find(tool => tool.name === "lifecycle_control")!;
   assert.equal(lifecycle.lease, false);
   assert.deepEqual(lifecycle.input_schema.required, ["op", "task_id"]);
-  assert.deepEqual(lifecycle.input_schema.properties.op.enum, ["status", "grant", "stop", "revoke"]);
+  assert.deepEqual(lifecycle.input_schema.properties.op.enum, ["status", "grant", "stop", "revoke", "register"]);
+  assert.deepEqual(lifecycle.input_schema.properties.record_mode.enum, ["managed", "generic"]);
+  assert.equal(lifecycle.input_schema.properties.action_request_id.type, "string");
+  assert.equal(lifecycle.input_schema.properties.parameters.type, "object");
   assert.equal(lifecycle.input_schema.properties.token_sha256.type, "string");
   assert.equal(lifecycle.input_schema.properties.token, undefined);
   assert.equal(lifecycle.input_schema.properties.lease, undefined);

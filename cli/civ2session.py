@@ -36,7 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from civ2lib.board import complete_snapshot, continuation_state, without_lease
-from civ2lib import turn_records
+from civ2lib import record_check, turn_records
 from civ2lib.config import active_session, games_dir
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
 from civ2lib.desktop import writer_guard
@@ -63,8 +63,13 @@ from civ2lib.store import (
 def cmd_new(args):
     if args.spec is None and not args.request:
         raise SessionError("usage", "new 需要 --spec 或 --request")
-    guide = chosen_guide(args.guide)
-    rule = chosen_rule(args.rule)
+    mode = args.record_mode
+    if mode:
+        if any(arg is not None for arg in (args.guide, args.rule, args.request)):
+            raise SessionError("usage", "v2 对局只接受游戏配置，私人资料由玩家保存")
+    else:
+        guide = chosen_guide(args.guide)
+        rule = chosen_rule(args.rule)
     spec = read_spec(args.spec) if args.spec is not None else None
     if spec is not None:
         check_spec(spec)
@@ -76,17 +81,24 @@ def cmd_new(args):
     path = games_dir() / sid
     path.mkdir(parents=True, exist_ok=False)
     (path / "saves").mkdir()
-    (path / "agent").mkdir()
-    (path / "agent" / "notes.md").write_text(NOTES_SEED, encoding="utf-8")
     session = {"id": sid, "title": title, "created": now(), "updated": now(), "status": "setup",
-               "request": args.request, "spec": spec, "setup": [], "identity": None, "prefix": None,
+               "spec": spec, "setup": [], "identity": None, "prefix": None,
                "redirected": False, "saves": [], "turn": None, "year": None, "latest_save": None,
-               "segments": 0, "exe_hash": None, "guide": guide, "rule": rule, "turn_records": 1, "lifecycle": 1}
+               "segments": 0, "exe_hash": None, "lifecycle": 1}
+    if mode:
+        session.update(turn_records=2, record_mode=mode)
+        (path / record_check.EXECUTIONS).mkdir()
+        write_json(path / record_check.EXECUTION_HEAD, {"seq": 0, "hash": ""})
+    else:
+        session.update(turn_records=1, request=args.request, guide=guide, rule=rule)
+        (path / "agent").mkdir()
+        (path / "agent" / "notes.md").write_text(NOTES_SEED, encoding="utf-8")
     save(path, session)
-    write_brief(path, session)
-    place_guide(path / "agent", session)
-    if rule:
-        shutil.copy2(rule_record(rule)["path"], path / "agent" / "rule.md")
+    if not mode:
+        write_brief(path, session)
+        place_guide(path / "agent", session)
+        if rule:
+            shutil.copy2(rule_record(rule)["path"], path / "agent" / "rule.md")
     if spec is None:
         return {"ok": True, "dir": str(path), "id": sid, "status": "setup",
                 "next": f"按用户的要求写 {path / 'spec.json'}，再运行 civ2session.py setup {path}"}
@@ -176,7 +188,8 @@ def setup(path):
     with report_active_on_error(path, session):
         session.update(spec=spec, status="starting", updated=now())
         save(path, session)
-        write_brief(path, session)
+        if session.get("turn_records") != 2:
+            write_brief(path, session)
         try:
             if not own:
                 ensure_menu()
@@ -205,7 +218,7 @@ def setup(path):
                   "setup": steps, "backup": files, "instance_id": session["instance_id"], "game_pid": session["game_pid"]}
         if waiting:
             result["dialog"] = waiting
-            if session.get("turn_records") == 1:
+            if session.get("turn_records") in (1, 2):
                 state = transact({"op": "snapshot", "tiles": False})
                 bind_process(session, state)
                 check_same_game(session, state)
@@ -241,12 +254,14 @@ def load_latest(path):
 
 
 def cmd_resume(args):
+    path = session_dir(args.dir)
+    session = load(path)
+    if session.get("turn_records") == 2 and (args.guide or args.rule):
+        raise SessionError("usage", "v2 续玩不接收攻略和法则")
     if args.guide:
         chosen_guide(args.guide)
     if args.rule:
         chosen_rule(args.rule)
-    path = session_dir(args.dir)
-    session = load(path)
     if session.get("review_only"):
         raise SessionError("illegal", "复盘包无法续玩")
     if session["status"] in ("setup", "starting", "failed"):
@@ -270,7 +285,7 @@ def cmd_resume(args):
             raise SessionError("illegal", "仍有活动锁，先核实并收尾，不能直接重载")
         bind_process(session, status)
     else:
-        if session.get("turn_records") == 1 and session["status"] != "paused":
+        if session.get("turn_records") in (1, 2) and session["status"] != "paused":
             raise SessionError("illegal", "活动局缺少对应的锁，不能回退到存档")
         expected_board = paused_board(path, session)
         if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
@@ -310,7 +325,7 @@ def cmd_resume(args):
         check_same_game(session, state)
         if loaded and session.get("turn") is not None and session["turn"] != turn:
             raise SessionError("wrong_game", "重载回合与存档不符")
-        if session.get("turn_records") == 1:
+        if session.get("turn_records") in (1, 2):
             head, _, pending = turn_records.position(path, session, turn)
             if pending:
                 raise SessionError("record_error", "操作未核实，禁止重新接手", pending_records=len(pending))
@@ -331,7 +346,7 @@ def cmd_resume(args):
         result = {"ok": True, "dir": str(path), "id": session["id"], "turn": turn, "year": state.get("year"),
                   "game_pid": session["game_pid"], "instance_id": session["instance_id"],
                   "player_view": state.get("player_view"), "attached": attached, "loaded": (loaded or {}).get("file"), "backup": files, "dialog": state.get("dialog")}
-        if session.get("turn_records") == 1:
+        if session.get("turn_records") in (1, 2):
             result["record_seq"] = head["seq"]
         if expected_board is not None:
             result.update(pause_verified=True, latest_save=session["latest_save"])
@@ -350,7 +365,7 @@ def cmd_checkpoint(args):
     path, session = require_active(args.expected_id, args.expected_instance)
     if session.get("game_pid"):
         os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
-    if session.get("turn_records") == 1:
+    if session.get("turn_records") in (1, 2):
         with turn_records.reserve(path, session) as current:
             return dict(checkpoint(path, current, expected_turn=args.expected_turn), dir=str(path))
     return dict(checkpoint(path, session, expected_turn=args.expected_turn), dir=str(path))
@@ -424,7 +439,7 @@ def close_locked(args, path, active, session, result):
             guard()
             if session["status"] != "active":
                 raise SessionError("wrong_game", "进度尚未确认，保留现场")
-            if session.get("turn_records") == 1:
+            if session.get("turn_records") in (1, 2):
                 _, _, pending = turn_records.position(path, session, state["turn"])
                 if pending:
                     raise SessionError("record_error", "操作未核实，保留现场", pending_records=len(pending))
@@ -439,7 +454,7 @@ def close_locked(args, path, active, session, result):
             if not receipt.get("verified"):
                 raise SessionError("game_fault", "尚未确认暂停存盘")
             result.update(checkpoint=receipt, saved=True, latest_save=receipt["latest_save"], turn=receipt["turn"])
-            if session.get("turn_records") == 1:
+            if session.get("turn_records") in (1, 2):
                 paused_board(path, session)
                 result.update(pause_verified=True, record_seq=session["pause"]["seq"])
         if args.keep_running:
@@ -467,7 +482,7 @@ def close_locked(args, path, active, session, result):
     exited_guard()
     result["exited"] = True
     completed = session["status"] == "paused" and session.get("restored_instance") == active["instance_id"]
-    if (session["status"] == "closing" or completed) and session.get("turn_records") == 1:
+    if (session["status"] == "closing" or completed) and session.get("turn_records") in (1, 2):
         try:
             paused_board(path, session)
             result.update(saved=True, pause_verified=True, record_seq=session["pause"]["seq"])
@@ -541,7 +556,7 @@ def cmd_close(args):
                   turn=session.get("turn"), dir=str(path), saved=False, exited=False, restored=False,
                   unlocked=False, latest_save=None)
     try:
-        if session.get("turn_records") == 1:
+        if session.get("turn_records") in (1, 2):
             with turn_records.reserve(path, session, closing=True) as current:
                 return close_locked(args, path, active, current, result)
         return close_locked(args, path, active, session, result)
@@ -585,6 +600,8 @@ def cmd_list(args):
         games.append({"review_only": bool(s.get("review_only")), "id": s.get("id"), "title": s.get("title"), "status": s.get("status"), "turn": s.get("turn"),
                       "year": s.get("year"), "civ": (s.get("identity") or {}).get("civ"), "dir": str(folder),
                       "active": bool(active and Path(active["dir"]).resolve() == folder.resolve())})
+        if s.get("turn_records") == 2:
+            games[-1].update(turn_records=2, record_mode=s["record_mode"])
     return {"ok": True, "games": games}
 
 
@@ -593,6 +610,8 @@ def cmd_context(args):
     brief, and context.md with where the game stands and this stretch's goal."""
     path = session_dir(args.dir)
     session = load(path)
+    if session.get("turn_records") == 2:
+        return dict(ok=True, **{k: session.get(k) for k in ("id", "status", "turn", "year", "latest_save")})
     lock = active_session()
     status = None
     if lock and Path(lock["dir"]).resolve() == path and started(session) and session["status"] != "ended":
@@ -650,6 +669,8 @@ def cmd_record_run(args):
     if not isinstance(record, dict):
         raise SessionError("usage", "record-run 的参数必须是 JSON 对象")
     session = load(path)
+    if session.get("turn_records") == 2:
+        raise SessionError("usage", "v2 对局的运行笔记由玩家保存")
     record.setdefault("time", now())
     append_jsonl(path / "runs.jsonl", record)
     session["segments"] = session.get("segments", 0) + 1
@@ -680,6 +701,8 @@ def cmd_rule(args):
             raise SessionError("usage", "没有正在进行的局")
         path = Path(active["dir"])
     session = load(path)
+    if session.get("turn_records") == 2:
+        raise SessionError("usage", "v2 对局的策略法则由玩家保存")
     if args.use:
         return use_rule(path, session, args.use)
     if args.file or args.text == "-":
@@ -721,6 +744,7 @@ def build_parser():
     sub.required = True
     p = sub.add_parser("new", help="建一局：目录、要求和开局设置；给了 spec 就启动游戏并开局")
     p.add_argument("--spec", help="开局设置：JSON 文件、JSON 文字或 -（stdin）")
+    p.add_argument("--record-mode", choices=record_check.MODES, help="只保存游戏执行流水的 v2 新局，省略沿用 v1")
     p.add_argument("--request", help="用户的原话，记进 brief.md")
     p.add_argument("--title", help="这局的名字")
     p.add_argument("--id", help="目录名里的英文标识，如 romans-king")

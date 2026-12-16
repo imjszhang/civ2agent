@@ -133,6 +133,8 @@ export type DialogBrief = {
 };
 
 export type SessionView = {
+  turn_records?: number;
+  record_mode?: "managed" | "generic";
   instance_id?: string;
   game_pid?: number;
   id: string;

@@ -79,8 +79,8 @@ export function createClient({url, credential, root, hostId}) {
   return Object.freeze({
     control: payload => invoke('control', payload),
     sync: payload => invoke('sync', payload),
-    verifyLocal: ({id, title, created, instance_id, turn, sequence, hash, latest_save, version}) =>
-      invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version}),
-    preflight: ({guide, rule} = {}) => invoke('preflight', {guide, rule}),
+    verifyLocal: ({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode}) =>
+      invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version, record_mode:recordMode}),
+    preflight: ({guide, rule, record_mode} = {}) => invoke('preflight', {guide, rule, record_mode}),
   });
 }

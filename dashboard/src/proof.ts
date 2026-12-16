@@ -41,6 +41,7 @@ export function corroborate(root: string, item: Pending, live: CliResult) {
         (item.instance_id && item.instance_id !== instance_id) ||
         (item.command !== "start_game" && item.id !== id)) return;
     if (item.command === "write_notes" || item.command === "write_strategy") {
+      if (session.turn_records === 2) return;
       const text = readFileSync(join(dir, "agent", item.command.slice(6) + ".md"), "utf8");
       if (fingerprint(item.source, item.command, { id, instance_id, text }) === item.digest) return { id, instance_id };
       if (item.command === "write_strategy" && item.turn === live.turn && item.turn === session.turn &&

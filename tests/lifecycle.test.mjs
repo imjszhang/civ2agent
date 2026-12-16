@@ -13,6 +13,17 @@ function simulated(t) {
   let current, segmentCount = 0, archiveNumber = 0;
   const config = {dir,name:'A',op:'new',target:6,budget:2,changeAt:3,
     stateDigest:({turn,city})=>digest(JSON.stringify({turn,city})),
+    verifyPrivate(task) {
+      assert.equal(task.recordMode,'managed');
+      assert.ok(task.id && task.instance_id && task.version);
+      assert.equal(task.hash,task.sequence?digest(String(task.sequence)):'');
+      const last=task.segments.at(-1);
+      assert.equal(last.id,task.id);
+      assert.equal(last.instance_id,task.instance_id);
+      assert.equal(last.turn,task.turn);
+      assert.equal(last.sequence,task.sequence);
+      assert.equal(last.privateHead.hash,digest(last.runId));
+    },
     async control(args) {
       const {task_id,op} = args;
       calls.push(op);
@@ -24,11 +35,17 @@ function simulated(t) {
         tasks.set(task_id,r);
         assert(!tokens.has(args.token_sha256));
         tokens.add(args.token_sha256);
+        r.record_mode = args.record_mode;
         r.granted = true;
         r.grant_request_id = args.request_id;
         if (r.status==='absent') r.status='new';
         r.generation++;
         r.stopping = false;
+      }
+      if (op==='register') {
+        const {id,instance_id,turn,action,action_request_id} = args;
+        const action_digest = digest(JSON.stringify(['mcp',action,{id,instance_id,turn}]));
+        return {...r,registered:true,action_request_id,action_digest};
       }
       if (op==='stop' || op==='revoke') assert.equal(args.generation,r.generation);
       if (op==='stop') { r.stopping = true; r.rotating = args.rotate===true; }
@@ -45,7 +62,7 @@ function simulated(t) {
         pause_state_sha256:config.stateDigest(r),
         pause:r.status==='paused' ? {save:r.latest_save,turn:r.turn,instance_id:r.instance_id,
           seq:r.seq,hash:r.seq?digest(String(r.seq)):''} : null,
-        decisions:{format:'v1',seq:r.seq,hash:r.seq?digest(String(r.seq)):'',pending:0}};
+        record_mode:r.record_mode,decisions:{format:r.record_mode?'v2':'v1',seq:r.seq,hash:r.seq?digest(String(r.seq)):'',pending:0}};
     },
     async execute(input) {
       const {token,task,segment:s,onSession,onTool} = input;
@@ -60,7 +77,7 @@ function simulated(t) {
         onTool(name,'completed',{ok:true,...fields});
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,turn_records:1});
+      await emit('server_info',{access:'player',player_view:1,turn_records:1,execution_records:2,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});
@@ -83,13 +100,14 @@ function simulated(t) {
         dialog:null,state:{game_pid:r.game_pid,player_view:1}});
       if (s.mode!=='new') {
         await emit('game_status',{active:true,game:{running:true,in_game:true},session:{...identity(),status:'active'}});
-        await emit('get_context',{compact:true,...identity(),status:'active',notes:r.marker});
-        await emit('read_record',{notes:r.marker,truncated:false});
+        if(!s.recordMode) await emit('get_context',{compact:true,...identity(),status:'active',notes:r.marker});
+        if(!s.recordMode) await emit('read_record',{notes:r.marker,truncated:false});
         if (task.planTurn) await emit('read_record',{strategy:'plan'+task.planTurn,truncated:false});
         await emit('dialog',{in_game:true,dialog:null,city_window:null,tax_window:null});
       }
       await state();
       const plan = async () => {
+        if (s.recordMode) return;
         const id = rid();
         await emit('write_strategy',{request_id:id,plan_id:id,turn:r.turn,record_seq:++r.seq,steps_count:1});
         return id;
@@ -97,8 +115,11 @@ function simulated(t) {
       while (r.turn<s.limit && !r.stopping) {
         const plan_id = await plan();
         if (r.stopping) break;
+        const request_id=rid();
+        if(input.register && !config.skipRegister)
+          await input.register({...identity(),action:'end-turn',parameters:{},action_request_id:request_id});
         r.turn++;
-        await emit('end-turn',{plan_id,step:1,turn_before:r.turn-1,turn_after:r.turn,request_id:rid(),
+        await emit('end-turn',{plan_id,step:1,turn_before:r.turn-1,turn_after:r.turn,request_id,
           dispatched:true,turn_advanced:true,record_seq:++r.seq,checkpoint:save()});
         await state();
         if (config.afterTurn) await config.afterTurn(input);
@@ -112,7 +133,8 @@ function simulated(t) {
       }
       if (r.stopping) await emit('read_game',{stopping:true,rotating:r.rotating});
       r.marker = s.marker;
-      await emit('write_notes',{request_id:rid()});
+      if(!s.recordMode) await emit('write_notes',{request_id:rid()});
+      if(s.recordMode==='managed' && !config.skipHead) s.privateHead={seq:i,hash:digest(s.runId)};
       const close = r.stopping ? !r.rotating : s.finish!=='handoff';
       const idle = {running:!close,connected:!close,inGame:!close,busy:false,holder:null,source:null,recovery_required:false};
       if (close) {
@@ -439,4 +461,145 @@ test('only a restored, archive-confirmed outcome can end a task',async t=>{
   assert.equal(ended.segments[0].status,'unverified');
   await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
   assert.equal(calls.filter(op=>op==='grant').length,1);
+});
+
+
+test('v2 rotations and reloads require no host plans, but cannot downgrade the grant',async t=>{
+  const {config,calls}=simulated(t);
+  Object.assign(config,{recordMode:'managed',changeAt:undefined,target:3,budget:1});
+  const a=await runTask(config);
+  assert.equal(a.status,'paused',a.reason);
+  assert.equal(a.segments.length,2);
+  assert.equal(calls.filter(op=>op==='register').length,2);
+  await assert.rejects(runTask({...config,op:'resume',recordMode:'generic'}),/different_record_mode/);
+  const again=await runTask({...config,op:'resume',target:4});
+  assert.equal(again.turn,4,again.reason);
+  const b=await runTask({...config,name:'B',recordMode:'generic',target:2});
+  assert.equal(b.status,'paused',b.reason);
+  assert.equal(calls.filter(op=>op==='register').length,3);
+});
+
+test('v2 rejects missing authorizations, private tails and changed digest receipts',async t=>{
+  for(const fault of ['skipRegister','skipHead','mismatch']){
+    const {config}=simulated(t);
+    const control=config.control;
+    const result=await runTask({...Object.assign(config,{[fault]:true}),recordMode:'managed',changeAt:undefined,
+      target:2,control:async args=>{
+        const receipt=await control(args);
+        if(fault==='mismatch' && args.op==='register') receipt.action_digest=digest('wrong');
+        return receipt;
+      }});
+    assert.equal(result.status,'recovery_required',fault);
+    assert.equal(result.reason,({skipRegister:'unregistered_action',skipHead:'missing_private_head',
+      mismatch:'registration_failed'})[fault]);
+  }
+});
+
+test('managed action registrations need a matching, newly recorded host result, including refusals',async t=>{
+  const cases=[
+    [undefined,'unmatched_registration'],
+    [{admitted:false,error:'registration_mismatch'},'unconfirmed_action'],
+    [{record_seq:1},'unconfirmed_action'],
+    [{record_seq:2,record_error:'result_unverified'},'unconfirmed_action'],
+    [{record_seq:2,request_id:'wrong'},'unregistered_action'],
+    [{record_seq:2,turn_before:1},'unconfirmed_action'],
+    [{record_seq:2},'target']
+  ];
+  for(const [fields,reason] of cases) {
+    const {config,tasks}=simulated(t);
+    config.afterTurn=async ({task,register,onTool})=>{
+      const r=tasks.get(task.task_id);
+      const {id,instance_id,turn}=r;
+      await register({id,instance_id,turn,action:'respond',action_request_id:'window',parameters:{}});
+      if(!fields)return;
+      onTool('respond','started');
+      if(fields.record_seq===2)r.seq++;
+      onTool('respond','completed',{ok:false,turn_before:turn,dispatched:false,request_id:'window',...fields});
+    };
+    const result=await runTask({...config,recordMode:'managed',target:2,changeAt:undefined});
+    assert.equal(result.reason,reason);
+    assert.equal(result.status,reason==='target'?'paused':'recovery_required');
+    assert.equal(tasks.get(result.task_id).granted,false);
+  }
+});
+
+test('managed acceptance waits for private verification after sync and before the next grant',async t=>{
+  const {config,calls,tasks}=simulated(t);
+  Object.assign(config,{recordMode:'managed',changeAt:undefined,target:3,budget:1});
+  await assert.rejects(runTask({...config,verifyPrivate:undefined}),/missing_private_verifier/);
+  assert.equal(calls.length,0);
+  const checked=[];
+  const verifyPrivate=async task=>{
+    await new Promise(resolve=>setImmediate(resolve));
+    config.verifyPrivate(task);
+    assert.equal(tasks.get(task.task_id).granted,false);
+    checked.push([task.status,task.segments.at(-1).status,task.turn,task.version]);
+    task.status='forged';
+    throw Error('private diagnostic');
+  };
+  const failed=await runTask({...config,verifyPrivate});
+  assert.equal(failed.status,'recovery_required');
+  assert.equal(failed.reason,'private_verification_failed');
+  assert.equal(failed.segments[0].status,'unverified');
+  assert.deepEqual(checked,[['active','running',2,failed.segments[0].archive.version]]);
+  assert.equal(calls.filter(c=>c==='grant').length,1);
+  await assert.rejects(runTask({...config,op:'reconcile',verifyPrivate}),/private_verification_failed/);
+  assert.deepEqual(checked[1].slice(0,3),['active','unverified',2]);
+  const folder=join(config.dir,'A');
+  assert.equal(JSON.parse(readFileSync(join(folder,'task.json'))).status,'recovery_required');
+  const report=JSON.parse(readFileSync(join(folder,'recovery.jsonl')));
+  assert.equal(report.ok,false);
+  assert.equal(report.error,'private_verification_failed');
+  assert.doesNotMatch(JSON.stringify([failed,report]),/private diagnostic/);
+  const recovered=await runTask({...config,op:'reconcile'});
+  assert.equal(recovered.status,'active');
+  assert.equal(recovered.segments[0].status,'unverified');
+  await assert.rejects(runTask({...config,op:'resume',verifyPrivate:()=>false}),/private_verification_failed/);
+  assert.equal(JSON.parse(readFileSync(join(folder,'task.json'))).status,'recovery_required');
+  assert.equal(calls.filter(c=>c==='grant').length,1);
+  const protectedTask=await runTask({...config,op:'protect',verifyPrivate:undefined});
+  assert.equal(protectedTask.status,'paused',protectedTask.reason);
+  assert.equal(protectedTask.reason,'protected');
+  assert.equal(protectedTask.turn,2);
+  assert.equal(calls.filter(c=>c==='register').length,1);
+});
+
+test('a lost managed registration reply cannot be accepted as a resumable handoff',async t=>{
+  const {config,calls}=simulated(t);
+  const control=config.control;
+  Object.assign(config,{recordMode:'managed',target:2,changeAt:undefined,control:async args=>{
+    const receipt=await control(args);
+    if(args.op==='register')throw Error('lost');
+    return receipt;
+  }});
+  const failed=await runTask(config);
+  assert.equal(failed.reason,'registration_failed');
+  assert.equal(failed.status,'recovery_required');
+  await assert.rejects(runTask({...config,op:'reconcile'}),/private_verification_failed/);
+  const protectedTask=await runTask({...config,op:'protect',verifyPrivate:undefined});
+  assert.equal(protectedTask.reason,'protected');
+  assert.equal(protectedTask.status,'paused');
+  assert.equal(protectedTask.turn,1);
+  assert.equal(protectedTask.sequence,0);
+  assert.equal(calls.filter(c=>c==='register').length,1);
+});
+
+test('a final pause with bad private evidence stays unverified, generic requires no verifier',async t=>{
+  const {config,calls}=simulated(t);
+  Object.assign(config,{recordMode:'managed',target:2,changeAt:undefined});
+  let candidate;
+  const failed=await runTask({...config,verifyPrivate:task=>{
+    candidate=task;
+    return false;
+  }});
+  assert.equal(candidate.status,'paused');
+  assert.equal(candidate.latest_save,'T0002.SAV');
+  assert.equal(candidate.segments.at(-1).status,'running');
+  assert.equal(failed.status,'recovery_required');
+  assert.equal(failed.reason,'private_verification_failed');
+  assert.equal(failed.segments.at(-1).status,'unverified');
+  await assert.rejects(runTask({...config,op:'reconcile',verifyPrivate:undefined}),/private_verification_failed/);
+  const generic=await runTask({...config,name:'B',recordMode:'generic',verifyPrivate:undefined});
+  assert.equal(generic.status,'paused');
+  assert.equal(calls.filter(c=>c==='register').length,1);
 });

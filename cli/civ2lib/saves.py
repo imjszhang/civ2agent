@@ -95,7 +95,7 @@ def paused_board(path, session):
     try:
         if (not isinstance(pause, dict) or pause["save"] != latest.name or pause["turn"] != turn
                 or pause["instance_id"] != session["instance_id"] or turn != session["turn"]
-                or session.get("turn_records") != 1 or "saved_seq" not in session or "saved_hash" not in session
+                or session.get("turn_records") not in (1, 2) or "saved_seq" not in session or "saved_hash" not in session
                 or not session.get("saves") or session["saves"][-1] != latest.name
                 or not session.get("save_receipts", {}).get(latest.name)
                 or not re.fullmatch(r"pauses/[a-f0-9]{32}\.json\.gz", pause["snapshot"])):
@@ -170,7 +170,7 @@ def turn_line(state):
 def prune(path, session):
     """The old thinning policy is only for games predating per-turn records."""
     # A successful local save says nothing about the client's last download.
-    if session.get("turn_records") == 1:
+    if session.get("turn_records") in (1, 2):
         return []
     mine = sorted(n for n in session.get("saves", []) if re.fullmatch(r"T\d{4}\.SAV", n))
     keep = set(mine[-KEEP_RECENT:]) | {n for n in mine if int(n[1:5]) % 10 == 0}
@@ -300,7 +300,7 @@ def _check_ready(session, state):
         raise SessionError("modal_open", "先处理对话框、城市或税率窗口，再存盘")
     if state.get("human_turn") is False:
         raise SessionError("not_your_turn", "尚未轮到玩家，暂缓存盘")
-    if session.get("turn_records") == 1 and state.get("human_turn") is not True:
+    if session.get("turn_records") in (1, 2) and state.get("human_turn") is not True:
         raise SessionError("protocol_mismatch", "游戏端未提供玩家行动阶段，请核对 DLL 版本")
 
 
@@ -309,7 +309,7 @@ def _checkpoint_state(session, expected_turn):
     state = transact({"op": "snapshot"}, connect_s=10)
     _check_turn(session, state, expected_turn)
     _check_ready(session, state)
-    if session.get("turn_records") == 1 and not complete_snapshot(state):
+    if session.get("turn_records") in (1, 2) and not complete_snapshot(state):
         raise SessionError("game_fault", "局面字段不完整，不能作为本回合快照")
     return state
 
@@ -333,7 +333,7 @@ def auto_checkpoint(path, session, state):
     may handle a pending window, but must wait for a verified baseline before
     dispatching ordinary play. This function is never invoked by a read.
     """
-    if session.get("turn_records") != 1:
+    if session.get("turn_records") not in (1, 2):
         return None
     turn = state.get("turn")
     try:
@@ -399,13 +399,15 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
 
     guard()
     head, changed = None, False
-    if session.get("turn_records") == 1:
+    if session.get("turn_records") in (1, 2):
         _check_history(path, session, turn)
         head, changed, pending = turn_records.position(path, session, turn)
         if pending:
             raise SessionError("record_error", "操作结果未核实，保留现场", pending_records=len(pending))
-    result = {"ok": True, "turn": turn, "year": state.get("year"), "strategy": archive_strategy(path),
+    result = {"ok": True, "turn": turn, "year": state.get("year"),
               "id": session["id"], "instance_id": session["instance_id"], "game_pid": pid}
+    if session.get("turn_records") != 2:
+        result["strategy"] = archive_strategy(path)
     if not session.get("redirected"):
         start = path / "saves" / "start.SAV"
         saved = save_game(start, overwrite=True)

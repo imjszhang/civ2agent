@@ -73,6 +73,19 @@ def control(url, token, payload):
         return _call(rpc, "lifecycle_control", **payload)
 
 
+def _mode(payload):
+    mode = payload.get("record_mode")
+    require(mode in (None, "generic", "managed"), "unsupported record mode")
+    return mode
+
+
+def _format(session, mode):
+    v = 2 if mode else 1
+    require(type(session.get("turn_records")) is int and session["turn_records"] == v
+            and session.get("record_mode") == mode, "wrong record mode")
+    return v
+
+
 def preflight(url, token, payload):
     """Read-only capability check. Do not echo library text or host state."""
     required = set("""
@@ -81,6 +94,10 @@ def preflight(url, token, payload):
         write_strategy read_record state status dialog list_guides read_guide list_rules read_rule
         end-turn found-city move goto close-city respond activate order produce rates revolt
     """.split())
+    mode = _mode(payload)
+    if mode:
+        require("guide" not in payload and "rule" not in payload, "unexpected host strategy")
+        required.difference_update("get_context write_notes write_strategy read_record list_guides read_guide list_rules read_rule".split())
     with _admin(url, token) as rpc:
         catalog = rpc("tools/list", {})
         names = {tool["name"] for tool in catalog["tools"]}
@@ -88,6 +105,9 @@ def preflight(url, token, payload):
         info = _call(rpc, "server_info")
         require(info["ok"] and info["protocol"] == 6 and type(info["turn_records"]) is int
                 and info["turn_records"] == 1 and set(info["tools"]) == names, "unsupported gateway")
+        if mode:
+            require(type(info.get("execution_records")) is int and info["execution_records"] == 2,
+                    "missing execution records")
         for kind in ("guide", "rule"):
             if kind in payload:
                 name = payload[kind]
@@ -104,7 +124,7 @@ def preflight(url, token, payload):
         busy = view["busy"] or game.get("error") == "busy"
         require(idle or game["ok"] or busy, "unknown game state")
         return dict(role="admin", protocol=6, turn_records=1, tools=len(names),
-                    busy=busy, held=held, active=not idle)
+                    busy=busy, held=held, active=not idle, **({"execution_records": 2} if mode else {}))
 
 
 def _pause_digest(state):
@@ -134,21 +154,23 @@ def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
     require(title and type(turn) is int and type(seq) is int and seq >= 0, "invalid checkpoint")
+    mode = _mode(payload)
     marker, plan = payload.get("marker"), payload.get("planTurn")
 
     def validate(s, files):
-        require(s.get("turn_records") == 1, "unrecorded game")
-        head = json.loads(files.get("agent/decisions/head.json", b'{"seq":0}'))
+        _format(s, mode)
+        path = "executions/head.json" if mode else "agent/decisions/head.json"
+        head = json.loads(files.get(path, b'{"seq":0}'))
         require(head["seq"] >= seq, "behind decisions")
         # An unknown effect can have a result row. The legacy pending count
         # only covers missing rows, so it alone cannot authorize a handoff.
         if payload.get("phase") not in ("start_game", "record", "checkpoint"):
-            rows = archive.record_check.ordered_rows(files, gid)
+            rows = archive.record_check.ordered_rows(files, gid, v=2, mode=mode) if mode else archive.record_check.ordered_rows(files, gid)
             require(not archive.record_check.unresolved(rows), "outcome pending")
             require(all(r["turn"] <= s["turn"] for r in rows), "future decision")
         if payload.get("phase") == "handoff":
-            require(s["turn"] == turn and s["status"] == "active" and marker
-                    and marker.encode() in files.get("agent/notes.md", b""), "handoff not recorded")
+            require(s["turn"] == turn and s["status"] == "active" and (mode or (marker
+                    and marker.encode() in files.get("agent/notes.md", b""))), "handoff not recorded")
 
     def once():
         meta = archive.sync(root, gid, url, token, host=host, title=title,
@@ -165,6 +187,11 @@ def sync(url, token, payload, root, host):
                     latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"),
                     notes_verified=bool(marker and marker.encode() in files.get("agent/notes.md", b"")),
                     strategy_sha256=hashlib.sha256(strategy.replace(b"\r\n", b"\n")).hexdigest() if strategy else None)
+        if mode:
+            _format(session, mode)
+            receipt["record_mode"] = mode
+            receipt["executions"] = receipt["decisions"]
+            del receipt["notes_verified"], receipt["strategy_sha256"]
         if receipt["pause"]:
             receipt["pause_state_sha256"] = _pause_digest(archive.pause_snapshot(files, receipt["pause"]["snapshot"]))
         return receipt
@@ -183,9 +210,11 @@ def verify_local(root, payload, host):
     session = json.loads(files["session.json"])
     head = meta["decisions"]
     ended = meta["status"] == "ended" and session.get("outcome") in ("victory", "defeat")
-    require(head["format"] == "v1" and session.get("lifecycle") == 1 and not session.get("progress_gap")
+    mode = _mode(payload)
+    v = _format(session, mode)
+    require(head["format"] == f"v{v}" and session.get("lifecycle") == 1 and not session.get("progress_gap")
             and (meta["status"] in ("active", "paused") or ended), "not verifiable")
-    rows = archive.record_check.ordered_rows(files, gid)
+    rows = archive.record_check.ordered_rows(files, gid, v=2, mode=mode) if mode else archive.record_check.ordered_rows(files, gid)
     require(not archive.record_check.unresolved(rows)
             and all(row["turn"] <= meta["turn"] for row in rows), "pending or future action")
     observed = dict(id=gid, title=meta["title"], created=meta["created"],

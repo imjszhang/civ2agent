@@ -100,7 +100,9 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
     if (Date.now() >= checkAt) {
       checkAt = Date.now() + 1000;
       const dir = sessionDir;
-      const files = ["session.json", "agent/strategy.md", "agent/strategy", "agent/rule.md", "turns.jsonl", "runs.jsonl", "snapshots"];
+      const files = snapshot.session?.turn_records === 2
+        ? ["session.json", "executions/head.json", "turns.jsonl", "snapshots"]
+        : ["session.json", "agent/strategy.md", "agent/strategy", "agent/rule.md", "turns.jsonl", "runs.jsonl", "snapshots"];
       const stamp = (await Promise.all(files.map(file => stat(path.join(dir, file))
         .then(s => s.mtimeMs).catch(() => 0)))).join(",");
       if (ticket !== generation) return;
@@ -110,7 +112,7 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
           if (ticket !== generation) return;
           const switched = updated?.game_pid !== snapshot.session?.game_pid || updated?.instance_id !== snapshot.session?.instance_id;
           if (switched) onChange();
-          if (switched ||
+          if (switched || updated?.turn_records !== snapshot.session?.turn_records ||
               updated?.title !== snapshot.session?.title || updated?.status !== snapshot.session?.status) {
             snapshot.session = updated;
             broadcast("session", snapshot.session);
@@ -120,7 +122,7 @@ export function createSessionFollower(gamesDir: string, snapshot: Snapshot, broa
       }
       revision = stamp;
     }
-    const events = await latestEvents(sessionDir);
+    const events = snapshot.session?.turn_records === 2 ? null : await latestEvents(sessionDir);
     if (ticket !== generation) return;
     if (events !== eventsTail.path) {
       const previous = await earlierUsage(sessionDir, events);

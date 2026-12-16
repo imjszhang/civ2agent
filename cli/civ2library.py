@@ -107,6 +107,9 @@ def match(sid):
 def memory(op, a):
     path = match(a["id"])
     session = load(path)
+    if session.get("turn_records") == 2:
+        check(op == "get_context", "v2 对局不接收私人笔记和策略")
+        return {k: session.get(k) for k in ("id", "status", "identity", "turn", "year", "spec", "latest_save")}
     agent = path / "agent"
     if op == "get_context":
         result = {k: session.get(k) for k in ("id", "status", "identity", "turn", "year", "request", "spec")}

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { readRecord } from "../src/record.js";
 import { packGame, unpackGame, unzipFiles, zipFiles } from "../src/pack.js";
 
 test("an entry that inflates past its declared size is refused before it is held", () => {
@@ -57,4 +58,43 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("v2 archives retain execution evidence, isolate public reviews and reject mixed or downgraded records", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "civ2-pack-v2-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = "game12", dir = path.join(root, id), games = path.join(root, "imported");
+  const session = { id, title: "样例", status: "paused", turn: 3, lifecycle: 1, turn_records: 2, record_mode: "managed" };
+  const journal = "executions/T0003.jsonl", row = '{"v":2,"command":"move"}\n';
+  await mkdir(path.join(dir, "executions"), {recursive: true});
+  await mkdir(path.join(dir, "saves"));
+  await writeFile(path.join(dir, journal), row);
+  await writeFile(path.join(dir, "executions/head.json"), "{}");
+  await writeFile(path.join(dir, "saves/T0003.SAV"), "save");
+  await writeFile(path.join(dir, "session.json"), JSON.stringify(session));
+  const packed = await packGame(dir);
+  const files = unzipFiles(packed.zip);
+  assert.deepEqual(files.map(file => file.name).sort(), ["executions/T0003.jsonl","executions/head.json","saves/T0003.SAV","session.json"]);
+  assert.equal((await unpackGame(games, packed.zip, null)).ok, true);
+  assert.equal(await readFile(path.join(games, id, journal), "utf8"), row);
+  for (const override of [{turn_records: 3}, {record_mode:["managed"]}, {guide:"private"}, {turn_records: 1, record_mode: undefined}]) {
+    const alternate = zipFiles(files.map(file => file.name === "session.json"
+      ? {...file, data: Buffer.from(JSON.stringify({...session, id:"other", ...override}))} : file));
+    assert.equal((await unpackGame(games, alternate, null)).ok, false);
+  }
+
+  await mkdir(path.join(dir, "agent"));
+  await writeFile(path.join(dir, "agent/strategy.md"), "private");
+  await assert.rejects(packGame(dir), /混入/);
+  const index = await readRecord(root, {id}, true);
+  assert.equal(index.turn_records, 2);
+  assert.equal(index.record_mode, "managed");
+  assert.equal(index.currentStrategy, false);
+  assert.deepEqual(index.strategies, []);
+  assert.equal((await readRecord(root, {id, part:"strategy"})).ok, false);
+  const review = unzipFiles((await packGame(dir, true)).zip);
+  assert.deepEqual(review.map(file => file.name), ["session.json"]);
+  const publicSession = JSON.parse(review[0]!.data.toString());
+  assert.equal(publicSession.review_only, true);
+  assert.equal(publicSession.record_mode, undefined);
 });

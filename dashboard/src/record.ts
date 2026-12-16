@@ -106,6 +106,11 @@ async function names(dir: string, suffix: string): Promise<string[]> {
   }
 }
 
+function gameRecordsOnly(session: Record<string,unknown>) {
+  return (session.turn_records !== undefined && session.turn_records !== 1)
+    || session.record_mode !== undefined || session.review_only === true;
+}
+
 /** Read one review slice of a game folder. Saves are names only. No pipe. */
 export async function readRecord(gamesDir: string, query: RecordQuery, page = false): Promise<CliResult> {
   const found = openGame(gamesDir, query.id);
@@ -115,6 +120,12 @@ export async function readRecord(gamesDir: string, query: RecordQuery, page = fa
   const dir = found.dir;
   if (part === "index") return index(dir, page);
   if (part === "turns") return turns(dir, query.offset, query.limit);
+  if (!["log", "snapshot"].includes(part)) {
+    let session;
+    try { session = record(JSON.parse(await readFile(path.join(dir, "session.json"), "utf8"))); }
+    catch { return usage("无法读取 session.json"); }
+    if (!session || gameRecordsOnly(session)) return usage("本局只保留游戏记录");
+  }
   if (part === "notes") return markdown(dir, "agent/notes.md", "notes");
   if (part === "brief") return markdown(dir, "brief.md", "brief");
   if (part === "rule") {
@@ -142,7 +153,8 @@ async function index(dir: string, page: boolean): Promise<CliResult> {
   if (!session) return usage("session.json 不是对象");
   const turnLines = lines(await readText(path.join(dir, "turns.jsonl")));
   const logText = page ? null : await readText(path.join(dir, "log.jsonl"));
-  const runsText = await readText(path.join(dir, "runs.jsonl"));
+  const gameOnly = gameRecordsOnly(session);
+  const runsText = gameOnly ? null : await readText(path.join(dir, "runs.jsonl"));
   const runRows = jsonLines(runsText).map(row => {
     const item = record(row) ?? {};
     const summary = typeof item.summary === "string" ? clip(item.summary, 180) : "";
@@ -154,10 +166,10 @@ async function index(dir: string, page: boolean): Promise<CliResult> {
     };
   });
   const identity = record(session.identity);
-  const versions = jsonLines(await readText(path.join(dir, "agent/rules/log.jsonl")))
+  const versions = gameOnly ? [] : jsonLines(await readText(path.join(dir, "agent/rules/log.jsonl")))
     .map(record).filter(row => Number.isInteger(row?.version))
     .map(row => ({ version: row!.version, time: row!.time, hash: row!.hash }));
-  const currentStrategy = await stat(path.join(dir, "agent", "strategy.md")).then(info => info.isFile() && info.size > 0).catch(() => false);
+  const currentStrategy = !gameOnly && await stat(path.join(dir, "agent", "strategy.md")).then(info => info.isFile() && info.size > 0).catch(() => false);
   const snapshots = (await names(path.join(dir, "snapshots"), "")).filter(name => /^T\d{4}\.json(?:\.gz)?$/u.test(name));
   return {
     ok: true,
@@ -165,14 +177,16 @@ async function index(dir: string, page: boolean): Promise<CliResult> {
     created: session.created, updated: session.updated, closed: session.closed,
     turn: session.turn, year: session.year, latest_save: session.latest_save,
     civ: identity?.civ, leader: identity?.leader,
-    spec: session.spec, request: session.request, guide: session.guide, rule: session.rule,
+    spec: session.spec,
+    ...(gameOnly ? {turn_records: session.turn_records, record_mode: session.record_mode}
+                  : {request: session.request, guide: session.guide, rule: session.rule}),
     segments: session.segments,
     saves: Array.isArray(session.saves) ? session.saves : [],
     turns: turnLines.length,
     ...(page ? turnPages(turnLines) : {}),
-    currentStrategy, snapshots, versions, ruleHash: await ruleHash(dir),
-    strategies: (await names(path.join(dir, "agent", "strategy"), ".md")).filter(name => /^T\d{4}\.md$/u.test(name)),
-    notes: (await readText(path.join(dir, "agent", "notes.md"))) !== null,
+    currentStrategy, snapshots, versions, ruleHash: gameOnly ? null : await ruleHash(dir),
+    strategies: gameOnly ? [] : (await names(path.join(dir, "agent", "strategy"), ".md")).filter(name => /^T\d{4}\.md$/u.test(name)),
+    notes: !gameOnly && (await readText(path.join(dir, "agent", "notes.md"))) !== null,
     runs: runRows,
     ...(page ? {} : { log_lines: lines(logText).length }),
   };

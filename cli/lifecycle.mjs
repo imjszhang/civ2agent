@@ -7,6 +7,15 @@ import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { digest, observeSegment } from './lifecycle-evidence.mjs';
 
+// Same wire fingerprint as the gateway. Bind opaque player references before
+// their translation to native city/unit slots, without hashing credentials.
+function actionDigest({id,instance_id,turn,action,parameters}) {
+  const payload = {...parameters,id,instance_id,turn};
+  return digest(JSON.stringify(['mcp',action,payload], (_,v) =>
+    v && typeof v==='object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
+}
+
 const realClock = {now:Date.now,setTimeout,clearTimeout};
 const read = path => JSON.parse(readFileSync(path,'utf8'));
 function atomic(path, data) {
@@ -57,6 +66,7 @@ async function command(control, task, op, args={}) {
 // Newer gateways also fence delayed stop/revoke messages by generation.
 const generationOf = grant => grant?.grant_request_id ? {generation:grant.generation} : {};
 function verifyRemote(remote, expected, status) {
+  if (status!=='absent') checked(remote.record_mode===expected.recordMode,'different_record_mode');
   checked(remote.status === status && !remote.held && !remote.busy && !remote.recovery_required,
     'remote_not_ready');
   if (status === 'absent') return;
@@ -89,15 +99,26 @@ function validate({target,budget,changeAt,timeMs,segmentMs,graceMs}) {
     duration(graceMs) && segmentMs+graceMs <= 86370000,'invalid_timeout');
 }
 
+// Only the player can prove that its private history agrees with this exact
+// archive. Keep policy, paths and validator diagnostics out of product logs.
+async function verifyPlayer(task, verifyPrivate) {
+  if (task.recordMode!=='managed') return;
+  try {
+    if (typeof verifyPrivate==='function' && await verifyPrivate(structuredClone(task))!==false) return;
+  } catch { /* Report only the fixed failure code. */ }
+  checked(false,'private_verification_failed');
+}
+
 // A later inspection can authorize a new segment, never rewrite a failed
 // verdict. Inspect only the game bound by the gateway to the original task.
-async function reconcile(files, task, control, sync, protect) {
+async function reconcile(files, task, control, sync, protect, verifyPrivate) {
   const last = task.segments.at(-1);
   const pending = ['running','recovery_required'].includes(task.status);
   checked(last && (pending || (protect && task.status==='active')),'nothing_to_reconcile');
   const report = {op:protect?'protect':'reconcile',time:new Date().toISOString(),runId:last.runId,ok:false};
   try {
     let remote = await command(control,task,'status');
+    checked(remote.record_mode===task.recordMode,'different_record_mode');
     const known = last.observed?.id ? last.observed : task;
     // The grant response may be lost before the generation reaches disk. A
     // persisted server request ID proves which attempt won that reservation.
@@ -127,15 +148,15 @@ async function reconcile(files, task, control, sync, protect) {
     const {id,turn,game_pid,instance_id,created,status,latest_save} = remote;
     checked(id && Number.isSafeInteger(turn) && turn>0 && game_pid>0 && (latest_save || status==='ended') &&
       /^[a-f0-9]{32}$/.test(instance_id),'incomplete_remote');
-    const identity = {id,turn,game_pid,instance_id,created,status,latest_save,title:task.title,generation,grant_request_id};
+    const identity = {recordMode:task.recordMode,id,turn,game_pid,instance_id,created,status,latest_save,title:task.title,generation,grant_request_id};
     const observed = known.instance_id===instance_id && known.turn===turn && known.game_pid===game_pid;
     const marker = known===task ? task.marker : last.marker;
     const planTurn = observed ? known.planTurn : undefined;
     const proof = await sync({id,title:task.title,turn,sequence:observed?known.sequence:0,
-      marker,planTurn,phase:report.op,runId:last.runId});
+      record_mode:task.recordMode,marker,planTurn,phase:report.op,runId:last.runId});
     const head = proof.decisions;
     checked(proof.id===id && proof.created===created && proof.status===status && proof.instance_id===instance_id &&
-      proof.turn===turn && proof.latest_save===latest_save && proof.version && head?.format==='v1' &&
+      proof.turn===turn && proof.latest_save===latest_save && proof.version && proof.record_mode===task.recordMode && head?.format===(task.recordMode?'v2':'v1') &&
       Number.isSafeInteger(head.seq) && head.seq>=task.sequence && head.pending===0 &&
       (head.seq===0 ? head.hash==='' : /^[a-f0-9]{64}$/.test(head.hash)),'unconfirmed_archive');
     const initial = turn===1 && head.seq===0 && status==='active' && latest_save==='T0001.SAV';
@@ -153,20 +174,22 @@ async function reconcile(files, task, control, sync, protect) {
       identity.outcome = remote.outcome;
     } else if (!protect) {
       checked(complete,'missing_observation');
-      checked(initial || (marker && proof.notes_verified && (!planTurn || proof.strategy_sha256)),'handoff_missing');
+      checked(task.recordMode || initial || (marker && proof.notes_verified && (!planTurn || proof.strategy_sha256)),'handoff_missing');
       if (status==='paused') checked(pauseMatches,'pause_unconfirmed');
     }
     const after = await command(control,task,'status');
     verifyRemote(after,identity,status);
     checked(!after.granted && after.generation===generation,'grant_outstanding');
     if (status==='ended') checked(after.outcome===identity.outcome && after.restored===true,'outcome_unconfirmed');
-    Object.assign(report,{ok:true,id,turn,version:proof.version,sequence:head.seq,generation,initial,
-      baseline:Boolean(complete),notes_verified:proof.notes_verified,outcome:identity.outcome});
-    return {...identity,generation,hash:head.hash,sequence:head.seq,version:proof.version,
+    const evidence = {...identity,generation,hash:head.hash,sequence:head.seq,version:proof.version,
       state_sha256:complete?known.state_sha256:undefined,continuity_sha256:complete?known.continuity_sha256:undefined,
       strategy_sha256:proof.strategy_sha256,planTurn,marker:proof.notes_verified?marker:undefined,
       closed:status==='paused' || status==='ended',stopping:false,
       bootstrap:initial && !proof.notes_verified,reason:'reconciled'};
+    if (!protect) await verifyPlayer({...task,...evidence},verifyPrivate);
+    Object.assign(report,{ok:true,id,turn,version:proof.version,sequence:head.seq,generation,initial,
+      baseline:Boolean(complete),notes_verified:proof.notes_verified,outcome:identity.outcome});
+    return evidence;
   } catch (e) {
     report.error = e.lifecycle || 'inspection_failed';
     throw e;
@@ -178,22 +201,27 @@ async function reconcile(files, task, control, sync, protect) {
 // Time limits use a soft gate stop followed by a separate hard cancellation.
 // The next executor cannot start before release, archive and revoke all agree.
 export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,segmentMs=42*60000,graceMs=3*60000,
-    control,sync,execute,stateDigest,progress=()=>{},clock=realClock}) {
+    control,sync,execute,stateDigest,recordMode,verifyPrivate,progress=()=>{},clock=realClock}) {
   const files = location(dir,name);
   const protect = op==='protect';
+  checked([undefined,'managed','generic'].includes(recordMode),'invalid_record_mode');
   checked(['new','resume','reconcile','protect'].includes(op),'invalid_operation');
   if (op==='new') {
+    checked(recordMode!=='managed' || typeof verifyPrivate==='function','missing_private_verifier');
     validate({target,budget,changeAt,timeMs,segmentMs,graceMs});
     mkdirSync(dir,{recursive:true,mode:0o700});
     mkdirSync(files.root,{mode:0o700});
     const task_id = 'civ2-'+randomUUID();
-    atomic(files.file,{schema:1,name,task_id,title:task_id,status:'new',segments:[],sequence:0,hash:''});
+    atomic(files.file,{schema:1,recordMode,name,task_id,title:task_id,status:'new',segments:[],sequence:0,hash:''});
   }
   acquire(files.lock);
+  let task;
   try {
-    const task = load(files);
+    task = load(files);
+    if (op==='reconcile' || protect) recordMode ??= task.recordMode;
+    checked(task.recordMode===recordMode,'different_record_mode');
     if (op==='reconcile' || protect) {
-      const evidence = await reconcile(files,task,control,sync,protect);
+      const evidence = await reconcile(files,task,control,sync,protect,verifyPrivate);
       Object.assign(task,evidence,{updated:new Date(clock.now()).toISOString()});
       if (!protect || evidence.status==='not_started') {
         atomic(files.file,task);
@@ -208,6 +236,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
       if (target===undefined && timeMs===undefined) target=task.target;
       validate({target,budget,changeAt,timeMs,segmentMs,graceMs});
       checked(!(target < task.turn) && !(changeAt < task.turn),'past_goal');
+      await verifyPlayer(task,verifyPrivate);
     }
     const now = () => new Date(clock.now()).toISOString();
     const deadline = timeMs ? clock.now()+timeMs : undefined;
@@ -228,7 +257,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
       const start = task.turn ?? 1;
       const limit = Math.min(target ?? 9999,start+budget,changeAt ?? 9999);
       const finish = start===changeAt ? 'change' : limit===target || limit===9999 ? 'pause' : 'handoff';
-      const segment = {runId:'civ2-'+randomUUID(),segment:task.segments.length+1,mode,start,limit,finish,
+      const segment = {recordMode,runId:'civ2-'+randomUUID(),segment:task.segments.length+1,mode,start,limit,finish,
         invocation:task.invocation,target,budget,deadline,
         started:now(),marker:'handoff-'+randomUUID().slice(0,12),status:'starting',protect,grant_request_id:randomUUID()};
       const {runId} = segment;
@@ -257,7 +286,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         const pre = phase==='preflight';
         const boundary = pre || ['notes','handoff','close_game','final'].includes(phase);
         const marker = pre ? previous.marker : segment.marker;
-        const args = {id,title:task.title,turn,sequence,runId,phase,planTurn,...(boundary && {marker})};
+        const args = {id,title:task.title,turn,sequence,runId,phase,planTurn,...(recordMode ? {record_mode:recordMode} : boundary && {marker})};
         queue = queue.then(async () => {
           let receipt, valid = false;
           try {
@@ -266,9 +295,9 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
               (!previous.created || previous.created===receipt.created) && receipt.version &&
               (phase==='record' ? receipt.turn>=turn : receipt.turn===turn) &&
-              proof?.format==='v1' && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
+              receipt.record_mode===recordMode && proof?.format===(recordMode?'v2':'v1') && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
-              (!boundary || ((receipt.notes_verified===true || (pre && previous.bootstrap)) && proof.pending===0 && proof.seq===sequence &&
+              (!boundary || ((recordMode || receipt.notes_verified===true || (pre && previous.bootstrap)) && proof.pending===0 && proof.seq===sequence &&
                 (!planTurn || /^[a-f0-9]{64}$/.test(receipt.strategy_sha256)))) &&
               (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
                 receipt.status===mode && receipt.strategy_sha256===previous.strategy_sha256)) &&
@@ -305,11 +334,11 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         checked(!error && !requested(),error || 'interrupted');
         const token = randomBytes(32).toString('hex');
         const grant = await command(control,task,'grant',{token_sha256:digest(token),request_id:segment.grant_request_id,
-          ...(protect && {protect:true}),
+          ...(protect && {protect:true}),...(recordMode && {record_mode:recordMode}),
           turn_limit:protect ? 1 : finish==='change' ? start+1 : limit,...(finish==='change' && {action_turn_limit:start}),
           ttl_seconds:Math.ceil((segmentMs+graceMs)/1000)+30});
         granted = grant;
-        checked(grant.granted && !grant.busy && !grant.held &&
+        checked(grant.record_mode===recordMode && grant.granted && !grant.busy && !grant.held &&
           (!grant.grant_request_id || grant.grant_request_id===segment.grant_request_id) &&
           grant.generation>(task.generation??0),'grant_mismatch');
         segment.generation = grant.generation;
@@ -332,14 +361,44 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         // No callback from a late executor may modify evidence after timeout.
         // Revoke is separately fenced by generation and by the gateway's busy bit.
         const active = callback => (...args)=>{ if (!aborter.signal.aborted) callback(...args); };
-        const running = execute({segment,task:previous,token,signal:aborter.signal,timeoutMs:softMs+graceMs,
+        // Only this supervisor holds management credentials. Action parameters
+        // travel to the gateway, never to the public progress stream.
+        let registering = false;
+        const register = async ({id,instance_id,turn,action_request_id,action,parameters}) => {
+          checked(recordMode==='managed' && !protect && !error && !aborter.signal.aborted && granted && !registering,
+            'registration_unavailable');
+          registering = true;
+          const request = {id,instance_id,turn,action_request_id,action,parameters};
+          try {
+            const action_digest = actionDigest(request);
+            const ack = await command(control,task,'register',{...request,generation:grant.generation});
+            checked(ack.registered===true && ack.action_request_id===action_request_id &&
+              ack.action_digest===action_digest && ack.record_mode===recordMode &&
+              ack.generation===grant.generation && ack.granted && !aborter.signal.aborted &&
+              audit.registered(request),'registration_unconfirmed');
+            log('registrations',{id,instance_id,turn,action_request_id,action,action_digest,generation:grant.generation});
+            return {ok:true,action_request_id,action_digest};
+          } catch (e) {
+            fail('registration_failed');
+            throw e;
+          } finally { registering = false; }
+        };
+        const running = execute({segment,task:previous,token,...(recordMode==='managed' && !protect && {register}),signal:aborter.signal,timeoutMs:softMs+graceMs,
           onSession:active(audit.onSession),onTool:active(audit.onTool)});
         const result = await Promise.race([running,timeout]);
+        // No event or in-flight registration may alter evidence during final verification.
+        aborter.abort();
+        if (registering) fail('unmatched_registration');
         clock.clearTimeout(softTimer);
         clock.clearTimeout(hardTimer);
         segment.runtime = result.status;
         segment.blocked = result.blocked;
         if (result.status!=='completed' || result.blocked) fail(result.blocked ? 'model_blocked' : 'runtime_failed');
+        if (recordMode==='managed' && !protect) {
+          const head = segment.privateHead;
+          if (!head || !Number.isSafeInteger(head.seq) || head.seq<1 || !/^[a-f0-9]{64}$/.test(head.hash))
+            fail('missing_private_head');
+        }
         const evidence = audit.finish();
         Object.assign(segment,evidence);
         segment.timed = timed;
@@ -351,7 +410,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         if (!error) await archive({...evidence,phase:evidence.closed?'final':'handoff'});
         checked(!error && final, error || 'missing_archive');
         checked(final.latest_save===evidence.latest_save,'wrong_save');
-        const next = {...evidence,title:task.title,created:final.created,generation:segment.generation,
+        const next = {...evidence,recordMode,title:task.title,created:final.created,generation:segment.generation,
           grant_request_id:segment.grant_request_id,status:evidence.closed?'paused':'active'};
         const after = await command(control,{...task,id:evidence.id},'status');
         verifyRemote(after,next,next.status);
@@ -361,10 +420,12 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         checked(!revoked.granted,'revoke_unconfirmed');
         granted = false;
         checked(!error,error);
+        Object.assign(next,{marker:segment.marker,version:final.version,
+          hash:final.decisions.hash,strategy_sha256:final.strategy_sha256,bootstrap:false});
+        if (!protect) await verifyPlayer({...task,...next},verifyPrivate);
         segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
         segment.status = 'verified';
-        Object.assign(task,next,{marker:segment.marker,generation:segment.generation,version:final.version,bootstrap:false,
-          hash:final.decisions.hash,strategy_sha256:final.strategy_sha256,reason:segment.reason});
+        Object.assign(task,next,{reason:segment.reason});
       } catch (e) {
         fail(e.lifecycle || 'operation_interrupted');
         await queue;
@@ -392,5 +453,11 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
       }
       if (task.status!=='active' || requested()) return task;
     }
+  } catch (e) {
+    if (task && e.lifecycle==='private_verification_failed' && task.status!=='recovery_required') {
+      Object.assign(task,{status:'recovery_required',reason:e.lifecycle,updated:new Date(clock.now()).toISOString()});
+      atomic(files.file,task);
+    }
+    throw e;
   } finally { unlinkSync(files.lock); }
 }

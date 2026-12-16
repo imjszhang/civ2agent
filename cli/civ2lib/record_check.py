@@ -1,4 +1,4 @@
-"""Validate the per-game decision chain identically on the writing and reading hosts."""
+"""Validate decision (v1) and execution-only (v2) chains on both hosts."""
 import hashlib
 import json
 import re
@@ -6,11 +6,59 @@ import re
 
 PREFIX = "agent/decisions/"
 HEAD = PREFIX + "head.json"
+EXECUTIONS = "executions/"
+EXECUTION_HEAD = EXECUTIONS + "head.json"
+MODES = ("managed", "generic")
+
+ARGUMENTS = ("unit", "x", "y", "city", "order", "item", "item_id", "tax", "science",
+             "dialog_id", "option", "text", "edits")
+RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
+          "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
+          "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error")
+_BASE = frozenset("v id instance_id turn seq at source kind request_id prev hash".split())
+_FIELDS = {
+    "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest")),
+    "result": _BASE.union(RESULT, ("command", "confirms")),
+    "arrival": _BASE.union(("from_turn",)),
+    "resolution": _BASE.union(("evidence_request_id", "effect", "observed_turn")),
+}
 
 
 def check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def version(session):
+    """Only original unversioned games qualify for legacy behavior."""
+    if "turn_records" not in session:
+        check("record_mode" not in session, "missing record version")
+        return 0
+    v = session["turn_records"]
+    check(type(v) is int and v in (1, 2), "unknown decision format")
+    if v == 2:
+        check(session.get("record_mode") in MODES, "invalid execution mode")
+        check(type(session.get("lifecycle")) is int and session["lifecycle"] == 1, "invalid execution lifecycle")
+        check(not {"request", "guide", "rule", "notes", "strategy", "last_run"}.intersection(session),
+              "private fields in execution session")
+    else:
+        check("record_mode" not in session, "execution mode on legacy session")
+    return v
+
+
+def _execution(row, mode):
+    kind = row.get("kind")
+    check(isinstance(kind, str) and kind in _FIELDS and row.keys() <= _FIELDS[kind], "invalid execution fields")
+    if kind == "intent":
+        check(isinstance(row.get("args"), dict) and row["args"].keys() <= set(ARGUMENTS),
+              "invalid execution arguments")
+        if "action_digest" in row:
+            check(row["source"] == "mcp" and mode != "generic" and isinstance(row["action_digest"], str)
+                  and re.fullmatch("[a-f0-9]{64}", row["action_digest"]), "invalid action digest")
+        elif mode == "managed" and row["source"] == "mcp":
+            raise ValueError("missing managed action digest")
+    elif kind == "resolution":
+        check(_text(row.get("evidence_request_id")), "missing execution evidence")
 
 
 def digest(row):
@@ -108,23 +156,30 @@ def _links(rows):
             raise ValueError("invalid decision kind")
 
 
-def ordered_rows(files, gid):
+def ordered_rows(files, gid, v=1, *, mode=None):
     """Return validated rows, including new-turn prompts preceding the first safe save."""
     rows = []
+    check(type(v) is int and v in (1, 2), "unknown decision format")
+    prefix, head_name = (EXECUTIONS, EXECUTION_HEAD) if v == 2 else (PREFIX, HEAD)
+    if v == 2:
+        check(head_name in files, "missing execution head")
     for name, data in files.items():
-        if not name.casefold().startswith(PREFIX) or name == HEAD:
+        check(not name.casefold().startswith(PREFIX if v == 2 else EXECUTIONS), "mixed record formats")
+        if not name.casefold().startswith(prefix) or name == head_name:
             continue
-        match = re.fullmatch(r"agent/decisions/T([0-9]{4})\.jsonl", name)
+        match = re.fullmatch(re.escape(prefix) + r"T([0-9]{4})\.jsonl", name)
         check(match and data.endswith(b"\n") and b"\r" not in data, "invalid decision file")
         turn = int(match.group(1))
         last = 0
         for line in data.splitlines():
             row = _parse(line)
-            check(type(row.get("v")) is int and row["v"] == 1 and row.get("id") == gid
+            check(type(row.get("v")) is int and row["v"] == v and row.get("id") == gid
                   and _text(row.get("instance_id")) and _text(row.get("at"))
                   and row.get("source") in ("mcp", "page", "cli")
                   and type(row.get("turn")) is int and row["turn"] == turn > 0
                   and type(row.get("seq")) is int and row["seq"] > last, "invalid decision identity or order")
+            if v == 2:
+                _execution(row, mode)
             last = row["seq"]
             rows.append(row)
     # Late evidence may append to an earlier turn's file. Order within each file
@@ -135,9 +190,9 @@ def ordered_rows(files, gid):
         check(row["seq"] == seq and row.get("prev") == previous and row.get("hash") == digest(row),
               "broken decision chain")
         previous = row["hash"]
-    if rows or HEAD in files:
-        check(HEAD in files, "missing decision head")
-        head = _parse(files[HEAD])
+    if rows or head_name in files:
+        check(head_name in files, "missing decision head")
+        head = _parse(files[head_name])
         check(type(head.get("seq")) is int and head == {"seq": len(rows), "hash": previous},
               "wrong decision head")
     _links(rows)
@@ -164,7 +219,7 @@ def unresolved(rows):
     return list(pending.values())
 
 
-def validate(files, gid):
-    rows = ordered_rows(files, gid)
+def validate(files, gid, v=1, *, mode=None):
+    rows = ordered_rows(files, gid, v, mode=mode)
     pending = sum(row["kind"] == "intent" for row in rows) - sum(row["kind"] == "result" for row in rows)
     return {"seq": len(rows), "hash": rows[-1]["hash"] if rows else "", "pending": pending}

@@ -19,6 +19,9 @@ const nav = [
   { key: "rules", text: "法则", icon: "book", click: () => a.rules() },
   { key: "lab", text: "对局比较", icon: "trend", click: () => a.navigate("lab") },
 ] as const;
+const visibleNav = computed(() =>
+  live.session?.turn_records === 2 || a.book?.index.turn_records === 2 ? nav.filter(item => item.key !== "rules") : nav
+);
 const active = computed(() => (a.page === "map" && a.history ? "games" : a.page));
 const sample = computed(() => a.page === "map" && a.demo);
 const waiting = computed(() => a.atLive && !a.history && !live.present);
@@ -78,7 +81,7 @@ onBeforeUnmount(() => {
     <div class="brand"><Icon name="temple" :size="31" /><span>civ2agent</span></div>
     <nav aria-label="主导航">
       <button
-        v-for="item in nav"
+        v-for="item in visibleNav"
         :key="item.key"
         :aria-current="active === item.key ? 'page' : undefined"
         @click="item.click()"

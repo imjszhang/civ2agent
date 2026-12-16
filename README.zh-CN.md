@@ -253,7 +253,17 @@ npm start
 
 ### 跨会话接续一局游戏
 
-由可信客户端导入[生命周期模块](cli/lifecycle.mjs)，提供运行时适配、局面摘要、管理调用与归档回调。用 `runTask` 的 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-1.0.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+
+```js
+import { createClient, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
+const client = createClient({ url, credential, root, hostId });
+const capabilities = await client.preflight({ guide, rule });
+```
+
+`url` 是不带 `/mcp` 的网关源地址，`credential` 是管理员令牌普通文件的绝对路径，`root` 是本地归档根目录的绝对路径，`hostId` 是稳定的来源标识。只读预检检查管理角色、协议、工具、按需指定的资料及占用状态，不授予玩家权限。每段另行确认玩家角色。禁止把管理凭据、客户端对象或归档交给模型。
+
+向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和运行时适配函数 `execute`。用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
 
 1. 每段重新授权。原地交接保留进程和实例。下一段领取新租约，调用 `recover_game`，读取不带 `only` 的完整 `state`。核对 `game_status`、`dialog`、精简上下文、笔记和策略，重新读取实体引用，再提交剩余步骤的计划。
 2. 暂停时确认存档、退出、恢复文件和解锁。重载时核对原局号、新实例、`pause_verified=true`、完整存档名和 `record_seq`。确认 A 已暂停后可明确新开 B。之后要回到 A，选择 A 的原任务。

@@ -5,6 +5,22 @@ on:
   pull_request:
 
 jobs:
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: POSIX client and packaged installation
+        run: |
+          python3 -m unittest discover -s tests -p 'test_lifecycle_client.py'
+          python3 -m unittest discover -s tests -p 'test_*archive.py'
+          npm test
+
   test:
     runs-on: windows-latest
     defaults:

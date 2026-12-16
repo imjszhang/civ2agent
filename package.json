@@ -1,0 +1,24 @@
+{
+  "name": "civ2agent-client",
+  "version": "1.0.0",
+  "description": "Trusted client for Civ2 Agent v1 lifecycle management and private POSIX archives",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": "./cli/client.mjs",
+  "files": [
+    "cli/client.mjs",
+    "cli/lifecycle.mjs",
+    "cli/lifecycle-evidence.mjs",
+    "cli/civ2lifecycle.py",
+    "cli/civ2archive.py",
+    "cli/civ2lib/__init__.py",
+    "cli/civ2lib/record_check.py",
+    "cli/civ2lib/board.py",
+    "skills/civ2agent/SKILL.md",
+    "skills/civ2agent/references/play.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

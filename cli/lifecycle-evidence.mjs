@@ -34,11 +34,39 @@ function summary(name, value) {
   return row;
 }
 
+// Keep the actual window identity in memory. An unrelated prompt, even one
+// over the city screen, can never authorize a cleanup action.
+function visibleWindow(value) {
+  if (!value.ok || !value.in_game || value.desktop_paused || value.unidentified_modal ||
+      value.dialog !== null || value.tax_window !== null) return;
+  const city = value.city_window;
+  if (city === null && !value.dialog_id) return null;
+  if (!city || city.modal !== true || typeof value.dialog_id!=='string' || !value.dialog_id ||
+      !(typeof city.name==='string' && city.name.trim() || Number.isSafeInteger(city.city) && city.city>=0)) return;
+  return JSON.stringify([value.dialog_id,city.name,city.city]);
+}
+
 export function observeSegment({task, segment, stateDigest, event, archive, fail}) {
   const {mode,start,limit,runId} = segment;
   if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
-  let pending;
+  let pending, fence;
+  let windowKey, freshBoard, owned;
+  const mayCloseCity = () => fence?.windowKey && !fence.attempted &&
+    fence.windowKey === windowKey && owned;
+  function interrupt() {
+    if (segment.protect || fence || !ready() || !owned || pending || inflight || released || closed ||
+        windowKey===undefined || (windowKey===null && !freshBoard)) return fail('unsafe_interruption');
+    fence = {turn,windowKey,board,attempted:false};
+    // Require a second, independent observation after model cancellation.
+    windowKey = undefined;
+    freshBoard = owned = false;
+    return {turn,sequence,city_window:Boolean(fence.windowKey)};
+  }
+  function mayRegister({action,parameters,turn:expected}) {
+    return !fence || Boolean(!pending && !inflight && !released && action==='close-city' && mayCloseCity() && expected===fence.turn &&
+      parameters?.dialog_id===JSON.parse(fence.windowKey)[0]);
+  }
   function registered({action_request_id:key, action, id:gid, instance_id:game, turn:expected}) {
     if (!lease || !bound || released || closed || task.recordMode!=='managed' ||
         game!==instance || gid!==id || pending || inflight || !key || registrations.has(key) ||
@@ -74,10 +102,17 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   // qualify as proof of a successful operation.
   function onTool(name,phase,value) {
     const row = {name,phase};
+    if (fence && phase==='started' && writes.has(name)) {
+      if (name==='close-city' && mayCloseCity()) fence.attempted = true;
+      else if (name!=='close_game' || !owned || !freshBoard || windowKey!==null || turn!==fence.turn ||
+               pending || (fence.windowKey ? !fence.applied : board!==fence.board)) fail('unsafe_shutdown');
+    }
     if (['get_context','list_rules','list_guides','write_notes','write_strategy','read_record','read_rule','read_guide'].includes(name))
       fail('unexpected_private_tool');
     if (writes.has(name)) {
       if (phase==='started') {
+        windowKey = undefined;
+        freshBoard = owned = false;
         if (inflight) fail('overlapping_writes');
         if (['start_game','resume_game','close_game'].includes(name)) {
           if (switches.has(name)) fail('repeated_game_switch');
@@ -106,6 +141,23 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       return;
     }
     Object.assign(row,summary(name,value));
+    if (name==='dialog') {
+      windowKey = row.turn===turn && row.game_pid===pid ? visibleWindow(value) : undefined;
+      freshBoard = owned = false;
+      if (fence && windowKey!==(fence.applied ? null : fence.windowKey)) fail('shutdown_window_changed');
+    }
+    if (name==='read_game' && !closed && !released) {
+      owned = row.ok && row.busy===false && row.recovery_required===false && !value.pending_dialog &&
+        row.connected===true && row.inGame===true && !value.desktop_paused && value.holder===runId && value.source==='mcp' &&
+        row.id===id && row.instance_id===instance && (row.turn==null || row.turn===turn);
+    }
+    if (fence && name==='close-city') {
+      if (!fence.attempted || !row.ok || !row.dispatched || !row.action_applied || row.effect!=='applied' ||
+          row.turn_before!==fence.turn || row.turn_after!==fence.turn || row.requires_response ||
+          row.recovery_required || value.pending_dialog || value.record_error || row.admitted===false ||
+          !Number.isSafeInteger(row.record_seq) || row.record_seq<=sequence) fail('unconfirmed_city_close');
+      else fence.applied = true;
+    }
     if (name === 'server_info') {
       player = row.ok && row.access === 'player' && row.player_view === 1 && row.protocol===6 &&
         !Object.hasOwn(value,'turn_records') && row.execution_records===2 && row.record_mode===task.recordMode;
@@ -183,6 +235,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         phaseToSync = name === 'start_game' ? 'start_game' : 'checkpoint';
       }
     }
+    if (name === 'state') freshBoard = owned = false;
     if (name === 'state' && row.ok && Array.isArray(value.tiles) && Array.isArray(value.units) &&
         Array.isArray(value.cities) && value.civ) {
       if (!bound || !row.in_game || row.player_view !== 1 || row.game_pid !== pid)
@@ -190,6 +243,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       else if (row.turn===turn) {
         try {
           row.state_sha256 = board = stateDigest(value);
+          freshBoard = windowKey===null && visibleWindow(value)===null;
           const {notice,...stable} = value;
           row.continuity_sha256 = continuity = stateDigest(stable);
           baseline ??= continuity;
@@ -233,8 +287,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (!ready() || !baseline || !board) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
-    if (segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');
+    if (!fence && segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');
     return {...progress(),stopping:Boolean(stopping)};
   }
-  return {onSession,onTool,finish,progress,registered};
+  return {onSession,onTool,finish,progress,registered,interrupt,mayRegister};
 }

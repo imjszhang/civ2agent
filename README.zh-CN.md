@@ -192,7 +192,7 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.1.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.2.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
@@ -209,6 +209,8 @@ const capabilities = await client.preflight({ record_mode: 'managed' });
 `url` 是不带 `/mcp` 的网关源地址，`credential` 是管理员令牌普通文件的绝对路径，`root` 是本地归档根目录的绝对路径，`hostId` 是稳定的来源标识。只读预检检查管理角色、协议、工具、执行记录能力及占用状态，不授予玩家权限。每段另行确认玩家角色。禁止把管理凭据、客户端对象或归档交给模型。
 
 向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和玩家程序的 `execute` 函数。用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
+
+模型异常退出时，先断开模型，等待已接纳的调用结束。执行器在 `segment.failure` 和 `segment.interruption.failure` 写入同一固定错误码，再于原授权内调用 `onInterruption(code)`。重新核对窗口、局面及租约。只有确认仍为同一个独立城市窗口时才可关闭一次，受管模式仍须登记。核实无窗口的完整局面后，在同回合暂停，确认退出并释放租约，最后返回 `{status:'interrupted',failure:code}`。客户端独立核对暂停快照、执行记录及撤权结果。验证成功后远端游戏暂停，本机任务保留 `interrupted` 与 `pause_verified: true`，不能直接续玩。遇到未决动作应停写并保留现场，禁止用新的保护授权执行游戏动作。
 
 ### 在观察页手动干预
 

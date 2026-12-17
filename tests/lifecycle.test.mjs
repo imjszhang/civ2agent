@@ -44,7 +44,7 @@ function simulated(t) {
       }
       if (op==='register') {
         const {id,instance_id,turn,action,action_request_id} = args;
-        const action_digest = digest(JSON.stringify(['mcp',action,{id,instance_id,turn}]));
+        const action_digest = digest(JSON.stringify(['mcp',action,{...args.parameters,id,instance_id,turn}]));
         return {...r,registered:true,action_request_id,action_digest};
       }
       if (op==='stop' || op==='revoke') assert.equal(args.generation,r.generation);
@@ -85,6 +85,7 @@ function simulated(t) {
         return {ok:true,verified:true,...identity(),latest_save:r.latest_save};
       };
       const state = ()=>emit('state',{turn:r.turn,game_pid:r.game_pid,in_game:true,player_view:1,tiles:[],
+        dialog:null,dialog_id:null,city_window:null,tax_window:null,
         civ:{},cities:[],units:[],city:r.city});
       if (s.mode!=='active') {
         Object.assign(r,{instance_id:String(i).padStart(32,'0'),game_pid:i,status:'active'});
@@ -102,7 +103,8 @@ function simulated(t) {
         await emit('dialog',{in_game:true,dialog:null,city_window:null,tax_window:null});
       }
       await state();
-      while (r.turn<s.limit && !r.stopping) {
+      const interrupted = await config.interrupt?.({input,emit,r,state,identity,rid});
+      while (!interrupted && r.turn<s.limit && !r.stopping) {
         if (r.stopping) break;
         const request_id=rid();
         if(input.register && !config.skipRegister)
@@ -113,15 +115,15 @@ function simulated(t) {
         await state();
         if (config.afterTurn) await config.afterTurn(input);
       }
-      if (s.finish==='change' && !r.stopping) {
+      if (!interrupted && s.finish==='change' && !r.stopping) {
         r.city = 'warrior';
         await emit('produce',{turn_before:r.turn,turn_after:r.turn,request_id:rid(),dispatched:true,
           record_seq:++r.seq,action_applied:true});
         await state();
       }
       if (r.stopping) await emit('read_game',{stopping:true,rotating:r.rotating});
-      if(s.recordMode==='managed' && !config.skipHead) s.privateHead={seq:i,hash:digest(s.runId)};
-      const close = r.stopping ? !r.rotating : s.finish!=='handoff';
+      if(!interrupted && s.recordMode==='managed' && !config.skipHead) s.privateHead={seq:i,hash:digest(s.runId)};
+      const close = Boolean(interrupted) || (r.stopping ? !r.rotating : s.finish!=='handoff');
       const idle = {running:!close,connected:!close,inGame:!close,busy:false,holder:null,source:null,recovery_required:false};
       if (close) {
         r.status = 'paused';
@@ -134,7 +136,7 @@ function simulated(t) {
       r.held = false;
       await emit('release');
       await emit('read_game',idle);
-      return {status:'completed'};
+      return interrupted || {status:'completed'};
     }};
   return {config,calls,tasks};
 }
@@ -671,4 +673,103 @@ test('a stop arriving during managed registration fences a late action before tr
   assert.equal(calls.filter(c=>c==='register').length,1);
   assert.doesNotMatch(readFileSync(join(config.dir,'A','events.jsonl'),'utf8'), /end-turn/);
   assert.equal(result.segments[0].revoked,true);
+});
+
+// Emulate a drained model failure, leaving the original supervisor and player
+// connection available to prove one same-turn pause.
+function interruptedSession({city=true,fault}={}) {
+  return async ({input,emit,r,state,identity,rid})=>{
+    const {segment,register,onInterruption}=input;
+    const failure='unexpected_cursor_tool';
+    const panel={name:'Capital',city:null,modal:true};
+    const screen={dialog:null,tax_window:null,dialog_id:city?'private-window':null,
+      city_window:city?panel:null};
+    const gate={busy:false,connected:true,inGame:true,holder:segment.runId,source:'mcp',recovery_required:false};
+    const observe=async()=>{
+      await emit('dialog',{...identity(),in_game:true,...screen});
+      if(!screen.city_window)await state();
+      await emit('read_game',{...identity(),...gate});
+    };
+    if(fault==='choice') screen.dialog={kind:'list'};
+    if(fault==='anonymous') panel.name=null;
+    if(fault==='unknown') gate.recovery_required=true;
+    await observe();
+    segment.failure=failure;
+    segment.interruption={failure,turn:r.turn};
+    if(fault==='pending') await register({...identity(),action:'move',parameters:{},action_request_id:rid()});
+    if(fault==='inflight') await input.onTool('move','started');
+    if(fault!=='unfenced')onInterruption(failure);
+    if(fault==='changed')screen.dialog_id='another-window';
+    if(fault==='switched')panel.name='Other city';
+    if(fault==='mixed')screen.tax_window={};
+    if(fault==='lost')gate.holder='another';
+    if(fault==='changed-board')r.city='changed';
+    if(fault==='new-action')await input.onTool('end-turn','started');
+    if(fault!=='no-reread')await observe();
+    if(city){
+      const request_id=rid();
+      if(register)await register({...identity(),action:'close-city',action_request_id:request_id,
+        parameters:{dialog_id:fault==='wrong-binding'?'wrong':screen.dialog_id}});
+      await emit('close-city',{...identity(),request_id,dispatched:true,action_applied:true,
+        effect:fault==='uncertain'?'unknown':'applied',turn_before:r.turn,turn_after:r.turn,
+        requires_response:false,recovery_required:false,record_seq:++r.seq});
+      if(fault==='repeated')await input.onTool('close-city','started');
+      screen.city_window=screen.dialog_id=null;
+      if(fault!=='no-final')await observe();
+    }
+    return {status:fault==='concealed'?'completed':'interrupted',failure};
+  };
+}
+
+test('interruption is a verified host pause but never certifies a completed or resumable player',async t=>{
+  for(const recordMode of ['managed','generic'])for(const city of [true,false]){
+    const {config,calls}=simulated(t);
+    Object.assign(config,{recordMode,interrupt:interruptedSession({city}),verifyPrivate:assert.fail});
+    const task=await runTask(config);
+    const {remote}=await inspectTask({...config,op:'status'});
+    const [seg]=task.segments;
+    assert.equal(task.status,'interrupted',task.reason);
+    assert.equal(task.reason,'unexpected_cursor_tool');
+    assert.ok(task.closed && task.pause_verified && task.turn===1 && task.target===6);
+    assert.equal(seg.status,'interrupted');
+    assert.ok(seg.pause_verified && seg.revoked && seg.runtime==='interrupted');
+    assert.equal(seg.fence.city_window,city);
+    assert.equal(remote.status,'paused');
+    assert.ok(!remote.granted && !remote.held && !remote.busy);
+    assert.equal(calls.filter(op=>op==='register').length,Number(city && recordMode==='managed'));
+    assert.equal(task.sequence,Number(city));
+    assert.equal(task.segments.length,1);
+    for(const file of ['task.json','events.jsonl','archive.jsonl'])
+      assert.doesNotMatch(readFileSync(join(config.dir,'A',file),'utf8'),/private-window|Capital|secret-lease/);
+    await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
+    await assert.rejects(runTask({...config,op:'reconcile'}),/nothing_to_reconcile/);
+    assert.equal(calls.filter(op=>op==='grant').length,1);
+  }
+});
+
+test('unsafe interruption, stale windows and unverified cleanup never count as a safe pause',async t=>{
+  for(const fault of ['choice','mixed','anonymous','changed','switched','lost','unknown','no-reread',
+    'inflight','pending','new-action','repeated','uncertain','wrong-binding','no-final','changed-board',
+    'unfenced','concealed','wrong-snapshot','pending-archive','lost-revocation']){
+    const {config,calls}=simulated(t);
+    const sync=config.sync, control=config.control;
+    config.interrupt=interruptedSession({fault,city:fault!=='changed-board'});
+    const task=await runTask({...config,recordMode:['pending','wrong-binding'].includes(fault)?'managed':'generic',
+      sync:async args=>{
+        const result=await sync(args);
+        if(fault==='wrong-snapshot' && args.phase==='final') result.pause_state_sha256=digest('different');
+        if(fault==='pending-archive') result.executions.pending=1;
+        return result;
+      },
+      control:async args=>{
+        const result=await control(args);
+        if(fault==='lost-revocation' && args.op==='revoke')result.granted=true;
+        return result;
+      }});
+    assert.equal(task.status,'recovery_required',fault);
+    assert.equal(task.segments[0].status,'unverified',fault);
+    assert.equal(task.pause_verified,undefined,fault);
+    assert.equal(calls.filter(op=>op==='grant').length,1,fault);
+    if(fault==='wrong-binding')assert.ok(!calls.includes('register'));
+  }
 });

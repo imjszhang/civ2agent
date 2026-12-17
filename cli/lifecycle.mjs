@@ -265,7 +265,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         appendFileSync(join(files.root,file+'.jsonl'),JSON.stringify(row)+'\n',{mode:0o600,flush:true});
         progress(row);
       }
-      let error, granted, stopPromise, softTimer, hardTimer, timed, final;
+      let error, granted, stopPromise, softTimer, hardTimer, timed, final, interruption, syncedHead;
       let queue = Promise.resolve();
       const aborter = new AbortController();
       const stop = (rotate=false) => {
@@ -302,6 +302,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
           if (!valid) fail('sync_failed');
           else {
+            syncedHead = receipt.executions;
             segment.archive = {version:receipt.version,sequence:receipt.executions.seq,turn:receipt.turn};
             if (boundary && !pre) final = receipt;
             save();
@@ -379,6 +380,21 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         // Only this supervisor holds management credentials. Action parameters
         // travel to the gateway, never to the public progress stream.
         let registering = false;
+        // A failed model may still have an active, uncontested game grant.
+        // Fence it before any further write. This is never a new grant or a
+        // relaxation of the read-only protect path.
+        const onInterruption = failure => {
+          authorized();
+          checked(!interruption && !protect && !registering && granted &&
+            typeof failure==='string' && /^[a-z_]{1,60}$/.test(failure) &&
+            failure===segment.failure && segment.interruption?.failure===failure &&
+            syncedHead?.pending===0 && syncedHead.seq===audit.progress().sequence,'unsafe_interruption');
+          const marker = audit.interrupt();
+          authorized();
+          interruption = failure;
+          segment.fence = {time:now(),...marker};
+          save();
+        };
         const register = async ({id,instance_id,turn,action_request_id,action,parameters}) => {
           await queue;
           if (needsRunningGrant(action)) advancing();
@@ -387,6 +403,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           registering = true;
           const request = {id,instance_id,turn,action_request_id,action,parameters};
           try {
+            checked(audit.mayRegister(request),'unsafe_shutdown');
             const action_digest = actionDigest(request);
             const ack = await command(control,task,'register',{...request,generation:grant.generation});
             checked(ack.registered===true && ack.action_request_id===action_request_id &&
@@ -401,7 +418,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           } finally { registering = false; }
         };
         const running = execute({segment,task:previous,token,...(recordMode==='managed' && !protect && {register}),signal:aborter.signal,timeoutMs:softMs+graceMs,
-          onSession,onTool});
+          onSession,onTool,onInterruption});
         const result = await Promise.race([running,timeout]);
         // No event or in-flight registration may alter evidence during final verification.
         aborter.abort();
@@ -410,8 +427,12 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         clock.clearTimeout(hardTimer);
         segment.runtime = result.status;
         segment.blocked = result.blocked;
-        if (result.status!=='completed' || result.blocked) fail(result.blocked ? 'model_blocked' : 'runtime_failed');
-        if (recordMode==='managed' && !protect) {
+        if (interruption) {
+          if (result.status!=='interrupted' || result.failure!==interruption || segment.failure!==interruption ||
+              result.blocked) fail('interruption_mismatch');
+        } else if (result.status!=='completed' || segment.interruption || result.blocked)
+          fail(result.blocked ? 'model_blocked' : 'runtime_failed');
+        if (recordMode==='managed' && !protect && !interruption) {
           const head = segment.privateHead;
           if (!head || !Number.isSafeInteger(head.seq) || head.seq<1 || !/^[a-f0-9]{64}$/.test(head.hash))
             fail('missing_private_head');
@@ -420,13 +441,18 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         Object.assign(segment,evidence);
         segment.timed = timed;
         const request = requested();
-        if (!timed && !request && evidence.turn !== limit) fail('wrong_turn');
-        if (!evidence.closed && (request || timed==='deadline' || (finish!=='handoff' && !timed))) fail('pause_missing');
-        if (evidence.closed && !timed && !request && finish==='handoff') fail('unexpected_close');
+        if (interruption) {
+          if (!evidence.closed || evidence.turn!==segment.fence.turn) fail('interruption_not_paused');
+        } else {
+          if (!timed && !request && evidence.turn !== limit) fail('wrong_turn');
+          if (!evidence.closed && (request || timed==='deadline' || (finish!=='handoff' && !timed))) fail('pause_missing');
+          if (evidence.closed && !timed && !request && finish==='handoff') fail('unexpected_close');
+        }
         await queue;
         if (!error) await archive({...evidence,phase:evidence.closed?'final':'handoff'});
         checked(!error && final, error || 'missing_archive');
         checked(final.latest_save===evidence.latest_save,'wrong_save');
+        if (interruption) checked(final.pause_state_sha256===evidence.state_sha256,'pause_unconfirmed');
         const next = {...evidence,recordMode,title:task.title,created:final.created,generation:segment.generation,
           grant_request_id:segment.grant_request_id,status:evidence.closed?'paused':'active'};
         const after = await command(control,{...task,id:evidence.id},'status');
@@ -439,9 +465,16 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
         checked(!error,error);
         Object.assign(next,{version:final.version,
           hash:final.executions.hash});
-        if (!protect) await verifyPlayer({...task,...next},verifyPrivate);
-        segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
-        segment.status = 'verified';
+        if (interruption) {
+          // The host pause is verified. Never certify interrupted private
+          // memory, a completed turn goal or a resumable segment.
+          Object.assign(next,{status:'interrupted',pause_verified:true});
+          Object.assign(segment,{status:'interrupted',reason:interruption,pause_verified:true,revoked:true});
+        } else {
+          if (!protect) await verifyPlayer({...task,...next},verifyPrivate);
+          segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
+          segment.status = 'verified';
+        }
         Object.assign(task,next,{reason:segment.reason});
       } catch (e) {
         fail(e.lifecycle || 'operation_interrupted');

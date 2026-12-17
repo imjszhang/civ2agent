@@ -192,7 +192,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.1.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.2.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 
@@ -209,6 +209,8 @@ One execution segment can include many independent model calls. The player progr
 Provide a gateway origin without `/mcp`, the absolute path to a regular administrator token file, an absolute archive root and a stable source ID. The read-only preflight checks the administrator role, protocol, tools, execution records and occupancy. It does not issue a player grant. Confirm the player role separately for each segment. Keep the administrator token, client object and archive away from the model.
 
 Pass `client.control`, `client.sync`, `stateDigest` and the player program's `execute` callback to [runTask](cli/lifecycle.mjs). Call `await skillText()` for the operating instructions. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play. Before resuming, call `await client.verifyLocal(task)` on the original task record. This checks the local archive without reading the token file or connecting to the gateway. Remote ownership and live state still need to match.
+
+If the model stops unexpectedly, first disconnect it and drain accepted callbacks. The executor records the same fixed error code in `segment.failure` and `segment.interruption.failure`, then calls `onInterruption(code)` under the original grant. Repeat the visible dialog, state and lease checks. Only a matching, unambiguous city screen may be closed once. Managed mode still requires registration. After verifying a clear board, pause on that same turn, confirm exit and release the lease. Return `{status:'interrupted',failure:code}` only after these checks. The supervisor independently checks the pause snapshot, execution head and revocation. The remote game is paused while the local task stays `interrupted` with `pause_verified: true`. This task cannot resume. Leave unresolved activity for inspection. Never use a new protect grant to issue a game action.
 
 ### Take manual control
 

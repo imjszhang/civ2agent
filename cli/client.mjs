@@ -5,6 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 export { runTask, inspectTask } from './lifecycle.mjs';
+export { openPlayer } from './player-transport.mjs';
+import { gatewayOrigin } from './player-transport.mjs';
 
 // The gateway assigns globally unique opaque references on first observation.
 // The private archive uses separate slot spaces for cities and units. Map
@@ -49,11 +51,7 @@ export async function skillText() {
 const script = fileURLToPath(new URL('./civ2lifecycle.py', import.meta.url));
 
 export function createClient({url, credential, root, hostId}) {
-  let endpoint;
-  try { endpoint = new URL(url); } catch { throw Error('invalid gateway origin'); }
-  if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password ||
-      endpoint.pathname !== '/' || endpoint.search || endpoint.hash)
-    throw Error('invalid gateway origin');
+  const origin = gatewayOrigin(url);
   if (typeof credential !== 'string' || !isAbsolute(credential) || typeof root !== 'string' ||
       !isAbsolute(root) || typeof hostId !== 'string' || !hostId.trim())
     throw Error('expected absolute credential and archive paths and a host ID');
@@ -62,7 +60,7 @@ export function createClient({url, credential, root, hostId}) {
     return new Promise((resolve, reject) => {
       const input = JSON.stringify(payload);
       const args = ['-E', '-s', '-B', '-X', 'utf8', script, op,
-        '--url', endpoint.origin, '--credential', credential, '--root', root, '--host-id', hostId];
+        '--url', origin, '--credential', credential, '--root', root, '--host-id', hostId];
       const child = execFile('python3', args, { timeout: 125000 }, (error, stdout, stderr) => {
         if (error) {
           const reason = stderr.match(/^lifecycle failed: (\w+)\s*$/)?.[1] || 'transport';

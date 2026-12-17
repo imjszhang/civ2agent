@@ -1,7 +1,7 @@
 {
   "name": "civ2agent-client",
-  "version": "2.0.0",
-  "description": "Trusted Civ2 v2 execution, lifecycle and POSIX archive client",
+  "version": "2.1.0",
+  "description": "Civ2 v2 player transport, lifecycle and POSIX archive client",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,7 @@
   "exports": "./cli/client.mjs",
   "files": [
     "cli/client.mjs",
+    "cli/player-transport.mjs",
     "cli/lifecycle.mjs",
     "cli/lifecycle-evidence.mjs",
     "cli/civ2lifecycle.py",

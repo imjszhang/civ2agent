@@ -1,11 +1,10 @@
-// Trusted client for one named game across independent agent processes.
-// control and sync run in the supervisor only. execute receives a single
-// short-lived player bearer and emits native receipts via onSession/onTool.
+// The supervisor owns control and sync. A segment has one player MCP session
+// and can span any number of model calls. Only the transport supplies receipts.
 import { appendFileSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { digest, observeSegment } from './lifecycle-evidence.mjs';
+import { digest, needsRunningGrant, observeSegment } from './lifecycle-evidence.mjs';
 
 // Same wire fingerprint as the gateway. Bind opaque player references before
 // their translation to native city/unit slots, without hashing credentials.
@@ -351,13 +350,38 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           },softMs+graceMs);
         });
         checked(!requested(),'interrupted');
-        // No callback from a late executor may modify evidence after timeout.
-        // Revoke is separately fenced by generation and by the gateway's busy bit.
-        const active = callback => (...args)=>{ if (!aborter.signal.aborted) callback(...args); };
+        // The executor must await the audit before sending the next request.
+        // Stop/rotation still permits necessary window answers and cleanup.
+        function authorized() {
+          checked(!error && !aborter.signal.aborted,error || 'executor_cancelled');
+        }
+        function advancing() {
+          checked(!timed && !requested() && !audit.progress().stopping,'interrupted');
+        }
+        function onSession(id) {
+          authorized();
+          audit.onSession(id);
+          authorized();
+        }
+        async function onTool(name,phase,value) {
+          if (aborter.signal.aborted) return;
+          if (phase==='started' && name!=='release') {
+            await queue;
+            authorized();
+            if (needsRunningGrant(name)) advancing();
+          }
+          audit.onTool(name,phase,value);
+          if (name!=='release') {
+            await queue;
+            authorized();
+          }
+        }
         // Only this supervisor holds management credentials. Action parameters
         // travel to the gateway, never to the public progress stream.
         let registering = false;
         const register = async ({id,instance_id,turn,action_request_id,action,parameters}) => {
+          await queue;
+          if (needsRunningGrant(action)) advancing();
           checked(recordMode==='managed' && !protect && !error && !aborter.signal.aborted && granted && !registering,
             'registration_unavailable');
           registering = true;
@@ -377,7 +401,7 @@ export async function runTask({dir,name,op,target,timeMs,budget=9999,changeAt,se
           } finally { registering = false; }
         };
         const running = execute({segment,task:previous,token,...(recordMode==='managed' && !protect && {register}),signal:aborter.signal,timeoutMs:softMs+graceMs,
-          onSession:active(audit.onSession),onTool:active(audit.onTool)});
+          onSession,onTool});
         const result = await Promise.race([running,timeout]);
         // No event or in-flight registration may alter evidence during final verification.
         aborter.abort();

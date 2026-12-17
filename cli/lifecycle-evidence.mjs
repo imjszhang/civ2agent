@@ -6,6 +6,8 @@ export const digest = value => createHash('sha256').update(value).digest('hex');
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
 const writes = new Set([...actions,'start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
+// A stop can only drain an already active window and close the game.
+export const needsRunningGrant = name => (writes.has(name) && !popup.has(name) && name!=='close_game');
 const identifiers = ['id','record_mode','request_id','session_id','instance_id','latest_save','loaded','error','raw_error','effect','pending_action'];
 const flags = ('ok turn year player_view protocol execution_records busy running connected inGame in_game recovery_required admitted dispatched ' +
   'verified record_seq game_pid active attached pause_verified saved exited restored unlocked status turn_limit action_turn_limit ' +
@@ -61,9 +63,10 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
   const sync = phase => archive({...progress(),phase});
-  function onSession(nativeId) {
-    if (!nativeId || typeof nativeId !== 'string' || segment.session_sha256) return fail('invalid_session');
-    segment.session_sha256 = digest(nativeId);
+  function onSession(mcpSessionId) {
+    if (!mcpSessionId || typeof mcpSessionId !== 'string' || segment.session_sha256) return fail('invalid_session');
+    segment.session_kind = 'mcp';
+    segment.session_sha256 = digest(mcpSessionId);
     if (!unique('session_sha256', segment.session_sha256)) fail('reused_session');
   }
 
@@ -92,6 +95,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         (name === 'resume_game' && (mode !== 'paused' || bound))) fail('unexpected_game_switch');
     if (actions.has(name) && !ready() &&
         !(popup.has(name) && bound && (checked || mode === 'new'))) fail('write_before_verification');
+    if (phase==='started' && task.recordMode==='managed' && actions.has(name) && pending?.action!==name)
+      fail('unregistered_action');
     if (name === 'close_game' && (!ready() || !board)) fail('close_without_evidence');
     if (phase === 'started') return event(row);
     if (phase !== 'completed') return;

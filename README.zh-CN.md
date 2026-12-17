@@ -164,7 +164,7 @@ python cli\civ2ctl.py end-turn
 
 ## 观察页和 MCP
 
-在运行游戏的 Windows 主机上启动网关。**自动玩由 MCP 客户端发起并决策**，客户端可以运行在本机或另一台电脑上。网关通过 `civ2session.py` 和 `civ2ctl.py` 执行游戏操作。观察页用于观战、复盘和手动干预，不启动 Agent。
+在运行游戏的 Windows 主机上启动网关。**玩家程序通过 MCP 开局并执行核验过的决定**，客户端可以运行在本机或另一台电脑上。网关通过 `civ2session.py` 和 `civ2ctl.py` 执行游戏操作。观察页用于观战、复盘和手动干预，不启动 Agent。
 
 ```text
 cd dashboard
@@ -192,19 +192,23 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.0.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.1.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
 ```js
-import { createClient, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
+import { createClient, openPlayer, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
 const client = createClient({ url, credential, root, hostId });
 const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
+每段由玩家程序的 `execute` 使用 `runTask` 提供的临时令牌和回调执行 `await openPlayer({url, token, signal, onSession, onTool})`。首先执行 `await player.call('server_info')`。后续调用逐一等待完成，受管模式下每项动作还要先等待可信端确认登记。结束时核实租约已交还，在 `finally` 中调用 `await player.close()`。遇到通信中断，先按原编号核实请求。
+
+一个执行阶段可以多次调用模型。玩家程序准备可见局面、校验决定、调用游戏接口，根据真实 MCP 回执核实游戏执行。模型只接收决策上下文，不持有令牌、租约或 MCP 连接。
+
 `url` 是不带 `/mcp` 的网关源地址，`credential` 是管理员令牌普通文件的绝对路径，`root` 是本地归档根目录的绝对路径，`hostId` 是稳定的来源标识。只读预检检查管理角色、协议、工具、执行记录能力及占用状态，不授予玩家权限。每段另行确认玩家角色。禁止把管理凭据、客户端对象或归档交给模型。
 
-向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和运行时适配函数 `execute`。用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
+向[生命周期模块](cli/lifecycle.mjs)的 `runTask` 传入 `client.control`、`client.sync`、`stateDigest` 和玩家程序的 `execute` 函数。用 `await skillText()` 取得操作手册。通过 `new` 或 `resume` 设置目标回合或总时限，并单独设置每段的执行预算。`inspectTask` 可查看进度、请求 `pause` 或 `stop`。两种请求均保留可接续的进度。续玩前将原任务记录传给 `await client.verifyLocal(task)`，离线核对本地版本，无需读取令牌或连接网关。下一步仍须核对远端归属和现场。
 
 ### 在观察页手动干预
 

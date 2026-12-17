@@ -1,6 +1,6 @@
 # 连接与操作
 
-可信程序为本段单独签发短期凭据，向实际网关发送带 Bearer 的 HEAD /mcp，必须返回 204 和 X-Civ2-Access 为 player。不要将凭据放入报告、提示词、网址或任务记录。
+下文均为玩家程序的职责。每段打开一个真实 MCP 会话，本段内的各次模型调用仅用于决策。可信程序为本段单独签发短期凭据，向实际网关发送带 Bearer 的 HEAD /mcp，必须返回 204 和 X-Civ2-Access 为 player。不要将凭据放入报告、提示词、网址或任务记录。
 
 通过同一玩家连接读取 server_info。核实 access=player、protocol=6、player_view=1、execution_records=2、record_mode 与本段授权一致，并核对工具列表。检查 read_game、list_games 和 game_status。不可跨局接管。
 

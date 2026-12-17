@@ -164,7 +164,7 @@ Inside a match folder:
 
 ## Dashboard and MCP
 
-Start the gateway on the Windows computer running the game. **An MCP client initiates automated play and decides each move.** It can run on the game host or another computer. The gateway executes game commands through `civ2session.py` and `civ2ctl.py`. The dashboard lets you watch, review and intervene manually. It never launches an agent.
+Start the gateway on the Windows computer running the game. **The player program starts games and executes validated decisions over MCP.** It can run on the game host or another computer. The gateway executes game commands through `civ2session.py` and `civ2ctl.py`. The dashboard lets you watch, review and intervene manually. It never launches an agent.
 
 ```text
 cd dashboard
@@ -192,19 +192,23 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.0.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.1.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 
 ```js
-import { createClient, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
+import { createClient, openPlayer, inspectTask, runTask, skillText, stateDigest } from 'civ2agent-client';
 const client = createClient({ url, credential, root, hostId });
 const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
-Provide a gateway origin without `/mcp`, the absolute path to a regular administrator token file, an absolute archive root and a stable source ID. The read-only preflight checks the administrator role, protocol, tools, optional library entries and occupancy. It does not issue a player grant. Confirm the player role separately for each segment. Keep the administrator token, client object and archive away from the model.
+For each segment, the player's `execute` opens one connection with `await openPlayer({url, token, signal, onSession, onTool})` using the temporary bearer and callbacks supplied by `runTask`. Start with `await player.call('server_info')`. Await every call, including the supervisor's registration of each managed action. Verify release before exiting and call `await player.close()` in a `finally` block. Transport errors stop execution. Check the original request ID before recovery.
 
-Pass `client.control`, `client.sync`, `stateDigest` and your runtime's `execute` callback to [runTask](cli/lifecycle.mjs). Call `await skillText()` for the operating instructions. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play. Before resuming, call `await client.verifyLocal(task)` on the original task record. This checks the local archive without reading the token file or connecting to the gateway. Remote ownership and live state still need to match.
+One execution segment can include many independent model calls. The player program prepares visible context, validates decisions and sends gameplay requests. Only its MCP connection supplies game receipts. Keep credentials, leases and transport objects out of all model calls.
+
+Provide a gateway origin without `/mcp`, the absolute path to a regular administrator token file, an absolute archive root and a stable source ID. The read-only preflight checks the administrator role, protocol, tools, execution records and occupancy. It does not issue a player grant. Confirm the player role separately for each segment. Keep the administrator token, client object and archive away from the model.
+
+Pass `client.control`, `client.sync`, `stateDigest` and the player program's `execute` callback to [runTask](cli/lifecycle.mjs). Call `await skillText()` for the operating instructions. `runTask` supports `new` and `resume` with a target turn or time limit and a separate per-segment budget. `inspectTask` can check progress or request `pause` or `stop`. Both requests preserve the game for later play. Before resuming, call `await client.verifyLocal(task)` on the original task record. This checks the local archive without reading the token file or connecting to the gateway. Remote ownership and live state still need to match.
 
 ### Take manual control
 

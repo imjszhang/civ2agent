@@ -68,12 +68,12 @@ function simulated(t) {
       assert(tokens.has(digest(token)));
       const r = current;
       const i = ++segmentCount;
-      onSession('native-session-'+i);
+      await onSession('mcp-session-'+i);
       let request = 0;
       const rid = ()=>s.runId+'-'+ ++request;
       async function emit(name,fields={}) {
-        onTool(name,'started');
-        onTool(name,'completed',{ok:true,...fields});
+        await onTool(name,'started');
+        await onTool(name,'completed',{ok:true,...fields});
         await new Promise(resolve=>setImmediate(resolve));
       }
       await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,record_mode:s.recordMode});
@@ -165,7 +165,7 @@ test('rotate live, pause after change, resume, switch to B, then reload A withou
   assert.equal(last.title,first.title);
   assert.equal(calls.filter(op=>op==='grant').length,5);
   for (const file of ['task.json','archive.jsonl','events.jsonl'])
-    assert.doesNotMatch(readFileSync(join(config.dir,'A',file),'utf8'),/secret-lease|native-session/);
+    assert.doesNotMatch(readFileSync(join(config.dir,'A',file),'utf8'),/secret-lease|mcp-session/);
   await assert.rejects(runTask(config),{code:'EEXIST'});
 });
 
@@ -267,9 +267,9 @@ test('wrong remote identity blocks resumption before grant',async t=>{
 for (const complete of [false,true]) test('first-turn crash, verified initial board '+complete,async t=>{
   const {config,calls,tasks} = simulated(t);
   const execute = config.execute;
-  config.execute = async input=>execute({...input,onTool(name,phase,value){
+  config.execute = async input=>execute({...input,async onTool(name,phase,value){
     if (name==='state' && !complete) throw Error('process exited');
-    input.onTool(name,phase,value);
+    await input.onTool(name,phase,value);
     if (name==='state' && phase==='completed') throw Error('process exited');
   }});
   const first = await runTask(config);
@@ -330,9 +330,9 @@ test('live handoff does not accept a stale grant generation',async t=>{
 test('a command without its completion never qualifies as a verified pause',async t=>{
   const {config} = simulated(t);
   const execute = config.execute;
-  config.execute = async input=>execute({...input,onTool(name,phase,value) {
+  config.execute = async input=>execute({...input,async onTool(name,phase,value) {
     if (name==='end-turn' && phase==='completed') return;
-    input.onTool(name,phase,value);
+    await input.onTool(name,phase,value);
   }});
   const task = await runTask(config);
   assert.equal(task.status,'recovery_required');
@@ -356,8 +356,8 @@ test('a pause archive must match the execution head as well as the turn',async t
 test('changing only the current selection is insufficient evidence for a production change',async t=>{
   const {config} = simulated(t);
   const execute = config.execute;
-  config.execute = async input=>execute({...input,onTool(name,...args){
-    input.onTool(name==='produce'?'activate':name,...args);
+  config.execute = async input=>execute({...input,async onTool(name,...args){
+    await input.onTool(name==='produce'?'activate':name,...args);
   }});
   const task = await runTask(config);
   assert.equal(task.reason,'missing_change');
@@ -369,13 +369,15 @@ test('different state on an otherwise valid reload immediately stops the grant',
   const paused = await runTask(config);
   assert.equal(paused.status,'paused');
   const execute = config.execute;
-  config.execute = async input=>execute({...input,onTool(name,phase,value) {
-    input.onTool(name,phase,name==='state' && value ? {...value,city:'different'} : value);
+  config.execute = async input=>execute({...input,async onTool(name,phase,value) {
+    await input.onTool(name,phase,name==='state' && value ? {...value,city:'different'} : value);
   }});
   const task = await runTask({...config,op:'resume',changeAt:undefined});
   assert.equal(task.status,'recovery_required');
   assert.equal(task.reason,'state_mismatch');
-  assert.equal(task.segments.at(-1).sequence,paused.sequence);
+  // A failed audit stops the executor at state(), before segment completion.
+  assert.equal(task.segments.at(-1).observed.sequence,paused.sequence);
+  assert.equal(task.segments.at(-1).observed.closed,false);
 });
 
 test('unresponsive executor is fenced at the hard deadline, late events are ignored',async t=>{
@@ -393,7 +395,7 @@ test('unresponsive executor is fenced at the hard deadline, late events are igno
   assert.equal(task.segments[0].runtime,'timed_out');
   const file = join(config.dir,'A','task.json');
   const before = readFileSync(file,'utf8');
-  late.onTool('start_game','completed',{ok:true,id:'not-authorized'});
+  await late.onTool('start_game','completed',{ok:true,id:'not-authorized'});
   assert.equal(readFileSync(file,'utf8'),before);
   assert.equal(calls.filter(op=>op==='grant').length,1);
   assert.equal(calls.filter(op=>op==='revoke').length,1);
@@ -402,9 +404,9 @@ test('unresponsive executor is fenced at the hard deadline, late events are igno
 test('a lost close response requires the same observed board at the new P save',async t=>{
   const {config,calls} = simulated(t);
   const execute = config.execute;
-  config.execute = async input=>execute({...input,onTool(name,phase,value) {
+  config.execute = async input=>execute({...input,async onTool(name,phase,value) {
     if (name==='close_game' && phase==='completed') throw Error('lost close reply');
-    input.onTool(name,phase,value);
+    await input.onTool(name,phase,value);
   }});
   const first = await runTask(config);
   assert.equal(first.status,'recovery_required');
@@ -497,9 +499,9 @@ test('managed action registrations need a matching, newly recorded host result, 
       const {id,instance_id,turn}=r;
       await register({id,instance_id,turn,action:'respond',action_request_id:'window',parameters:{}});
       if(!fields)return;
-      onTool('respond','started');
+      await onTool('respond','started');
       if(fields.record_seq===2)r.seq++;
-      onTool('respond','completed',{ok:false,turn_before:turn,dispatched:false,request_id:'window',...fields});
+      await onTool('respond','completed',{ok:false,turn_before:turn,dispatched:false,request_id:'window',...fields});
     };
     const result=await runTask({...config,recordMode:'managed',target:2,changeAt:undefined});
     assert.equal(result.reason,reason);
@@ -620,4 +622,53 @@ test('mixed manifests and mixed server versions stop the task',async t=>{
     assert.equal(result.status,'recovery_required');
     assert.equal(result.reason,fault==='manifest'?'sync_failed':'invalid_player_scope');
   }
+});
+
+test('one transport supports multiple independent decisions without reclaiming the lease',async t=>{
+  const {config,calls}=simulated(t);
+  const sessions=[];
+  config.afterTurn=async ({segment})=>{
+    assert.equal(segment.session_kind,'mcp');
+    sessions.push(segment.session_sha256);
+  };
+  const result=await runTask({...config,target:4,budget:4,changeAt:undefined,recordMode:'managed'});
+  assert.equal(result.status,'paused',result.reason);
+  assert.equal(calls.filter(c=>c==='grant').length,1);
+  assert.equal(calls.filter(c=>c==='register').length,3);
+  assert.equal(sessions.length,3);
+  assert.deepEqual([...new Set(sessions)],[digest('mcp-session-1')]);
+});
+
+for (const recordMode of ['generic','managed']) test(recordMode+' waits for pending archive before another write', async t=>{
+  const {config,calls}=simulated(t);
+  const sync=config.sync;
+  const result=await runTask({...config,recordMode,target:4,budget:4,changeAt:undefined,
+    sync:async payload=>{
+      if (payload.phase==='checkpoint') {
+        await new Promise(resolve=>setTimeout(resolve,80));
+        throw Error('archive offline');
+      }
+      return sync(payload);
+    }});
+  assert.equal(result.status,'recovery_required');
+  assert.equal(result.reason,'sync_failed');
+  assert.equal(calls.filter(c=>c==='register').length,recordMode==='managed'?1:0);
+  const events=readFileSync(join(config.dir,'A','events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(e=>e.name==='end-turn').map(e=>e.phase),['started','completed']);
+  assert.equal(result.segments[0].observed.turn,2);
+});
+
+test('a stop arriving during managed registration fences a late action before transmission',async t=>{
+  const {config,calls}=simulated(t);
+  const control=config.control;
+  const result=await runTask({...config,recordMode:'managed',target:2,changeAt:undefined,control:async payload=>{
+    const r=await control(payload);
+    if (payload.op==='register') await inspectTask({...config,op:'stop'});
+    return r;
+  }});
+  assert.equal(result.status,'recovery_required');
+  assert.equal(result.reason,'interrupted');
+  assert.equal(calls.filter(c=>c==='register').length,1);
+  assert.doesNotMatch(readFileSync(join(config.dir,'A','events.jsonl'),'utf8'), /end-turn/);
+  assert.equal(result.segments[0].revoked,true);
 });

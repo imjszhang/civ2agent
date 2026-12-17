@@ -504,3 +504,46 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
     await player.client.close();
   }
 });
+
+test("the packaged player connects to the real gateway with a distinct granted MCP session", async t => {
+  const clientUrl = new URL("../../cli/client.mjs", import.meta.url);
+  const {openPlayer} = await import(clientUrl.href);
+  const dir = await mkdtemp(path.join(tmpdir(), "civ-transport-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = opts(dir);
+  await writeFile(options.ctl, 'console.log(JSON.stringify({ok:true,tools:[]}))');
+  const server = await startDashboard(options);
+  t.after(() => server.close());
+  const owner = await connect(server.url, admin);
+  const sessions: string[] = [], receipts: string[] = [];
+  const args = {
+    url:server.url,
+    onSession: (sid:string) => sessions.push(sid),
+    onTool: (name:string, phase:string) => receipts.push(name + "/" + phase),
+  };
+  try {
+    await assert.rejects(openPlayer({...args, token:admin}), /wrong_player_role/);
+    assert.equal(sessions.length,0);
+    const token_sha256 = createHash("sha256").update(access).digest("hex");
+    const grant = await owner.call("lifecycle_control", {
+      op:"grant", task_id:id, token_sha256, request_id:randomUUID(), record_mode:"managed"
+    });
+    assert.equal(grant.granted,true);
+    const player = await openPlayer({...args, token:access});
+    try {
+      assert.equal(sessions.length,1);
+      assert.notEqual(sessions[0],owner.transport.sessionId);
+      assert.equal((await player.call("server_info")).record_mode,"managed");
+      assert.equal((await player.call("game_status")).error,"illegal");
+      const {lease} = await player.call("claim",{client:"transport"});
+      assert.ok(lease);
+      assert.equal((await player.call("release",{lease})).ok,true);
+      assert.deepEqual(receipts, ["server_info","game_status","claim","release"]
+        .flatMap(k => [k+"/started", k+"/completed"]));
+    } finally { await player.close(); }
+    const result = await fetch(server.url+"/mcp", {
+      method:"DELETE", headers:{authorization:"Bearer "+access,"mcp-session-id":sessions[0]},
+    });
+    assert.equal(result.status,404);
+  } finally { await owner.client.close(); }
+});

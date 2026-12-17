@@ -2,7 +2,7 @@
 
 2026-12-16 更新。管道协议 6，玩家视角版本 `player_view=1`。字段名见 [protocol/schema.json](protocol/schema.json)。
 
-Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部游戏模型只使用[玩家 MCP](#玩家与管理员)，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
+Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部玩家程序通过[玩家 MCP](#玩家与管理员)执行游戏动作，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
 
 ## 三条规则
 
@@ -298,7 +298,7 @@ python civ2agent\cli\civ2session.py list
 - `session.json`：状态（`setup`、`starting`、`active`、`closing`、`paused`、`resuming`、`interrupted`、`ended`、`failed`）、spec、开局时每个对话框选了什么、文明和领袖、现在的回合、存档列表、执行记录版本及模式。
 - `spec.json` 为本局的开局参数。
 - `executions/` 保存逐回合执行记录和链头。玩家使用的知识和决定留在玩家设备上。
-- `log.jsonl`：这局里每次 `civ2ctl.py`、`civ2session.py` 调用的请求和响应（`state` 只记概要）。`turns.jsonl`：每回合一行。`runs.jsonl`、`runs/`：每段 agent 运行的结果和记录。`runs.jsonl` 的 `rule_hash` 是该段启动时 `agent/rule.md` 的 SHA-256，未启用时为 `null`。替换前的法则摘要记在 `agent/rules/log.jsonl` 的 `hash`。老记录可缺少这两个字段。
+- `log.jsonl`：这局里每次 `civ2ctl.py`、`civ2session.py` 调用的请求和响应（`state` 只记概要）。`turns.jsonl`：每回合一行。
 - `pauses/<uuid>.json.gz` 保存每次受管暂停时去掉租约的玩家局面。`session.json` 的 `pause` 记录 `save`、`turn`、`instance_id`、`snapshot`、压缩文件 `sha256` 及当时执行链的 `seq` 和 `hash`。`saved_seq` 和 `saved_hash` 指向最新原生档实际写入时的决策位置。单独存在 `pause` 无法证明本局已退出，续玩时可以保留上一次的暂停证据。
 - `saves/`：只放 .SAV，包括游戏自己的自动存档。游戏读档时会把存档所在目录当作覆盖目录（那里有 GAME.TXT 就用它），所以这里不能放别的。
 - `backup/`：每个实例在独立子目录中保存原件。当前实例的 manifest.json 包含安装路径和逐文件哈希，清单哈希写入 session.json。
@@ -340,7 +340,7 @@ npm start
 
 ### 玩家与管理员
 
-外部 Agent 仅使用玩家凭据，须使用[分段授权](#跨会话管理同一局)。在启动模型前，由可信客户端携带候选玩家令牌发送 `HEAD /mcp`，不带 `Mcp-Session-Id`。网关鉴权成功返回 HTTP 204，响应头 `X-Civ2-Access` 为 `player` 或 `admin`。仅在收到 `X-Civ2-Access: player` 时向玩家 MCP 客户端配置该令牌。返回管理角色、标记缺失、认证失败或其他响应时停止接入。预检不会创建 MCP 会话、领取租约或操作游戏。禁止把管理凭据交给模型。
+外部玩家程序的执行器仅使用玩家凭据，须使用[分段授权](#跨会话管理同一局)。在启动模型前，由可信客户端携带候选玩家令牌发送 `HEAD /mcp`，不带 `Mcp-Session-Id`。网关鉴权成功返回 HTTP 204，响应头 `X-Civ2-Access` 为 `player` 或 `admin`。仅在收到 `X-Civ2-Access: player` 时向玩家 MCP 客户端配置该令牌。返回管理角色、标记缺失、认证失败或其他响应时停止接入。预检不会创建 MCP 会话、领取租约或操作游戏。禁止把玩家或管理凭据交给模型。
 
 `DASHBOARD_TOKEN` 供管理端使用。只监听回环地址且未设置令牌时，本地访问拥有管理权限，分段授权不可用。玩家凭据限本段使用，不能通过环境变量设置永久玩家令牌。
 
@@ -366,7 +366,7 @@ npm start
 
 ### 跨会话管理同一局
 
-可信客户端通过管理 MCP 工具 `lifecycle_control` 管理分段授权。此工具要求已配置的 `DASHBOARD_TOKEN`，无需游戏租约。模型只获得本段玩家 Bearer。每次换段都重新预检角色并建立新的 MCP 会话。
+可信客户端通过管理 MCP 工具 `lifecycle_control` 管理分段授权。此工具要求已配置的 `DASHBOARD_TOKEN`，无需游戏租约。玩家程序的执行器独占本段玩家 Bearer。每次换段都重新预检角色并建立新的 MCP 会话。
 
 - `task_id` 是可信客户端持久保存的任务编号，由 1–100 个 ASCII 字母、数字或 `._:-` 组成。任务只在本段玩家成功 `start_game` 后绑定一局。导入目录、对局标题、存档和局号都不能建立授权。
 - `id` 与创建时间、原标题标识同一局。运行实例由 `instance_id` 和 `game_pid` 核对。交接保留现场，暂停重载换实例。执行编号 `runId` 每段更新，只用于标识本段，开局后保留原对局标题。
@@ -387,7 +387,7 @@ npm start
 #### 独立执行记录 v2
 
 - 只接受 `server_info.execution_records=2`。每次 `grant` 都指定原模式 `managed` 或 `generic`，玩家用 `server_info.record_mode` 复核。缺失、跨模式、无版本对局、混用新旧字段一律拒绝。
-- 两种 v2 模式都无需主机攻略库。开局只提供游戏参数、标题和授权所需字段。策略、法则、计划、步骤、理由和笔记保留在玩家端，主机拒绝附带这些字段的请求。游戏动作仍由玩家直接调用 MCP。通用模式无需登记，受管模式执行下面的单次登记。
+- 两种 v2 模式都无需主机攻略库。开局只提供游戏参数、标题和授权所需字段。策略、法则、计划、步骤、理由和笔记保留在玩家端，主机拒绝附带这些字段的请求。游戏动作由玩家程序调用 MCP。通用模式无需登记，受管模式执行下面的单次登记。
 - 玩家端先将本次意图与依据持久化。可信端用 `lifecycle_control` 的 `register` 传任务、授权代次 `generation`、局号、实例、回合、动作名 `action`、本次动作的 `action_request_id` 和 `parameters`。参数只含玩家可见的动作参数，如 `unit`、`dialog_id`，不含身份、请求编号、回合或租约。管理调用有自己独立的 `request_id`。网关对 `["mcp",动作名,{...parameters,id,instance_id,turn}]` 逐层按键排序、按紧凑 JSON 的 UTF-8 字节计算 SHA-256。
 - 核实回执并落盘后，玩家在同一授权和租约下调用对应游戏工具，使用登记的动作编号作为 `request_id`，逐项原样提供参数。连续弹窗的每一页、补确认都要独立登记。未登记、错号、参数变化、过期引用或旧租约不能派发。回包不明时先用 `status(action_request_id)` 核对登记、用 `read_game(request_id)` 核对实际写入。登记被消费不等于动作已经生效。禁止换号盲重试。
 - 主机对局以 `session.turn_records=2` 和 `session.record_mode` 标记，在 `executions/TNNNN.jsonl` 和 `executions/head.json` 维护执行记录。记录类型为 `intent`、`result`、`arrival`、`resolution`。受管意图保留 `action_digest`。原生存档和原始日志仍仅供可信端归档。所有可玩局都需要完整的执行记录格式。
@@ -537,7 +537,8 @@ printf '%s\n' '{"op":"status","task_id":"example-task"}' |
 
 - `runTask({dir,name,op,recordMode,...})` 使用本机独立的 `<dir>/<name>/`。`name` 可用 1–64 个 ASCII 字母、数字、下划线或连字符。`new` 创建任务，`resume` 继续已核实的 `active` 或 `paused` 任务。`target` 指目标回合，`timeMs` 指本次执行总时限（毫秒），新建时至少给一个。`budget` 是每段最多推进的回合数，默认 9999。`segmentMs` 默认 42 分钟，`graceMs` 默认 3 分钟用于安全收尾。分段预算耗尽可移交现场，达到总目标则请求暂停。可选 `changeAt` 指定早于 `target` 的回合，要求本回合内完成可核实的变更并以 P 档暂停。超过宽限期仍无完整证据时保留 `recovery_required`。 必须显式指定模式。传 `yieldOnHandoff=true` 时，在原地交接核验通过后返回，由可信调用方决定何时重新接续。
 - `inspectTask({dir,name,op,control})` 支持 `status`、`pause` 和 `stop`。后两项对运行中的任务写入本次执行的请求，并在已授权时通知网关停止推进。请求送达后仍需等任务及远端核对完成。两者均保留可接续进度。
-- `execute` 接收本段凭据、`signal` 和执行期限。上报真实会话编号 `onSession(nativeId)` 及每次工具调用的 `onTool(name,phase,value)`，阶段为 `started` 和 `completed`。`stateDigest` 应对玩家可见局面作稳定摘要，保留实体关系。模型的总结不能代替工具回执。请将管理凭据、任务目录、原生档和完整归档与模型工作区隔离。
+- `execute` 接收本段凭据、`signal` 和执行期限。执行器调用 `openPlayer({url,token,signal,onSession,onTool})` 建立该段的玩家连接。初始化成功后传输层调用 `onSession(mcpSessionId)`，本机保存 `session_kind="mcp"` 和该编号的 SHA-256。一次连接可服务多次独立模型决策。每次 `await player.call(name,args)` 通过 `onTool(name,phase,value)` 记录请求发出前的 `started` 及接收有效结果后的 `completed`。包括错误在内的原始业务结果由调用方核实。传输失败或未收到对应回包时禁止重发，按原编号核对。
+- 传输层串行执行，每次请求前等待本次审计和前序必要归档，失败或超时后停止派发。每项受管动作在登记与执行之间也需要核对实际回执。退出前核实交回租约和现场，最后 `await player.close()` 关闭 MCP 传输连接。关闭传输连接不会代为退出游戏或交还租约。`stateDigest` 应对玩家可见局面作稳定摘要，保留实体关系。模型的总结不能代替工具回执。请将管理凭据、任务目录、原生档和完整归档与模型工作区隔离。
 - `task.json` 保存任务目标、原始身份、各段与最后核实的进度。`events.jsonl` 和 `archive.jsonl` 记录操作摘要与当时的归档结果。`sync` 接收 `id`、原标题 `title`、`turn`、`sequence`、`record_mode`、阶段和运行标识。返回本机版本、执行链进度及暂停证据。来源身份须保持一致。
 - 完整归档核对原始局号、标题、创建时间和来源。已保存的 T 档、P 档、回合快照和暂停快照按原字节保留，已有回合行及执行链只可追加。不可用缺失的远端历史覆盖本地档案。记录阶段允许归档尚待窗口处理的进度。交接、暂停和接续核对还要拒绝未来回合记录、缺失结果及仍未解决的 `effect=unknown`。单独的 `executions.pending=0` 只说明没有缺失结果行。
 - 断网、磁盘不足或校验冲突时停止继续推进，保留上次已核实的归档版本。排除故障后可只读补传。`runTask` 的 `reconcile` 在同一任务和授权代次下核对远端、归档和先前实测证据，必要时撤销匹配的旧授权。授权回包丢失时核对持久化的 `grant_request_id`。确认尚未绑定对局的授权请求可记录为 `not_started`。仍在运行的同局可用 `protect` 尝试只核对和安全暂停，禁止游戏行动。恢复报告另记入 `recovery.jsonl`。补传和复核不改写此前未通过的实时回执，不重发动作，不自动创建新局。

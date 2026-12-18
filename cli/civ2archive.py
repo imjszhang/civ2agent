@@ -119,7 +119,13 @@ def read_version(root, gid):
         target.parent.parent == root / "games" / ".versions" / gid and target.name == "data",
         "unexpected destination",
     )
-    meta = json.loads((target.parent / "manifest.json").read_text(), object_pairs_hook=record_check.archive_object)
+    return _read_data(target, gid)
+
+
+def _read_data(target, gid):
+    index = target.parent / "manifest.json"
+    require(not index.is_symlink() and index.is_file() and target.is_dir(), "unexpected version manifest")
+    meta = json.loads(index.read_text(), object_pairs_hook=record_check.archive_object)
     require(meta["id"] == gid, "wrong manifest")
     files = {}
     for p in target.rglob("*"):
@@ -133,6 +139,28 @@ def read_version(root, gid):
         "wrong manifest",
     )
     require("decisions" not in meta and meta.get("executions") == executions, "wrong execution manifest")
+    return meta, files
+
+
+def read_historical_pause(root, gid, version):
+    """Read an immutable ancestor of the current public archive without repointing it."""
+    root = Path(root).resolve()
+    require(isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", version), "invalid version")
+    current, latest = read_version(root, gid)
+    require(current, "missing current archive")
+    target = root / "games" / ".versions" / gid / version / "data"
+    require(target.resolve(strict=True) == target, "unexpected version path")
+    meta, files = _read_data(target, gid)
+    require(meta["status"] == "paused" and meta["turn"] <= current["turn"]
+            and all(meta[k] == current[k] for k in ("host", "title", "created", "id"))
+            and json.loads(files["session.json"])["record_mode"] == json.loads(latest["session.json"])["record_mode"],
+            "different archive history")
+    for name, data in files.items():
+        if name in ("turns.jsonl", "log.jsonl") or (name.startswith(record_check.EXECUTIONS) and name.endswith(".jsonl")):
+            require(name in latest and latest[name].startswith(data), "historical log conflict")
+        elif (name in ("spec.json", "saves/import.SAV") or name.startswith(("snapshots/", "pauses/"))
+              or re.fullmatch(r"saves/[TP][0-9]+(?:-[0-9a-f]{8})?\.SAV", name)):
+            require(latest.get(name) == data, "historical state conflict")
     return meta, files
 
 

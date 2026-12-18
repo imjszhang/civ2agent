@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
+import { cpSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -57,10 +57,12 @@ function simulated(t) {
     async sync({id,title,phase}) {
       const r = tasks.get(title);
       if (phase===config.fault) throw Error('private data');
-      return {id,status:r.status,version:'v'+ ++archiveNumber,turn:r.turn,latest_save:r.latest_save,
+      if (phase!=='preflight') archiveNumber++;
+      return {id,status:r.status,version:'v'+archiveNumber,turn:r.turn,latest_save:r.latest_save,
         created:r.created,instance_id:r.instance_id,
         outcome:r.outcome,
         pause_state_sha256:config.stateDigest(r),
+        pause_continuity_sha256:config.stateDigest(r),save_sha256:digest(String(r.latest_save)),
         pause:r.status==='paused' ? {save:r.latest_save,turn:r.turn,instance_id:r.instance_id,
           seq:r.seq,hash:r.seq?digest(String(r.seq)):''} : null,
         record_mode:r.record_mode,executions:{format:'v2',seq:r.seq,hash:r.seq?digest(String(r.seq)):'',pending:0}};
@@ -909,5 +911,192 @@ test('unsafe interruption, stale windows and unverified cleanup never count as a
     assert.equal(task.pause_verified,undefined,fault);
     assert.equal(calls.filter(op=>op==='grant').length,1,fault);
     if(fault==='wrong-binding')assert.ok(!calls.includes('register'));
+  }
+});
+
+// An attempt is a separate working copy prepared by the player. The source
+// remains an independently verifiable interruption after the live game moves.
+async function continuation(t,{recordMode='generic',city=false,at=1}={}) {
+  const {config,calls,tasks}=simulated(t);
+  const {dir,name}=config;
+  const original=join(dir,name);
+  const folder=i=>join(dir,name+'.attempts',String(i));
+  const fault=interruptedSession({city});
+  config.interrupt=ctx=>ctx.input.segment.segment===at ? fault(ctx) : undefined;
+  const interrupted=await runTask({...config,changeAt:undefined,target:11,budget:5,recordMode});
+  assert.equal(interrupted.status,'interrupted',interrupted.reason);
+  delete config.interrupt;
+  cpSync(original,folder(1),{recursive:true});
+  const source=JSON.parse(readFileSync(join(original,'task.json')));
+  let checks=0;
+  const options={...config,recordMode,op:'continue-interrupted',attempt:1,target:undefined,budget:undefined,changeAt:undefined,
+    async verifyContinuation(task) {
+      assert.ok(existsSync(join(folder(1),'runner.lock')));
+      assert.deepEqual(task,source);
+      checks++;
+      return true;
+    }};
+  calls.length=0;
+  return {options,config,tasks,calls,original,folder,source,checks:()=>checks};
+}
+
+test('explicit continuation reacquires the same game and preserves every original paused segment',async t=>{
+  for(const opts of [{city:true},{recordMode:'managed',at:2},{recordMode:'managed'}]){
+    const {options,calls,original,folder,source,checks}=await continuation(t,opts);
+    const task=await runTask(options);
+    assert.equal(task.status,'paused',task.reason);
+    assert.equal(task.reason,'target');
+    assert.equal(task.turn,11);
+    assert.equal(task.target,11);
+    assert.equal(task.budget,5);
+    assert.equal(task.sequence-source.sequence,11-source.turn);
+    assert.equal(task.id,source.id);
+    assert.equal(task.task_id,source.task_id);
+    assert.equal(task.pause_verified,undefined);
+    assert.equal(checks(),2);
+    assert.deepEqual(task.segments.slice(0,source.segments.length),source.segments);
+    assert.deepEqual(JSON.parse(readFileSync(join(original,'task.json'))),source);
+    const more=task.segments.slice(source.segments.length);
+    assert.equal(calls.filter(op=>op==='grant').length,more.length);
+    assert.equal(more[0].continuedFrom,source.segments.length);
+    assert.equal(more[0].mode,'paused');
+    assert.equal(more[0].start,source.turn);
+    assert.notEqual(more[0].instance_id,source.instance_id);
+    assert.notEqual(more[0].invocation,source.invocation);
+    assert.ok(more[0].generation>source.generation);
+    for(const s of more) {
+      assert.ok(s.revoked && !s.revocation.granted && !s.revocation.held);
+      assert.equal(s.revocationHash,digest(JSON.stringify(s.revocation)));
+      assert.equal(s.revoke_request_id,s.revocation.request_id);
+      for (const [file,key] of [['events','hostEventsHash'],['archive','hostArchiveHash']]) {
+        const rows=readFileSync(join(folder(1),file+'.jsonl'),'utf8').split('\n').filter(line=>line && JSON.parse(line).segment===s.segment);
+        assert.equal(s[key],digest(rows.join('\n')+'\n'));
+      }
+    }
+    assert.equal((await inspectTask({...options,op:'status'})).task.turn,11);
+    await assert.rejects(runTask(options),/not_continuable/);
+    await assert.rejects(runTask({...options,op:'resume'}),/invalid_attempt/);
+    await assert.rejects(runTask({...options,op:'resume',attempt:undefined}),/reconciliation_required/);
+  }
+});
+
+test('a second interruption stays fenced, bound to its ancestor, and never retries by itself',async t=>{
+  const {options,source,folder,calls,config}=await continuation(t);
+  config.interrupt=interruptedSession({city:false});
+  const second=await runTask(options);
+  assert.equal(second.status,'interrupted',second.reason);
+  assert.equal(calls.filter(c=>c==='grant').length,1);
+  assert.equal(second.sequence,source.sequence);
+  assert.equal(second.turn,source.turn);
+  const read=file=>readFileSync(join(folder(1),file+'.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  const archive=read('archive'), events=read('events');
+  const proof={...archive.at(-1),ok:true,status:'paused',title:second.title,hash:second.hash};
+  const validate=task=>verifyInterruptedPause(task,proof,events,archive);
+  assert.ok(validate(second).revoked);
+  for (const edit of [{continuedFrom:null},{mode:'active'},{start:2},{instance_id:source.instance_id},{budget:100}]) {
+    const tampered=structuredClone(second);
+    Object.assign(tampered.segments[1],edit);
+    assert.throws(()=>validate(tampered));
+  }
+  const tampered=structuredClone(events);
+  tampered[0].name='extra';
+  assert.throws(()=>verifyInterruptedPause(second,proof,tampered,archive),/event_history/);
+  delete config.interrupt;
+  cpSync(folder(1),folder(2),{recursive:true});
+  const last=await runTask({...options,attempt:2,verifyContinuation:s=>s.invocation===second.invocation});
+  assert.equal(last.status,'paused',last.reason);
+  assert.equal(last.turn,11);
+  assert.equal(last.segments[2].continuedFrom,2);
+  const count=calls.filter(c=>c==='grant').length;
+  const stale=await runTask({...options,attempt:1,verifyContinuation:()=>true});
+  assert.equal(stale.status,'recovery_required');
+  assert.equal(calls.filter(c=>c==='grant').length,count);
+});
+
+test('continuation rejects overrides, missing verifiers, concurrent ownership and a stale preflight',async t=>{
+  const {options,folder,calls}=await continuation(t);
+  for (const patch of [{target:12},{budget:7},{changeAt:2},{timeMs:5},{yieldOnHandoff:true},{segmentMs:1},
+    {verifyContinuation:undefined},{verifyContinuation:()=>false},{attempt:undefined},{attempt:0},{attempt:'1'}]) {
+    await assert.rejects(runTask({...options,...patch}),/override|verifier|verification_failed|invalid_attempt/);
+  }
+  assert.deepEqual(calls,[]);
+  // A concurrent caller cannot use the same working directory, even if its
+  // private evidence would pass independently.
+  let checked=false;
+  const task=await runTask({...options,verifyContinuation:async()=>{
+    assert.ok(existsSync(join(folder(1),'runner.lock')));
+    if(checked)return false;
+    checked=true;
+    await assert.rejects(runTask(options),/runner_active/);
+    return true;
+  }});
+  assert.equal(task.reason,'continuation_verification_failed');
+  assert.equal(task.status,'recovery_required');
+  assert.ok(!calls.includes('grant'));
+});
+
+test('changed preflight data stops continuation before any player grant',async t=>{
+  for (const patch of [{save_sha256:digest('wrong')},{version:'wrong'},{pause_state_sha256:digest('wrong')},
+    {pause:{}},{latest_save:'T9999.SAV'}]) {
+    const {options,calls}=await continuation(t,{city:true});
+    const task=await runTask({...options,sync:async args=>({...await options.sync(args),...patch})});
+    assert.equal(task.reason,'sync_failed');
+    assert.ok(!calls.includes('grant'));
+  }
+});
+
+test('continuation cannot reissue a lost grant or a lost reload, or dispatch on a mismatched board',async t=>{
+  for (const fault of ['grant','resume_game','state']) {
+    const {options,calls,config,folder}=await continuation(t);
+    const control=async args=>{
+      if (args.op==='grant') {
+        const stored=JSON.parse(readFileSync(join(folder(1),'task.json'))).segments.at(-1);
+        assert.equal(stored.grant_request_id,args.request_id);
+      }
+      const response=await config.control(args);
+      if (args.op===fault) throw Error('reply lost');
+      return response;
+    };
+    let reloads=0;
+    const execute=async input=>config.execute({...input,onTool:async(name,phase,data)=>{
+      if(name==='resume_game' && phase==='started') reloads++;
+      if(name===fault && phase==='completed'){
+        if(fault==='state') data.city='changed';
+        else throw Error('reply lost');
+      }
+      return input.onTool(name,phase,data);
+    }});
+    const result=await runTask({...options,control,execute});
+    assert.equal(result.status,'recovery_required');
+    assert.equal(calls.filter(c=>c==='grant').length,1);
+    assert.equal(reloads,Number(fault!=='grant'));
+    assert.doesNotMatch(readFileSync(join(folder(1),'events.jsonl'),'utf8'),/end-turn/);
+    await assert.rejects(runTask(options),/not_continuable/);
+  }
+});
+
+test('continuation persists revoke intent before dispatch and only reads status after a lost receipt',async t=>{
+  for (const committed of [true,false]) {
+    const {options,calls,config,folder}=await continuation(t);
+    const writes=[];
+    let persisted;
+    const control=async args=>{
+      if (args.op!=='revoke') return config.control(args);
+      writes.push(args.request_id);
+      persisted=JSON.parse(readFileSync(join(folder(1),'task.json'))).segments.at(-1).revoke_request_id;
+      if (committed) await config.control(args);
+      else calls.push(args.op);
+      throw Error('lost revoke receipt');
+    };
+    const result=await runTask({...options,control});
+    const last=result.segments.at(-1);
+    assert.equal(result.status,'recovery_required');
+    assert.equal(last.status,'unverified');
+    assert.ok(persisted);
+    assert.deepEqual(writes,[persisted]);
+    assert.equal(last.revoke_request_id,persisted);
+    assert.equal(last.revoked,undefined);
+    assert.equal(last.remote.granted,!committed);
+    assert.deepEqual(calls.slice(calls.indexOf('revoke')),['revoke','status']);
   }
 });

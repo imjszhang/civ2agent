@@ -75,18 +75,18 @@ export function createClient({url, credential, root, hostId}) {
     });
   }
 
-  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256}, shutdown) {
+  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256}, shutdown, historical=false) {
     return invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version,
-      record_mode:recordMode, state_sha256, shutdown});
+      record_mode:recordMode, state_sha256, shutdown, historical});
   }
 
   return Object.freeze({
     control: payload => invoke('control', payload),
     sync: payload => invoke('sync', payload),
     verifyLocal: task => verifyLocal(task),
-    async verifyInterruption(task, {events, archive}) {
+    async verifyInterruption(task, {events, archive, historical=false}) {
       const segment = task.segments.at(-1);
-      const proof = await verifyLocal(task, {sequence:segment?.fence?.sequence, request_id:segment?.shutdown?.request_id});
+      const proof = await verifyLocal(task, {sequence:segment?.fence?.sequence, request_id:segment?.shutdown?.request_id}, historical);
       return verifyInterruptedPause(task, proof, events, archive);
     },
     preflight: (options = {}) => invoke('preflight', options),

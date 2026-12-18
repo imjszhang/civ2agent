@@ -20,14 +20,25 @@ function requireProof(valid, reason) {
 
 // Consume the entire transcript in task order before checking the last run's
 // digest. Filtering by the last run first would hide foreign writes.
-function transcript(lines, segments, expected, reason) {
+function transcript(lines, segments, key, reason) {
   requireProof(Array.isArray(lines) && Array.isArray(segments) && segments.length>0,reason);
   const runs = new Set();
   let cursor = 0, start, lastEnd;
   for (const [i,segment] of segments.entries()) {
+    const prior = segments[i-1];
+    if (prior?.status==='interrupted') {
+      requireProof(prior.runtime==='interrupted' && prior.closed && prior.pause_verified && prior.revoked &&
+        prior.fence?.turn===prior.turn && prior.interruption?.failure===prior.failure &&
+        segment?.continuedFrom===prior.segment && segment.mode==='paused' && segment.start===prior.turn &&
+        segment.target===prior.target && segment.budget===prior.budget && segment.id===prior.id &&
+        segment.invocation!==prior.invocation && segment.instance_id!==prior.instance_id &&
+        segment.generation>prior.generation && segment.grant_request_id!==prior.grant_request_id &&
+        segment.session_sha256!==prior.session_sha256 && segment.lease_sha256!==prior.lease_sha256,
+        'continuation_history_mismatch');
+    } else requireProof(segment?.continuedFrom===undefined,'continuation_history_mismatch');
     requireProof(segment?.segment===i+1 && typeof segment.runId==='string' && segment.runId.length>0 &&
       !runs.has(segment.runId) && typeof segment.started==='string' && typeof segment.ended==='string' &&
-      (i===0 || lastEnd<=segment.started) && (i===segments.length-1 || segment.status==='verified'),reason);
+      (i===0 || lastEnd<=segment.started) && ['interrupted','verified'].includes(segment.status),reason);
     runs.add(segment.runId);
     start = cursor;
     let previous = segment.started;
@@ -38,14 +49,15 @@ function transcript(lines, segments, expected, reason) {
       previous = row.time;
     }
     requireProof(cursor>start,reason);
+    if (segment.status==='interrupted' || segment[key]!==undefined) {
+      const hash = createHash('sha256');
+      for (let j=start;j<cursor;j++) hash.update(JSON.stringify(lines[j])+'\n');
+      requireProof(hash.digest('hex')===segment[key],reason);
+    }
     lastEnd = segment.ended;
   }
   requireProof(cursor===lines.length,reason);
-  const rows = lines.slice(start);
-  const hash = createHash('sha256');
-  for (const row of rows) hash.update(JSON.stringify(row)+'\n');
-  requireProof(hash.digest('hex')===expected,reason);
-  return rows;
+  return lines.slice(start);
 }
 
 // Only a public pause proof. This cannot establish private history, authorize
@@ -61,6 +73,7 @@ export function verifyInterruptedPause(task, proof, events, archive) {
       'continuity_sha256','recordMode','closed','pause_verified','generation','grant_request_id','invocation']),
     'interruption_identity_mismatch');
   requireProof(proof.ok===true && proof.status==='paused' && proof.pause_state_sha256===task.state_sha256 &&
+    proof.pause_continuity_sha256===task.continuity_sha256 && /^[0-9a-f]{64}$/.test(proof.save_sha256) &&
     same(task,proof,['id','title','created','instance_id','turn','sequence','hash','latest_save','version']),
     'pause_mismatch');
   const rev = s.revocation;
@@ -72,15 +85,16 @@ export function verifyInterruptedPause(task, proof, events, archive) {
     isDeepStrictEqual(rev,revocationReceipt(rev)) && digest(JSON.stringify(rev))===s.revocationHash,
     'revocation_mismatch');
 
-  const receipts = transcript(archive,task.segments,s.hostArchiveHash,'archive_history_mismatch');
+  const receipts = transcript(archive,task.segments,'hostArchiveHash','archive_history_mismatch');
   const final = receipts.at(-1);
   requireProof(receipts.every(r=>r.ok===true) && final.phase==='final' && final.status==='paused' &&
     final.record_mode===task.recordMode && final.executions?.format==='v2' && final.executions.pending===0 &&
     final.executions.seq===task.sequence && final.executions.hash===task.hash &&
-    final.pause_state_sha256===task.state_sha256 && isDeepStrictEqual(final.pause,proof.pause) &&
+    final.save_sha256===proof.save_sha256 && final.pause_state_sha256===task.state_sha256 &&
+    isDeepStrictEqual(final.pause,proof.pause) &&
     same(task,final,['id','created','turn','sequence','instance_id','latest_save','version']),
     'final_archive_mismatch');
-  const log = transcript(events,task.segments,s.hostEventsHash,'event_history_mismatch');
+  const log = transcript(events,task.segments,'hostEventsHash','event_history_mismatch');
   const offset = s.fence.event_count;
   const owner = log[offset-1];
   requireProof(Number.isSafeInteger(offset) && offset>0 && offset<log.length && offset%2===0 &&
@@ -188,6 +202,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     return {turn,sequence,city_window:Boolean(fence.windowKey)};
   }
   function mayRegister({action,parameters,turn:expected}) {
+    if (segment.continuedFrom && !ready()) return false;
     return !fence || Boolean(!pending && !inflight && !released && action==='close-city' && mayCloseCity() && expected===fence.turn &&
       parameters?.dialog_id===JSON.parse(fence.windowKey)[0]);
   }
@@ -301,7 +316,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (!row.id || row.player_view !== 1 || !/^[a-f0-9]{32}$/.test(row.instance_id)
           || !Number.isSafeInteger(row.game_pid) || row.game_pid < 1 || row.turn !== start) fail('invalid_binding');
       if (mode === 'paused') {
-        if (row.id !== id || row.instance_id === instance || row.loaded !== latest ||
+        if (row.id !== id || row.instance_id === instance || !unique('instance_id',row.instance_id) || row.loaded !== latest ||
             row.attached !== false || row.pause_verified !== true || row.record_seq !== sequence) fail('wrong_reload');
         else resumed = true;
       }

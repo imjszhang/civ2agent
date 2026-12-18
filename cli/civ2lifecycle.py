@@ -174,6 +174,8 @@ def sync(url, token, payload, root, host):
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
         if receipt["pause"]:
             receipt["pause_state_sha256"] = _pause_digest(archive.pause_snapshot(files, receipt["pause"]["snapshot"]))
+        if session["status"] == "paused":
+            receipt["save_sha256"] = hashlib.sha256(files["saves/" + session["latest_save"]]).hexdigest()
         return receipt
     return archive.retry(once)
 
@@ -205,7 +207,12 @@ def verify_local(root, payload, host):
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", gid), "invalid id")
     pointer = root / "games" / gid
     location = pointer.resolve(strict=True)
-    meta, files = archive.read_version(root, gid)
+    historical = payload.get("historical", False)
+    require(type(historical) is bool and (not historical or "shutdown" in payload), "historical interruption only")
+    if historical:
+        meta, files = archive.read_historical_pause(root, gid, payload["version"])
+    else:
+        meta, files = archive.read_version(root, gid)
     require(meta and host and meta["host"] == host and location == pointer.resolve(strict=True),
             "unexpected archive source or version")
     session = json.loads(files["session.json"])
@@ -221,7 +228,7 @@ def verify_local(root, payload, host):
     observed = dict(id=gid, title=meta["title"], created=meta["created"],
                     instance_id=session["instance_id"], turn=meta["turn"],
                     sequence=head["seq"], hash=head["hash"], latest_save=session["latest_save"],
-                    version=location.parent.name)
+                    version=payload["version"] if historical else location.parent.name)
     require(all(type(payload[k]) is type(v) and payload[k] == v for k, v in observed.items()),
             "resume point mismatch")
     result = dict(ok=True, status=meta["status"], **observed)
@@ -236,7 +243,9 @@ def verify_local(root, payload, host):
                 and point["save"] == observed["latest_save"] and point["seq"] == observed["sequence"]
                 and point["hash"] == observed["hash"] and head["pending"] == 0
                 and payload.get("state_sha256") == digest, "pause point mismatch")
-        result.update(pause=point, pause_state_sha256=digest)
+        stable = {k: v for k, v in board.items() if k != "notice"}
+        result.update(pause=point, pause_state_sha256=digest, pause_continuity_sha256=_pause_digest(stable),
+                      save_sha256=hashlib.sha256(files["saves/" + point["save"]]).hexdigest())
     if "shutdown" in payload:
         require(meta["status"] == "paused", "shutdown is not paused")
         _check_shutdown(rows, session, payload["shutdown"])

@@ -192,7 +192,7 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.3.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.4.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
@@ -213,6 +213,14 @@ const capabilities = await client.preflight({ record_mode: 'managed' });
 对中断任务，用 `await client.verifyInterruption(task, {events, archive})` 传入原任务和按原顺序解析的 `events.jsonl`、`archive.jsonl` 两组记录。离线核对同回合暂停、执行链、收尾操作、租约释放及与授权代次匹配的撤权回执。返回的 `status` 表示归档中的游戏状态，原任务保持中断。私人决策记录由玩家另行验证。已有对局重新授权时，必须带上预检时的授权代次，防止其他客户端接手后旧请求仍获批准。
 
 模型异常退出时，先断开模型，等待已接纳的调用结束。执行器在 `segment.failure` 和 `segment.interruption.failure` 写入同一固定错误码，再于原授权内调用 `onInterruption(code)`。重新核对窗口、局面及租约。只有确认仍为同一个独立城市窗口时才可关闭一次，受管模式仍须登记。核实无窗口的完整局面后，在同回合暂停，确认退出并释放租约，最后返回 `{status:'interrupted',failure:code}`。客户端独立核对暂停快照、执行记录及撤权结果。验证成功后远端游戏暂停，本机任务保留 `interrupted` 与 `pause_verified: true`，不能直接续玩。遇到未决动作应停写并保留现场，禁止用新的保护授权执行游戏动作。
+
+### 显式续接已核实的中断
+
+玩家须在开局前固定目标和预算，保留原中断目录，所有尝试共用同一把任务锁。每次显式请求时，将原任务复制到新的 `<dir>/<name>.attempts/<正整数>` 工作目录，保留原局号和原任务身份。调用 `runTask` 时传入 `op: 'continue-interrupted'`、原有 `dir` 与 `name`、新 `attempt` 和 `verifyContinuation(source)` 回调，不能覆盖目标、预算或时限。受管模式的正常段仍需要 `verifyPrivate`。查询、暂停或停止该尝试时向 `inspectTask` 传入相同的 `attempt`。
+
+客户端在运行锁内调用两次回调，一次在改动副本之前，一次在远端预检之后、申请授权之前。回调每次收到原中断任务的副本。仅在核实最新可续尝试、固定目标、原暂停证明与完整私人记录后返回 `true` 或 `{ok:true}`。普通续玩仍拒绝中断历史。响应丢失时只按落盘请求号和授权代次查证，禁止重发写入。
+
+继续游戏后，用原任务和原日志调用 `client.verifyInterruption(task, {events, archive, historical:true})` 复核旧中断。客户端校验固定归档版本及其在当前归档中的历史前缀，保留当前指针。只有当前暂停点可申请续接。暂停证明包含原生存档摘要、完整玩家视图摘要和去除临时提示的连续性摘要。
 
 ### 在观察页手动干预
 

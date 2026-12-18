@@ -120,9 +120,14 @@ class TestLifecycleClient(unittest.TestCase):
                           turn=1, sequence=2, record_mode="generic", hash=receipt["executions"]["hash"], latest_save="P0001-12345678.SAV",
                           instance_id="run", state_sha256=receipt["pause_state_sha256"])
             with patch.object(client.archive, "fetch", side_effect=AssertionError):
+                files = client.archive.read_version(root, "sample")[1]
+                board = client.archive.pause_snapshot(files, receipt["pause"]["snapshot"])
+                board.pop("notice")
                 self.assertEqual(client.verify_local(root, anchor, "pc"),
                                  dict(ok=True, status="paused", pause=receipt["pause"],
                                       pause_state_sha256=receipt["pause_state_sha256"],
+                                      pause_continuity_sha256=client._pause_digest(board),
+                                      save_sha256=hashlib.sha256(files["saves/" + anchor["latest_save"]]).hexdigest(),
                                       **{k: v for k, v in anchor.items() if k not in ("record_mode", "state_sha256")}))
                 with self.assertRaisesRegex(ValueError, "pause point mismatch"):
                     client.verify_local(root, {**anchor, "state_sha256":None}, "pc")
@@ -134,6 +139,59 @@ class TestLifecycleClient(unittest.TestCase):
                 (root / "games/sample/saves/T0001.SAV").write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                     client.verify_local(root, anchor, "pc")
+
+    @unittest.skipUnless(os.name == "posix", "Mac archive")
+    def test_interrupted_ancestor_uses_its_own_version_and_verifies_the_immutable_prefix(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = paused(city=True)
+            payload = dict(id="sample", title="test", record_mode="generic")
+            files["log.jsonl"] = b'{}\n'
+            with patch.object(client.archive, "fetch", return_value=(files, "a")):
+                r = client.sync("url", "token", payload, root, "pc")
+            point = dict(payload, created=r["created"], version=r["version"], latest_save=r["latest_save"],
+                         turn=1, sequence=2, hash=r["executions"]["hash"], instance_id="run",
+                         state_sha256=r["pause_state_sha256"], shutdown=dict(sequence=0,request_id="close-once"))
+            old = client.verify_local(root, point, "pc")
+            self.assertEqual(old["save_sha256"], r["save_sha256"])
+            self.assertNotEqual(old["pause_continuity_sha256"], old["pause_state_sha256"])
+            link = root / "games/sample"
+            ancestor = link.resolve()
+            append(files, 1, "intent", "move-next", command="move", args={}, instance_id="next")
+            append(files, 1, "result", "move-next", command="move", dispatched=True,
+                   effect="applied", instance_id="next")
+            s = json.loads(files["session.json"])
+            s.update(instance_id="next", status="active", updated="c")
+            files["session.json"] = encode(s)
+            files["log.jsonl"] += b'{"next":true}\n'
+            with patch.object(client.archive, "fetch", return_value=(files,"b")):
+                latest = client.sync("url", "token", payload, root, "pc")
+            destination = link.resolve()
+            self.assertNotEqual(ancestor, destination)
+            self.assertNotEqual(r["version"], latest["version"])
+            with patch.object(client.archive, "fetch", side_effect=AssertionError):
+                with self.assertRaisesRegex(ValueError, "resume point mismatch"):
+                    client.verify_local(root, point, "pc")
+                pinned = dict(point, historical=True)
+                self.assertEqual(client.verify_local(root, pinned, "pc"), old)
+                self.assertEqual(link.resolve(), destination)
+                with self.assertRaisesRegex(ValueError, "historical interruption only"):
+                    client.verify_local(root, {k:v for k,v in pinned.items() if k!="shutdown"}, "pc")
+                for name in ("..","../escape","a/b","",latest["version"]):
+                    with self.assertRaises(ValueError):
+                        client.verify_local(root, dict(pinned,version=name), "pc")
+                (ancestor.parent.parent/"alias").symlink_to(ancestor.parent)
+                with self.assertRaisesRegex(ValueError, "version path"):
+                    client.verify_local(root, dict(pinned,version="alias"), "pc")
+                # Rehash a modified current log. Both manifests are now valid
+                # by themselves, but the current archive lost its original prefix.
+                manifest = destination.parent/"manifest.json"
+                files["log.jsonl"] = b'{"next":true}\n'
+                (destination/"log.jsonl").write_bytes(files["log.jsonl"])
+                manifest.write_bytes(encode(dict(json.loads(manifest.read_bytes()),files=client.archive.manifest(files))))
+                with self.assertRaisesRegex(ValueError, "historical log conflict"):
+                    client.verify_local(root, pinned, "pc")
+                self.assertEqual(link.resolve(), destination)
 
     @unittest.skipUnless(os.name == "posix", "POSIX links")
     def test_refuse_credential_symlink(self):

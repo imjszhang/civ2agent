@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
+import { isSwitch } from './switch-receipts.mjs';
 
 const protocolVersion = '2025-06-18';
 const allowed = new Set(['server_info','read_game','list_games','game_status','list_saves',
@@ -68,7 +69,7 @@ function unwrap(result) {
   return value;
 }
 
-export async function openPlayer({url,token,signal,onSession,onTool,timeoutMs=630_000}) {
+export async function openPlayer({url,token,signal,onSession,onTool,switches,timeoutMs=630_000}) {
   const endpoint = new URL('/mcp',gatewayOrigin(url));
   const request = endpoint.protocol==='https:' ? https : http;
   check(typeof token==='string' && /^[\x21-\x7e]+$/.test(token) &&
@@ -116,6 +117,8 @@ export async function openPlayer({url,token,signal,onSession,onTool,timeoutMs=63
       return await readResult(res,message.id);
     } catch (e) {
       if (e.lifecycle) throw e;
+      // A malformed body is a protocol violation, not a lost response.
+      if (e.code==='ERR_ENCODING_INVALID_ENCODED_DATA') check(false);
       check(false,signal?.aborted?'player_aborted':cancel.signal.aborted?'player_timeout':'player_transport');
     } finally {
       clearTimeout(timer);
@@ -149,12 +152,36 @@ export async function openPlayer({url,token,signal,onSession,onTool,timeoutMs=63
     busy = true;
     try {
       const parameters = structuredClone(args);
-      await onTool(name,'started');
-      const data = unwrap(await rpc('tools/call',{name,arguments:parameters}));
+      let journal;
+      if (isSwitch(name)) {
+        check(switches,'missing_switch_journal');
+        journal = switches.prepare(name,parameters,session);
+      }
+      await onTool(name,'started',journal?.started);
+      journal?.validate();
+      let data, recovered=false;
+      try {
+        data = unwrap(await rpc('tools/call',{name,arguments:parameters}));
+      } catch (error) {
+        // The only permitted fallback is a read using the *same* durable ID.
+        // A different session, bad envelope, or abort must still fence the caller.
+        if (!journal || closed || signal?.aborted ||
+            !['player_transport','player_timeout'].includes(error.lifecycle)) throw error;
+        data = await journal.lookup(error.lifecycle);
+        recovered=true;
+        check(!signal?.aborted && !closed,'player_aborted');
+      }
+      if (journal) {
+        check(data.request_id===journal.started.request_id,'switch_request_mismatch');
+        if (!recovered) {
+          check(!['receipt_source','lookup_sha256','transport_error'].some(k=>Object.hasOwn(data,k)));
+          data = {...data,receipt_source:'wire'};
+        }
+      }
       await onTool(name,'completed',data);
       if (name==='server_info') {
         check(data.ok && data.access==='player' && data.protocol===6 && data.player_view===1 &&
-          data.execution_records===2 && !('turn_records' in data) &&
+          data.execution_records===2 && data.lifecycle_receipts===1 && !('turn_records' in data) &&
           ['managed','generic'].includes(data.record_mode),'wrong_player_role');
         verified = true;
       }

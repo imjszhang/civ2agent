@@ -63,7 +63,7 @@ class TestLifecycleClient(unittest.TestCase):
             start_game resume_game recover_game close_game list_saves state status dialog
             end-turn found-city move goto close-city respond activate order produce rates revolt""".split()
         calls = []
-        replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, tools=names),
+        replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, lifecycle_receipts=1, tools=names),
                        read_game=dict(ok=True, busy=False, holder=None, source=None),
                        game_status=dict(ok=False, error="illegal", reason="没有进行中的游戏局"))
 
@@ -78,7 +78,7 @@ class TestLifecycleClient(unittest.TestCase):
             with patch.object(client, "_admin", return_value=nullcontext(rpc)):
                 return client.preflight("http://pc", "admin", dict(record_mode="generic"))
 
-        self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, tools=len(names),
+        self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, tools=len(names),
                                        active=False, held=False, busy=False))
         self.assertEqual(calls, ["server_info", "read_game", "game_status"])
         calls.clear()
@@ -98,6 +98,8 @@ class TestLifecycleClient(unittest.TestCase):
         self.assertTrue(probe()["active"])
         for field, update in [("server_info", dict(protocol=5)), ("server_info", dict(turn_records=1)),
                               ("server_info", dict(execution_records=None)),
+                              ("server_info", dict(lifecycle_receipts=None)),
+                              ("server_info", dict(lifecycle_receipts=True)),
                               ("game_status", dict(ok=False, error="unavailable"))]:
             with self.subTest(field=field), patch.dict(replies[field], update), self.assertRaises(ValueError):
                 probe()

@@ -192,7 +192,7 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.5.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.6.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
@@ -202,7 +202,9 @@ const client = createClient({ url, credential, root, hostId });
 const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
-每段由玩家程序的 `execute` 使用 `runTask` 提供的临时令牌和回调执行 `await openPlayer({url, token, signal, onSession, onTool})`。首先执行 `await player.call('server_info')`。后续调用逐一等待完成，受管模式下每项动作还要先等待可信端确认登记。结束时核实租约已交还，在 `finally` 中调用 `await player.close()`。遇到通信中断，先按原编号核实请求。
+每段由玩家程序的 `execute` 使用 `runTask` 提供的临时令牌和回调执行 `await openPlayer({url, token, signal, switches, onSession, onTool})`。首先执行 `await player.call('server_info')`。后续调用逐一等待完成，受管模式下每项动作还要先等待可信端确认登记。结束时核实租约已交还，在 `finally` 中调用 `await player.close()`。由主管程序提供 `switches`，玩家在首次授权前将主机身份和配置固定在 `player.json`。
+
+管理端与玩家端都须声明 `lifecycle_receipts: 1`。开局、重载和退出前先保存请求号、参数摘要及授权信息。回包丢失时通过管理通道以 `lifecycle_control` 的 `op=receipt` 只读查证原请求。仅当原进程、会话、授权和租约均有效且确认成功时，才能接着执行原段。禁止重发。保留 switch 文件与事件流水供 `verifySwitches` 核验。重启后只能用 `inspectReceipt` 查询，不能凭查询结果接管。
 
 一个执行阶段可以多次调用模型。玩家程序准备可见局面、校验决定、调用游戏接口，根据真实 MCP 回执核实游戏执行。模型只接收决策上下文，不持有令牌、租约或 MCP 连接。
 

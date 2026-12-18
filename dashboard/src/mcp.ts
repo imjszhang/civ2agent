@@ -178,12 +178,13 @@ function toolDoc(name: string, description: string, lease: boolean, properties: 
 export function sessionTools(): McpToolDoc[] {
   return [
     toolDoc("server_info", "发现网关能力和版本。", false, {}, []),
-    toolDoc("lifecycle_control", "仅管理端。status 查看任务；grant 给新任务或已绑定的指定局授予一段新的玩家权限；stop 停止推进；revoke 注销本段。除 status 外均需新的 request_id。", false, {
-      op: { type: "string", enum: ["status", "grant", "stop", "revoke", "register"] },
+    toolDoc("lifecycle_control", "仅管理端。receipt 按原 action_request_id、任务和授权只读查证开局、重载或退出。status 查看任务。grant 分段授权，stop 停止推进，revoke 注销本段。变更需要新的 request_id。", false, {
+      op: { type: "string", enum: ["status", "receipt", "grant", "stop", "revoke", "register"] },
       task_id: { type: "string", description: "可信客户端持久保存的任务编号" },
       record_mode: { type: "string", enum: ["managed", "generic"], description: "grant 时必须指定。续玩时须与原模式一致。" },
       action: { type: "string", description: "register 时传入获准派发的游戏工具名" },
       action_request_id: REQUEST_PROP,
+      grant_request_id: { type: "string", description: "receipt 必填，对应段的原授权请求号" },
       parameters: { type: "object", description: "动作的玩家视角参数，不含凭据、操作编号、局号、实例和回合" },
       instance_id: { type: "string" },
       turn: { type: "integer" },
@@ -292,7 +293,8 @@ function leaseOf(args: Record<string, unknown>): string {
   return typeof args.lease === "string" ? args.lease : "";
 }
 
-export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?: PlayerLifecycle): McpServer {
+export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?: PlayerLifecycle,
+    transportLive?: () => boolean): McpServer {
   const mcp = new McpServer({ name: "civ2agent", version: "2" });
   const env = (lease?: string) => sessionEnv(deps.gamesDir, lease);
   const session = (args: string[], ms: number, lease?: string, request_id?: unknown) =>
@@ -312,11 +314,12 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       description: tool.description,
       inputSchema: z.strictObject(shapeFrom(tool.input_schema)),
     }, async (args: CliResult, extra: Extra) => asTool(player
-      ? await player.call(name, args, forwarded => handler(forwarded, extra))
+      ? await player.call(name, args, forwarded => handler(forwarded, extra), transportLive)
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, tools: [...documented.keys()],
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1,
+    tools: [...documented.keys()],
     ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
   on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });
   on("list_presets", async () => library(deps, "list", {kind:"presets"}));
@@ -563,7 +566,10 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
         onsessioninitialized: id => { sessions.set(id, { transport, seen: now(), player }); },
       });
       transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
-      const mcp = createMcpServer(deps, player, lifecycle);
+      const mcp = createMcpServer(deps, player, lifecycle, () => {
+        const item = transport.sessionId && sessions.get(transport.sessionId);
+        return !!item && item.transport === transport && item.player === player && now() - item.seen <= idleMs;
+      });
       await mcp.connect(transport);
       await transport.handleRequest(req, res, body);
       if (!transport.sessionId) await transport.close();

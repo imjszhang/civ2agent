@@ -45,6 +45,7 @@ test('offline tarball installs with just the trusted client, both handbooks and 
     assert.equal(pack.name, 'civ2agent-client');
     assert.deepEqual(pack.files.map(f=>f.path).filter(f=>!/^README[.]/.test(f)).sort(), [
       'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs',
+      'cli/switch-receipts.mjs',
       'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py',
       'cli/civ2lib/board.py','cli/civ2lib/record_check.py',
       'skills/civ2agent/SKILL.md','skills/civ2agent/references/play.md',
@@ -54,8 +55,8 @@ test('offline tarball installs with just the trusted client, both handbooks and 
       '--no-package-lock',join(dir,pack.filename)], {cwd:dir});
     writeFileSync(join(dir,'probe.mjs'), `
       import assert from 'node:assert/strict';
-      import {runTask,inspectTask,stateDigest,skillText,createClient,openPlayer} from 'civ2agent-client';
-      for (const fn of [runTask,inspectTask,stateDigest,openPlayer]) assert.equal(typeof fn,'function');
+      import {runTask,inspectTask,stateDigest,skillText,createClient,openPlayer,inspectReceipt,verifySwitches} from 'civ2agent-client';
+      for (const fn of [runTask,inspectTask,stateDigest,openPlayer,inspectReceipt,verifySwitches]) assert.equal(typeof fn,'function');
       const text = await skillText();
       assert.match(text,/name: civ2agent/);
       assert.match(text,/## 回合记录/);

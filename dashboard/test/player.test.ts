@@ -547,3 +547,140 @@ test("the packaged player connects to the real gateway with a distinct granted M
     assert.equal(result.status,404);
   } finally { await owner.client.close(); }
 });
+
+test("admin can corroborate scoped start, close and resume over MCP, only on the issuing transport", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "civ-switch-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = opts(root);
+  await writeFile(options.ctl, `
+    const fs=require('node:fs'), path=require('node:path'), {createHash}=require('node:crypto');
+    const args=process.argv.slice(2), root=process.env.CIV2AGENT_GAMES_DIR;
+    const request_id=process.env.CIV2_REQUEST_ID;
+    const print=x=>console.log(JSON.stringify(x));
+    const sha=x=>createHash("sha256").update(x).digest("hex");
+    if(args[0]==="tools") {
+      print({ok:true, tools:[{name:"state",kind:"observe",description:"state",input_schema:{}}]});
+      process.exit(0);
+    }
+    const spec=${JSON.stringify({...base,turn:1,year:-4000})}, dir=path.join(root,spec.id);
+    const active=path.join(root,".active"), session=path.join(dir,"session.json");
+    const save="T0001.SAV", snapshot="pauses/"+"f".repeat(32)+".json.gz";
+    const write=(f,x)=>fs.writeFileSync(f,JSON.stringify(x));
+    if(args[0]==="new"){
+      for(const n of ["saves","pauses","executions"]) fs.mkdirSync(path.join(dir,n),{recursive:true});
+      fs.writeFileSync(path.join(dir,"saves",save),"data");
+      write(path.join(dir,"executions/head.json"),{seq:0,hash:""});
+      write(session,{...spec,latest_save:save,saved_seq:0,saved_hash:"",
+        save_receipts:{[save]:{bytes:4,sha256:sha("data")}}});
+    }
+    const row=JSON.parse(fs.readFileSync(session));
+    if(args.includes("state")){
+      print({...row,ok:true,in_game:true,civ:{name:"test"},cities:[],units:[],tiles:[],active_unit:-1});
+      process.exit(0);
+    }
+    if(!["new","close","resume"].includes(args[0])){print({ok:true});process.exit(0)}
+    let result;
+    if(args[0]==="close"){
+      fs.rmSync(active);
+      fs.writeFileSync(path.join(dir,snapshot),"snapshot");
+      row.status="paused";row.restored_instance=row.instance_id;
+      row.pause={turn:1,save,instance_id:row.instance_id,seq:0,hash:"",snapshot,sha256:sha("snapshot")};
+      result={...row,ok:true,saved:true,exited:true,active:false,restored:true,unlocked:true,pause_verified:true,
+        quit:{ok:true,exited:true},record_seq:0,files:{verified:true}};
+    }else{
+      if(args[0]==="resume"){
+        row.instance_id="b".repeat(32);row.game_pid++;row.status="active";
+        result={...row,ok:true,record_seq:0,loaded:path.join(dir,"saves",save),attached:false,pause_verified:true};
+      }else result={...row,ok:true,checkpoint:{...row,ok:true,verified:true}};
+      write(active,{dir,id:row.id,instance_id:row.instance_id});
+    }
+    write(session,row);
+    result.private="PRIVATE_SAMPLE";
+    fs.appendFileSync(path.join(dir,"log.jsonl"),JSON.stringify({command:"session "+args[0],request_id,
+      session_id:row.id,instance_id:row.instance_id,response:result})+"\\n");
+    print(result);
+  `);
+  const host = await startDashboard(options);
+  t.after(() => host.close());
+  const owner = await connect(host.url, admin);
+  t.after(() => owner.client.close());
+  const task_id = "receipt-example";
+  const control = (args:CliResult) => owner.call("lifecycle_control", {task_id, ...args});
+  const grant = async (next?:boolean) => {
+    const token = randomUUID();
+    const {generation,grant_request_id} = await control({op:"grant", request_id:randomUUID(),
+      record_mode:"generic", token_sha256:createHash("sha256").update(token).digest("hex"), ...(next && {id})});
+    const player = await connect(host.url, token);
+    t.after(() => player.client.close());
+    const {lease} = await player.call("claim",{client:"test"});
+    const query = (action_request_id:string, extra:CliResult={}) =>
+      control({op:"receipt", generation, grant_request_id, action_request_id, ...extra});
+    return {player, lease, query, generation, token};
+  };
+  const a = await grant();
+  for (const peer of [owner, a.player]) assert.equal((await peer.call("server_info")).lifecycle_receipts,1);
+  const start = {lease:a.lease, title:"test", request_id:"new-1", spec:{}};
+  assert.equal((await a.player.call("start_game",start)).ok,true);
+  const first = await a.query("new-1");
+  assert.equal(first.outcome,"confirmed",JSON.stringify(first));
+  assert.equal(first.game_status,"active");
+  assert.equal(first.live,true);
+  assert.equal(first.result.checkpoint.verified,true);
+  assert.equal(first.digest,createHash("sha256").update(JSON.stringify(["mcp","start_game",{spec:{},title:"test"}])).digest("hex"));
+  assert.doesNotMatch(JSON.stringify(first),/PRIVATE_SAMPLE|credential|lease|__dirname/);
+  assert.equal((await a.query("missing")).error,"receipt_unknown");
+  for (const extra of [{grant_request_id:"wrong"}, {generation:2}, {task_id:"another"}])
+    assert.equal((await a.query("new-1",extra)).error,"wrong_generation");
+  const original = await readFile(path.join(root,".player-lifecycle.json"),"utf8");
+  assert.deepEqual(await a.query("new-1"),first);
+  assert.equal(await readFile(path.join(root,".player-lifecycle.json"),"utf8"),original);
+  assert.equal((await a.player.call("state")).ok,true);
+  const closed = await a.player.call("close_game",{id,instance_id,turn:1,lease:a.lease,status:"paused",request_id:"close-1"});
+  assert.equal(closed.ok,true);
+  const close = await a.query("close-1");
+  assert.equal(close.outcome,"confirmed",JSON.stringify(close));
+  assert.equal(close.live,true);
+  assert.equal(close.game_status,"paused");
+  assert.equal(close.result.session_id,id);
+  assert.deepEqual(close.result.files,{verified:true});
+  assert.equal((await a.query("new-1")).live,false);
+  assert.equal((await a.player.call("release",{lease:a.lease})).ok,true);
+  assert.equal((await a.query("close-1")).live,false);
+  assert.equal((await control({op:"revoke",request_id:"revoke",generation:a.generation})).granted,false);
+  const b = await grant(true);
+  assert.equal((await a.query("close-1")).ok,false);
+  assert.equal((await b.player.call("resume_game",{id,lease:b.lease,request_id:"reload-1"})).ok,true);
+  const verified = await b.query("reload-1");
+  assert.equal(verified.outcome,"confirmed",JSON.stringify(verified));
+  assert.equal(verified.live,true);
+  assert.equal(verified.result.loaded,"T0001.SAV");
+  assert.equal(verified.result.attached,false);
+  assert.notEqual(verified.result.instance_id,instance_id);
+  const dir=path.join(root,id);
+  for (const [file,mutate] of [
+    ["log.jsonl", (s:string) => s+s],
+    ["log.jsonl", (s:string) => s.replace("session resume","session new")],
+    ["log.jsonl", (s:string) => s.replace('"attached":false','"attached":true')],
+    ["executions/head.json", () => '{"seq":1,"hash":""}'],
+    ["saves/T0001.SAV", () => "mask"],
+    ["pauses/"+"f".repeat(32)+".json.gz", () => "mask"],
+    ["../.operations/"+createHash("sha256").update("reload-1").digest("hex")+".json", () => "{}"]
+  ] as const) {
+    const f=path.join(dir,file);
+    const text=await readFile(f,"utf8");
+    await writeFile(f,mutate(text));
+    const changed=await b.query("reload-1");
+    assert.equal(changed.outcome,"conflict",file);
+    assert.equal(changed.live,false);
+    assert.equal(changed.result,undefined);
+    await writeFile(f,text);
+  }
+  assert.deepEqual(await b.query("reload-1"),verified);
+  await b.player.transport.terminateSession();
+  assert.deepEqual(await b.query("reload-1"),{...verified,live:false});
+  const other = await connect(host.url,b.token);
+  t.after(() => other.client.close());
+  const renewed = await other.call("claim", { client:"test", lease:b.lease });
+  assert.equal(renewed.lease,b.lease);
+  assert.deepEqual(await b.query("reload-1"),{...verified,live:false});
+});

@@ -3,6 +3,7 @@ import { cpSync,existsSync,mkdtempSync,readFileSync,rmSync,writeFileSync } from 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { digest,verifyInterruptedPause } from '../cli/lifecycle-evidence.mjs';
 import { runTask,inspectTask,verifyStopRequests } from '../cli/lifecycle.mjs';
 
@@ -76,11 +77,17 @@ function simulated(t) {
       let request = 0;
       const rid = ()=>s.runId+'-'+ ++request;
       async function emit(name,fields={}) {
-        await onTool(name,'started');
-        await onTool(name,'completed',{ok:true,...fields});
+        if (['start_game','resume_game','close_game'].includes(name)) {
+          const request_id=randomUUID();
+          await onTool(name,'started',{request_id,digest:digest(name),intent_sha256:digest(request_id)});
+          await onTool(name,'completed',{ok:true,...fields,request_id,receipt_source:'wire'});
+        } else {
+          await onTool(name,'started');
+          await onTool(name,'completed',{ok:true,...fields});
+        }
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,record_mode:s.recordMode});
+      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});

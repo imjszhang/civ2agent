@@ -216,6 +216,18 @@ export class Gate {
     return this.holder?.source === source && this.holder.lease === lease;
   }
 
+  /** Receipt inspection must never expire, renew, or transfer a lease. */
+  receiptLive(epoch: string, requestId: string): boolean {
+    return !this.current && !this.sideWrites && !this.recoveryRequired &&
+      this.holder?.source === "mcp" && this.now() - this.holder.touched < this.idleMs &&
+      this.lastWrite?.request_id === requestId && epoch === this.revision + "/" + this.writes;
+  }
+
+  durableReceipt(requestId: string): boolean {
+    const proof = this.history.get(requestId);
+    return !this.broken && !!proof && !!this.journal?.matches(proof);
+  }
+
   /** Why a mutation holds the pipe, or null when a read may start. */
   activity(): string | null {
     this.expire();

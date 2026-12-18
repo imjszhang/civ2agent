@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { digest, needsRunningGrant, observeSegment, revocationReceipt } from './lifecycle-evidence.mjs';
+import { createSwitches } from './switch-receipts.mjs';
 
 // Same wire fingerprint as the gateway. Bind opaque player references before
 // their translation to native city/unit slots, without hashing credentials.
@@ -501,6 +502,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
       const audit = observeSegment({task:previous,segment,stateDigest,fail,archive,event(row) {
         try {
           log('events',row);
+          // Pin the session and lease before transport hands off the POST.
+          if (row.phase==='started' && row.intent_sha256) save();
           if (row.phase==='completed' && (row.request_id || row.saved_turn || row.state_sha256)) {
             segment.observed = audit.progress();
             save();
@@ -613,7 +616,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             throw e;
           } finally { registering = false; }
         };
-        const running = execute({segment,task:previous,token,...(recordMode==='managed' && !protect && {register}),signal:aborter.signal,timeoutMs:softMs+graceMs,
+        const switches = createSwitches({folder:files.root,task,segment,control,signal:aborter.signal});
+        const running = execute({segment,task:previous,token,switches,...(recordMode==='managed' && !protect && {register}),signal:aborter.signal,timeoutMs:softMs+graceMs,
           onSession,onTool,onInterruption});
         const result = await Promise.race([running,timeout]);
         // No event or in-flight registration may alter evidence during final verification.

@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { randomUUID, createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { openPlayer } from 'civ2agent-client';
+import { inspectReceipt, openPlayer, verifySwitches } from 'civ2agent-client';
+import { createSwitches } from '../cli/switch-receipts.mjs';
 
 const sid = 'player-session';
-const info = {ok:true,protocol:6,player_view:1,execution_records:2,access:'player',record_mode:'managed'};
+const info = {ok:true,protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,access:'player',record_mode:'managed'};
 const packet = (id,result)=>JSON.stringify({jsonrpc:'2.0',id,result});
 const tool = data=>({content:[{type:'text',text:JSON.stringify(data)}],isError:!data.ok});
 
-async function gateway(t,reply,{role='player',initSid=sid,signal,onTool}={}) {
+async function gateway(t,reply,{role='player',initSid=sid,signal,onTool,serverInfo=info}={}) {
   const calls=[], audit=[], sessions=[];
   let removed=0;
   const host=createServer(async (req,res)=>{
@@ -44,7 +49,7 @@ async function gateway(t,reply,{role='player',initSid=sid,signal,onTool}={}) {
     }
     assert.equal(method,'tools/call');
     calls.push(params);
-    if (params.name==='server_info') res.writeHead(200,json).end(packet(id,tool(info)));
+    if (params.name==='server_info') res.writeHead(200,json).end(packet(id,tool(serverInfo)));
     else await reply(res,id,params);
   });
   host.listen(0,'127.0.0.1');
@@ -145,4 +150,192 @@ test('a pre-write audit failure prevents transmission while permitting lease cle
   assert.deepEqual(await p.call('release',{lease:'lease'}),{ok:true});
   assert.deepEqual(m.calls.map(c=>c.name),['server_info','release']);
   await p.close();
+});
+
+const sha = v=>createHash('sha256').update(v).digest('hex');
+const now = ()=>new Date().toISOString();
+const line = value=>JSON.stringify(value)+'\n';
+async function scenario(t,name,fault='disconnect',change=x=>x) {
+  const folder=mkdtempSync(join(tmpdir(),'switch-'));
+  t.after(()=>rmSync(folder,{recursive:true,force:true}));
+  const file=name=>join(folder,name);
+  const request_id=randomUUID(), id='test-game', instance_id='a'.repeat(32), game_pid=133;
+  const start=name==='start_game',resume=name==='resume_game',close=name==='close_game';
+  const spec={start:'new',tribe:'中国',leader:'JS'};
+  const turn=1, lease='sensitive-lease',sequence=5;
+  const segment={mode:start?'new':resume?'paused':'active',start:turn,recordMode:'managed',
+    runId:'civ2-'+randomUUID(),generation:2,invocation:randomUUID(),grant_request_id:randomUUID(),
+    session_sha256:sha(sid), lease_sha256:sha(lease),started:now(),segment:resume?2:1,
+    ...(resume && {continuedFrom:1})};
+  const task_id='civ2-'+randomUUID();
+  const task={task_id,title:task_id,recordMode:'managed',segments:resume?[{segment:1},segment]:[segment]};
+  writeFileSync(file('player.json'),line({task_id,architecture:'agent-v1',settings:{spec,recordMode:'managed'}}));
+  const previous='f'.repeat(32);
+  if(resume)writeFileSync(file('archive.jsonl'),line({segment:2,runId:segment.runId,id,turn,sequence,
+    status:'paused',instance_id:previous,phase:'preflight',ok:true,latest_save:'P0001.SAV',
+    pause:{instance_id:previous,save:'P0001.SAV',turn,seq:sequence,hash:sha('head')},
+    version:'saved',save_sha256:sha('save'),executions:{seq:sequence,hash:sha('head')}}));
+  const observed={id,turn,instance_id,game_pid,sequence,state_sha256:sha('board'),continuity_sha256:sha('stable')};
+  if(close) segment.observed=observed;
+  const result={ok:true,request_id,id,turn,instance_id,game_pid,recovery_required:false,
+    ...(!close && {year:-4000,player_view:1}),
+    ...(start && {checkpoint:{id,instance_id,turn,ok:true,verified:true,year:-4000,latest_save:'T0001.SAV'}}),
+    ...(resume && {loaded:'P0001.SAV',attached:false,pause_verified:true,record_seq:sequence}),
+    ...(close && {session_id:id,active:false,saved:true,exited:true,restored:true,unlocked:true,
+      latest_save:'P0001.SAV',pause_verified:true,record_seq:sequence,files:{verified:true}})};
+  const args={lease,request_id,...(start?{spec,title:task_id}:resume?{id}:{id,instance_id,turn,status:'paused'})};
+  const base='switch-'+segment.segment+'-'+name;
+  const applied=[],queries=[];
+  const fields={segment:segment.segment,runId:segment.runId};
+  const events=close?[{...fields,name:'state',phase:'completed',ok:true,...observed,time:now()}]:[];
+  const control=async query=>{
+    queries.push(query);
+    const {digest}=JSON.parse(readFileSync(file(base+'.json')));
+    return change({ok:true,receipt_version:1,task_id,request_id,command:name,digest,record_mode:'managed',
+      generation:2,grant_request_id:segment.grant_request_id,live:true,game_status:close?'paused':'active',
+      outcome:'confirmed',result:{...result,secret:'sensitive-field'}});
+  };
+  const switches=createSwitches({folder,task,segment,control});
+  const m=await gateway(t,(res,rpcId,params)=>{
+    applied.push(params.name);
+    assert.deepEqual(params.arguments,args);
+    const raw=readFileSync(file(base+'.json'),'utf8');
+    assert.equal(JSON.parse(raw).request_id,params.arguments.request_id);
+    assert.equal(events.at(-1).intent_sha256,sha(raw));
+    assert.equal(events.at(-1).phase,'started');
+    assert.doesNotMatch(raw,/sensitive|中国/);
+    if (fault==='disconnect')return res.destroy();
+    if (fault==='timeout') return;
+    const value=fault==='wrong-id'?{...result,request_id:randomUUID()}:result;
+    res.writeHead(200,{'content-type':'application/json'}).end(packet(rpcId,tool(value)));
+  },{onTool(n,phase,value){
+    if(n!==name)return;
+    const row={...fields,name,phase,...value,time:now()};
+    if(phase==='completed'){
+      if(start) Object.assign(row,{saved_turn:value.checkpoint.turn,latest_save:value.checkpoint.latest_save});
+      if(close) row.files_verified=value.files.verified;
+    }
+    events.push(row);
+    writeFileSync(file('events.jsonl'),events.map(line).join(''));
+  }});
+  const rpc=await openPlayer({...m.args,switches,timeoutMs:fault==='timeout'?300:5000});
+  t.after(()=>rpc.close());
+  await rpc.call('server_info');
+  return {folder,file,base,task,segment,events,control,queries,args,applied,rpc,
+    send:()=>rpc.call(name,args),
+    finish(){
+      Object.assign(segment,observed,{status:'verified',closed:close,ended:now(),
+        ...(close && {latest_save:result.latest_save})});
+      return ()=>verifySwitches(folder,task,events,{segment:segment.segment});
+    }};
+}
+
+for (const command of ['start_game','resume_game','close_game']) {
+  for (const fault of ['none','disconnect']) test(command+' '+fault+' writes once, with independently checkable provenance',async t=>{
+    const s=await scenario(t,command,fault);
+    const result=await s.send();
+    const lookup=fault!=='none';
+    assert.equal(result.receipt_source,lookup?'lookup':'wire');
+    assert.equal(result.secret,undefined);
+    assert.deepEqual(s.applied,[command]);
+    assert.deepEqual(s.queries,lookup?[{op:'receipt',task_id:s.task.task_id,
+      generation:s.segment.generation,grant_request_id:s.segment.grant_request_id,action_request_id:s.args.request_id}]:[]);
+    const verify=s.finish();
+    assert.deepEqual(verify(),{writes:1,lookups:Number(lookup)});
+    const snapshot=()=>readdirSync(s.folder).map(name=>[name,sha(readFileSync(s.file(name)))]);
+    const before=snapshot();
+    for(let i=0;i<2;i++){
+      const report=await inspectReceipt({folder:s.folder,task:structuredClone(s.task),control:s.control});
+      assert.equal(report.outcome,'confirmed');
+      assert.equal(report.blocked,true);
+      assert.equal(report.next_action,null);
+    }
+    assert.deepEqual(snapshot(),before);
+    assert.deepEqual(s.applied,[command]);
+    const end=s.events.at(-1);
+    end.receipt_source=lookup?'wire':'lookup';
+    assert.throws(verify);
+    end.receipt_source=result.receipt_source;
+    if(lookup){
+      const path=s.file(s.base+'-lookup.json'),proof=JSON.parse(readFileSync(path));
+      proof.live=false;
+      writeFileSync(path,line(proof));
+      end.lookup_sha256=sha(line(proof));
+      assert.throws(verify,/switch_lookup_mismatch/);
+    }else{
+      const path=s.file(s.base+'.json'),intent=JSON.parse(readFileSync(path));
+      intent.generation++;
+      writeFileSync(path,line(intent));
+      s.events.at(-2).intent_sha256=sha(line(intent));
+      assert.throws(verify,/switch_intent_mismatch/);
+    }
+  });
+}
+
+test('missing capability or journal prevents the first write',async t=>{
+  for (const version of [undefined,1]){
+    const m=await gateway(t,null,{serverInfo:{...info,lifecycle_receipts:version}});
+    const rpc=await openPlayer(m.args);
+    if (version){
+      await rpc.call('server_info');
+      await assert.rejects(rpc.call('start_game',{}),/missing_switch_journal/);
+    } else await assert.rejects(rpc.call('server_info'),/wrong_player_role/);
+    assert.deepEqual(m.calls.map(x=>x.name),['server_info']);
+    await rpc.close();
+  }
+});
+
+test('intent creation is exclusive and neither mismatched parameters nor local I/O errors send a write',async t=>{
+  const s=await scenario(t,'start_game');
+  symlinkSync('player.json',s.file(s.base+'.json'));
+  await assert.rejects(s.send(),{code:'EEXIST'});
+  assert.deepEqual(s.applied,[]);
+  const other=await scenario(t,'resume_game');
+  other.args.id='other';
+  await assert.rejects(other.send(),/switch_parameter_mismatch/);
+  assert.deepEqual(other.applied,[]);
+});
+
+test('only a genuine loss, never an explicit mismatch, allows receipt inspection',async t=>{
+  const s=await scenario(t,'start_game','wrong-id');
+  await assert.rejects(s.send(),/switch_request_mismatch/);
+  assert.deepEqual(s.queries,[]);
+  assert.deepEqual(s.applied,['start_game']);
+  const timed=await scenario(t,'close_game','timeout');
+  assert.equal((await timed.send()).transport_error,'player_timeout');
+  assert.deepEqual(timed.applied,['close_game']);
+  assert.equal(timed.queries.length,1);
+});
+
+test('a restarted process can inspect a confirmed request but cannot take over a stale lease',async t=>{
+  const s=await scenario(t,'start_game','disconnect',q=>({...q,live:false}));
+  await assert.rejects(s.send(),/receipt_not_live/);
+  const before=readFileSync(s.file('events.jsonl'));
+  assert.equal(s.events.at(-1).phase,'started');
+  const report=await inspectReceipt({folder:s.folder,task:structuredClone(s.task),control:s.control});
+  assert.equal(report.outcome,'confirmed');
+  assert.equal(report.live,false);
+  assert.equal(report.next_action,null);
+  assert.deepEqual(readFileSync(s.file('events.jsonl')),before);
+  assert.deepEqual(s.applied,['start_game']);
+});
+
+test('unknown, stale, mismatched, and malformed lookups fence the segment and preserve the first loss',async t=>{
+  for(const change of [
+    ()=>{throw Error('sensitive');}, ()=>({ok:false,error:'wrong_generation'}),
+    q=>({...q,outcome:'unknown'}), q=>({...q,outcome:'failed'}), q=>({...q,outcome:'conflict'}),
+    q=>({...q,task_id:'other'}), q=>({...q,game_status:'paused'}),q=>({...q,generation:1}),
+    q=>({...q,command:'close_game'}), q=>({...q,request_id:randomUUID()}),q=>({...q,digest:sha('mismatch')}),
+    q=>({...q,result:{...q.result,record_seq:6}}), q=>({...q,result:{...q.result,attached:true}}),
+    q=>({...q,result:{...q.result,loaded:'P9999.SAV'}})
+  ]){
+    const s=await scenario(t,'resume_game','disconnect',change);
+    await assert.rejects(s.send(),/receipt_(unknown|failed|conflict|not_live)/);
+    await assert.rejects(s.send(),/player_unavailable/);
+    assert.deepEqual(s.applied,['resume_game']);
+    assert.equal(s.queries.length,1);
+    assert.equal(s.events.at(-1).phase,'started');
+    assert.equal(JSON.parse(readFileSync(s.file(s.base+'-loss.json'))).transport_error,'player_transport');
+    assert.doesNotMatch(readFileSync(s.file(s.base+'-lookup.json'),'utf8'),/sensitive/);
+  }
 });

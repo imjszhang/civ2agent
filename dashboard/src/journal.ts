@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 
@@ -34,6 +34,21 @@ export class Journal<T extends { request_id: string | null }> {
     this.dir = path.join(root, ".operations");
     // Outside the receipt directory so losing that directory is detectable.
     this.index = path.join(root, ".operations.index");
+  }
+
+  /** Corroborate an in-memory terminal receipt without running load(), which
+   * may initialize a new journal or change reservation counters. */
+  matches(expected: T): boolean {
+    if (!expected.request_id || !lstatSync(this.dir).isDirectory() || !lstatSync(this.index).isFile()) return false;
+    const key = hash(expected.request_id), file = path.join(this.dir, key + ".json");
+    const index = readFileSync(this.index, "utf8");
+    if (index.length !== this.indexBytes || !index.endsWith("\n") || !lstatSync(file).isFile()) return false;
+    const keys = index.slice(0, -1).split("\n");
+    if (keys.some(k => !/^[a-f0-9]{64}$/.test(k)) || !keys.includes(key) || new Set(keys).size !== keys.length)
+      return false;
+    const { seq, receipt, checksum } = JSON.parse(readFileSync(file, "utf8"));
+    return Number.isSafeInteger(seq) && seq > 0 && checksum === hash(JSON.stringify([seq, receipt])) &&
+      JSON.stringify(expected) === JSON.stringify(receipt);
   }
 
   load(): T[] {

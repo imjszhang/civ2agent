@@ -255,10 +255,10 @@ export class PlayerScope {
     return { ok: true, saves };
   }
 
-  async call(name: string, args: CliResult, run: Run): Promise<CliResult> {
+  async call(name: string, args: CliResult, run: Run, transportLive?: () => boolean): Promise<CliResult> {
     try {
       return await this.lifecycle.invoke(this, name, args, run,
-        forward => this.authorized(name, args, forward));
+        forward => this.authorized(name, args, forward), transportLive);
     } catch {
       // Never expose thrown errors or turn an interrupted write into a retry.
       return unavailable;

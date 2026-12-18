@@ -8,6 +8,7 @@ import type { CliResult } from "./cli.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
+import { inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
 import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
 type Registration = {
@@ -17,6 +18,7 @@ type Registration = {
 type Task = {
   record_mode: RecordMode;
   registrations?: Registration[];
+  switches?: SwitchRequest[];
   task_id: string;
   generation: number;
   grant_request_id?: string;
@@ -29,6 +31,8 @@ type Grant = {
   task: Task; scope: PlayerScope; digest: string; expires: number; stopping: boolean;
   rotating?: boolean; protect: boolean;
   turn_limit?: number; action_turn_limit?: number;
+  claimedVia?: () => boolean;
+  lastSwitch?: { request: SwitchRequest; epoch: string };
 };
 
 const denied = (error: string): CliResult => ({ ok: false, error, admitted: false, dispatched: false });
@@ -220,12 +224,39 @@ export class PlayerLifecycle {
     return result;
   }
 
+  /** No grant mutation, implicit lease expiry or pending reconciliation here.
+   * Transport ownership is process-local. A restart may prove a write but can
+   * never resurrect permission to resume an interrupted player call. */
+  private inspect(task: Task | undefined, args: CliResult): CliResult {
+    const { action_request_id: key, generation, grant_request_id } = args;
+    if (!positive(generation) || !validRequestId(key) || !validRequestId(grant_request_id)) return denied("usage");
+    if (!task || task.generation !== generation || task.grant_request_id !== grant_request_id)
+      return denied("wrong_generation");
+    try {
+      const { registry, checksum } = read(this.file);
+      if (checksum !== digest(JSON.stringify(registry)) || checksum !== digest(JSON.stringify(this.db)))
+        return denied("registry_error");
+      const matches = task.switches?.filter(q => q.request_id === key);
+      if (matches?.length !== 1) return denied("receipt_unknown");
+      const q = matches[0];
+      if (q.generation !== generation || q.grant_request_id !== grant_request_id ||
+          !isSwitch(q.command) || !sha.test(q.digest)) return denied("receipt_conflict");
+      return inspectSwitch(this.deps.gamesDir, this.deps.gate, task, q, () => {
+        const g = this.current;
+        return !!g && g.task === task && !task.pending && !this.busy && !g.stopping &&
+          this.now() < g.expires && g.lastSwitch?.request === q && !!g.claimedVia?.() &&
+          this.deps.gate.receiptLive(g.lastSwitch.epoch, key);
+      });
+    } catch { return denied("registry_error"); }
+  }
+
   control(args: CliResult): CliResult {
     const { task_id, op, request_id, token_sha256, turn_limit, action_turn_limit, ttl_seconds = 2700 } = args;
     if (!this.admin.trim()) return denied("forbidden");
     if (this.broken) return denied("registry_error");
     if (typeof task_id !== "string" || !taskName.test(task_id)) return denied("usage");
     let task = this.db.tasks.find(t => t.task_id === task_id);
+    if (op === "receipt") return this.inspect(task, args);
     // A trusted operator can resolve a lost response after startup. Reconcile
     // only an inactive grant; a stale live scope must never overwrite it.
     if (task) this.reconcileIfIdle(task);
@@ -381,7 +412,8 @@ export class PlayerLifecycle {
       return denied("turn_limit_reached");
   }
 
-  async invoke(scope: PlayerScope, name: string, args: CliResult, run: Run, authorize: (forward: Run) => Promise<CliResult>) {
+  async invoke(scope: PlayerScope, name: string, args: CliResult, run: Run, authorize: (forward: Run) => Promise<CliResult>,
+      transportLive?: () => boolean) {
     if (this.broken) return denied("registry_error");
     const g = this.current;
     if (!g || scope !== g.scope) return denied("forbidden");
@@ -397,6 +429,7 @@ export class PlayerLifecycle {
     try {
       // Giving up the lease cannot settle (or erase) an uncertain operation.
       if (name === "release") return await authorize(run);
+      let intent: SwitchRequest | undefined;
       const result = await authorize(async input => {
         // Re-check after async identity checks, immediately before reserving the write.
         const refused = this.blocked(g, name, args);
@@ -416,12 +449,27 @@ export class PlayerLifecycle {
             registration.consumed = true;
           } else if (registration) return { ...denied("registration_mismatch"), request_id };
           if (!prior) {
+            if (isSwitch(name)) {
+              if (!task.grant_request_id || task.switches?.some(q => q.request_id === request_id))
+                return denied("duplicate_request");
+              intent = { command: name, request_id, generation: task.generation, grant_request_id: task.grant_request_id,
+                digest: fingerprint("mcp", name, args), ...(name === "resume_game" && {
+                  previous_instance: task.memory.match?.instance_id, previous_save: task.memory.match?.pausedSave }) };
+              (task.switches ??= []).push(intent);
+              g.lastSwitch = undefined;
+            }
             task.pending = { command: name, request_id };
             this.persist();
           }
         }
         return run(input);
       });
+      if (name === "claim" && result.ok) {
+        // Renewing the same lease from another transport must not transfer
+        // the old transport's right to complete a lost lifecycle call.
+        g.lastSwitch = undefined;
+        g.claimedVia = transportLive;
+      }
       const memory = scope.snapshot();
       const match = memory.match;
       if (match && !task.memory.match) {
@@ -436,6 +484,11 @@ export class PlayerLifecycle {
         if (task.pending && proof && !result.ok && proof.dispatched !== false &&
             (name === "start_game" || name === "resume_game" || (name === "close_game" && proof.ok)))
           return { ...result, recovery_required: true };
+        if (intent && result.ok && proof?.ok && proof.digest === intent.digest && memory.requests.includes(intent.request_id)) {
+          sealSwitch(intent, result);
+          if (g.claimedVia === transportLive && scope.ownsLease())
+            g.lastSwitch = { request: intent, epoch: this.deps.gate.epoch() };
+        }
         task.memory = memory;
         delete task.pending;
         this.persist();

@@ -6,6 +6,7 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 export { runTask, inspectTask, verifyStopRequests } from './lifecycle.mjs';
 export { openPlayer } from './player-transport.mjs';
+export { inspectReceipt, verifySwitches } from './switch-receipts.mjs';
 import { gatewayOrigin } from './player-transport.mjs';
 import { verifyInterruptedPause } from './lifecycle-evidence.mjs';
 

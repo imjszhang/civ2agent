@@ -192,7 +192,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.5.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.6.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 
@@ -202,9 +202,11 @@ const client = createClient({ url, credential, root, hostId });
 const capabilities = await client.preflight({ record_mode: 'managed' });
 ```
 
-For each segment, the player's `execute` opens one connection with `await openPlayer({url, token, signal, onSession, onTool})` using the temporary bearer and callbacks supplied by `runTask`. Start with `await player.call('server_info')`. Await every call, including the supervisor's registration of each managed action. Verify release before exiting and call `await player.close()` in a `finally` block. Transport errors stop execution. Check the original request ID before recovery.
+For each segment, the player's `execute` opens one connection with `await openPlayer({url, token, signal, switches, onSession, onTool})` using the temporary bearer and callbacks supplied by `runTask`. Start with `await player.call('server_info')`. Await every call, including the supervisor's registration of each managed action. Verify release before exiting and call `await player.close()` in a `finally` block. The supervisor supplies `switches` and the trusted player persists its host and settings in `player.json` before the first grant.
 
-One execution segment can include many independent model calls. The player program prepares visible context, validates decisions and sends gameplay requests. Only its MCP connection supplies game receipts. Keep credentials, leases and transport objects out of all model calls.
+Require `lifecycle_receipts: 1` on both connections. Before `start_game`, `resume_game` or `close_game`, the client persists a request ID, parameter digest and authorization context. If the response is lost, the supervisor can query `lifecycle_control` with `op=receipt` for that exact request without changing the host. Only a confirmed result under the same live grant, session and lease can advance the original invocation. No write is retried. Preserve the switch files and the event stream for `verifySwitches`. A later `inspectReceipt` is diagnostic only.
+
+One execution segment can include many independent model calls. The player program prepares visible context, validates decisions and sends gameplay requests. The supervisor can independently confirm a missing lifecycle response through the trusted management channel. Keep credentials, leases and transport objects out of all model calls.
 
 Provide a gateway origin without `/mcp`, the absolute path to a regular administrator token file, an absolute archive root and a stable source ID. The read-only preflight checks the administrator role, protocol, tools, execution records and occupancy. It does not issue a player grant. Confirm the player role separately for each segment. Keep the administrator token, client object and archive away from the model.
 

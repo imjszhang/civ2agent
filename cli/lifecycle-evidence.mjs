@@ -152,7 +152,7 @@ export function verifyInterruptedPause(task, proof, events, archive) {
 // A stop can only drain an already active window and close the game.
 export const needsRunningGrant = name => (writes.has(name) && !popup.has(name) && name!=='close_game');
 const identifiers = ['id','record_mode','request_id','session_id','instance_id','latest_save','loaded','error','raw_error','effect','pending_action'];
-const flags = ('ok turn year player_view protocol execution_records busy running connected inGame in_game recovery_required admitted dispatched ' +
+const flags = ('ok turn year player_view protocol execution_records lifecycle_receipts busy running connected inGame in_game recovery_required admitted dispatched ' +
   'verified record_seq game_pid active attached pause_verified saved exited restored unlocked status turn_limit action_turn_limit ' +
   'stopping turn_limit_reached turn_before turn_after turn_ended turn_advanced action_applied requires_response raw_ok acknowledgement ' +
   'changed').split(' ');
@@ -224,6 +224,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   }
   const previous = task.segments.slice(0,-1);
   const switches = new Set();
+  let switching;
   let id = task.id, pid = task.game_pid, instance = task.instance_id;
   let turn = mode === 'new' ? 0 : start, sequence = task.sequence;
   let latest = task.latest_save, inflight;
@@ -261,10 +262,28 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         if (['start_game','resume_game','close_game'].includes(name)) {
           if (switches.has(name)) fail('repeated_game_switch');
           switches.add(name);
+          const hex = field => typeof field==='string' && /^[0-9a-f]{64}$/.test(field);
+          if (!hex(value?.digest) || !hex(value?.intent_sha256) ||
+              typeof value?.request_id!=='string' || !/^[0-9a-f-]{36}$/.test(value.request_id)) {
+            return fail('invalid_switch_intent');
+          }
+          switching = value.request_id;
+          Object.assign(row,{request_id:switching,digest:value.digest,intent_sha256:value.intent_sha256});
         }
         inflight = name;
       } else if (phase==='completed') {
         if (inflight!==name) fail('unmatched_write');
+        if (switching) {
+          if (value?.request_id!==switching) return fail('switch_request_mismatch');
+          switching = undefined;
+          if (value.receipt_source==='lookup') {
+            if (!['player_transport','player_timeout'].includes(value.transport_error) ||
+                typeof value.lookup_sha256!=='string' || !/^[0-9a-f]{64}$/.test(value.lookup_sha256))
+              return fail('invalid_lookup_evidence');
+            Object.assign(row,{transport_error:value.transport_error,lookup_sha256:value.lookup_sha256});
+          } else if (value.receipt_source!=='wire') return fail('invalid_receipt_source');
+          row.receipt_source=value.receipt_source;
+        }
         inflight = undefined;
       }
     }
@@ -304,7 +323,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     if (name === 'server_info') {
       player = row.ok && row.access === 'player' && row.player_view === 1 && row.protocol===6 &&
-        !Object.hasOwn(value,'turn_records') && row.execution_records===2 && row.record_mode===task.recordMode;
+        !Object.hasOwn(value,'turn_records') && row.lifecycle_receipts===1 && row.execution_records===2 && row.record_mode===task.recordMode;
       if (!player) fail('invalid_player_scope');
     } else if (!player) fail('unverified_player_scope');
     if (name === 'claim' && row.ok) {

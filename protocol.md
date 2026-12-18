@@ -372,15 +372,24 @@ npm start
 - `id` 与创建时间、原标题标识同一局。运行实例由 `instance_id` 和 `game_pid` 核对。交接保留现场，暂停重载换实例。执行编号 `runId` 每段更新，只用于标识本段，开局后保留原对局标题。
 - 网关在 `games/.player-lifecycle.json` 保存任务归属、授权代次、已用摘要、请求范围与登记状态。它与操作日志一起保管，完整对局包也不携带授权。网关重启后仅保留持久记录。旧凭据和旧连接失效，须核对状态并重新授权。
 
-每次调用传 `op` 和 `task_id`。除 `status` 外还须提供新的 `request_id`。传入的 `id` 必须与任务已绑定的局号相符。`stop` 和 `revoke` 建议同时传 `generation`，旧段的迟到请求会被拒绝并返回 `wrong_generation`。
+每次调用传 `op` 和 `task_id`。除 `status` 和 `receipt` 外还须提供新的 `request_id`。传入的 `id` 必须与任务已绑定的局号相符。`stop` 和 `revoke` 建议同时传 `generation`，旧段的迟到请求会被拒绝并返回 `wrong_generation`。
 
 | `op` | 行为 |
 | --- | --- |
+| `receipt` | 管理端只读核实开局、重载或退出。传 `generation`、`grant_request_id` 和原写入的 `action_request_id`，不提交新写请求。 |
 | `status` | 查询 `absent`、`new`、`active`、`paused`、`ended` 或 `recovery_required`，以及可用的局号、进程、回合、最新档名、`generation` 和 `grant_request_id`。待核对请求另有 `pending_request_id` 和 `pending_command`。分别检查本任务授权 `granted`、网关持有人 `held`、本任务是否持权 `held_by_task`、执行中 `busy` 和待恢复 `recovery_required`。`verification_required` 提示接手时仍需读取的工具。`plan_authorized` 仅表示授权层允许提交新计划，每次写入仍须核对 DLL 租约和现场。 |
 | `grant` | 每次必须提供 `record_mode`。首次新建省略 `id`，再次授权已绑定的任务必须传该局 `id`。可信端生成一次性高熵玩家令牌，只提交其小写十六进制 SHA-256 摘要 `token_sha256`。`ttl_seconds` 为 1–86400 秒，默认 2700。校验成功后返回递增的 `generation`。仅对已在运行的同局可传 `protect=true`，限制为核对和安全暂停，禁止游戏动作。 |
 | `register` | 仅 v2 受管局的管理端。登记下一条请求并返回 `action_request_id`、`action_digest` 和 `registered`。不调用游戏，不代替玩家租约。 |
 | `stop` | 停止接收新的推进动作。`rotate=true` 请求移交运行中的游戏，默认请求暂停。已派发的动作仍须等回执。当前持有人可以处理匹配窗口并收尾。 |
 | `revoke` | 撤销当前任务的本段凭据，忙碌时返回 `busy`。正常交接应先由玩家交回操作权并核对归档回执。撤销不会自动存盘或退出游戏。 |
+
+#### 生命周期写入的回执查证
+
+管理端与玩家端的 `server_info` 均需报告 `lifecycle_receipts: 1`。可信客户端在发送 `start_game`、`resume_game` 或 `close_game` 之前先持久化本次请求号与语义参数摘要。响应丢失时只可按该编号查证。该查询在所有隐式对账或授权回收之前分流，不能清除未决项、刷新租约或触发游戏指令。
+
+管理端核对任务及授权、请求日志、局号、实例和对应会话记录。结果携带 `receipt_version`、`outcome`、`game_status` 和 `live`。查证成功与原写入成功分开判断。只有 `outcome=confirmed` 返回限定的执行结果。明确失败、未知和证据矛盾分别为 `failed`、`unknown` 和 `conflict`。参数错误、授权不匹配或无登记等情况也可能返回拒绝。
+
+继续当前段还要求请求摘要一致，原进程持有的原会话、租约与授权仍然有效，`live=true`，且游戏及存档状态符合预期。退出后仍要核实释放和撤权。重启后查询结果不授予控制权。不得使用 `status` 的未决字段消失或最后一条写入来推定本次操作成功。
 
 全网关同一时刻只签发一段有效授权。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
 

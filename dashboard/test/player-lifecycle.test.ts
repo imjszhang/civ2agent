@@ -33,8 +33,8 @@ function fixture(t: TestContext) {
   const file = path.join(gamesDir, ".player-lifecycle.json");
   let now = 0;
   const clock = () => now;
-  function gateway(confirm?: (lease: string) => Promise<boolean>) {
-    const gate = new Gate(60000, clock, undefined, confirm, gamesDir);
+  function gateway(confirm?: (lease: string) => Promise<boolean>, onHolder?: () => void) {
+    const gate = new Gate(60000, clock, onHolder, confirm, gamesDir);
     const lifecycle = new PlayerLifecycle({ gamesDir, gate, playTools: [], session: "", python: "",
       ctl: "", readSnapshot: () => EMPTY, onActivity() {} }, "admin", clock);
     const control = (op: string, args: CliResult = {}) =>
@@ -312,6 +312,13 @@ test("a lost start may release without clearing pending and recover through the 
     instance_id, request_id: "uncertain", response: { ...base, ok: true } });
   assert.equal((await recover()).recovery_required, false);
   a.gate.release(owner, "mcp");
+  // A normal status query would now settle the pending entry. A receipt
+  // query cannot do so, even with a corroborated gate record.
+  const before = readFileSync(f.file);
+  const inspect = () => a.control("receipt", {grant_request_id:"grant-one",
+    generation:revoked.generation,action_request_id:"uncertain"});
+  assert.equal(inspect().live, false);
+  assert.deepEqual(readFileSync(f.file), before);
   const restored = a.control("status");
   assert.equal(restored.status, "active");
   assert.equal(restored.id, id);
@@ -476,4 +483,64 @@ test("no implicit mode for new grants or persisted tasks", t => {
   const reboot = f.gateway();
   assert.equal(reboot.grant("new").ok, false);
   assert.equal(reboot.lifecycle.authenticate("token"), undefined);
+});
+
+test("receipt inspection never expires or renews a lease, even after timeout or restart", async t => {
+  const f = fixture(t);
+  let changes = 0;
+  const a = f.gateway(undefined, () => { changes++; });
+  const {generation, grant_request_id} = a.grant("fresh");
+  const p = a.player("fresh"), transport = () => true;
+  const {lease} = await p.call("claim", {client:"reader"}, async () => a.gate.claim("reader", "mcp"), transport);
+  const request_id = "new";
+  const inspect = (g = a) => g.control("receipt", {generation, grant_request_id, action_request_id:request_id});
+  let pending!:CliResult;
+  const result = await p.call("start_game", {lease, request_id, spec:{}}, args =>
+    runMutation(a.gate, "start_game", String(lease), "mcp", async () => {
+      pending = inspect();
+      createGame(f.dir);
+      const save = "T0001.SAV";
+      mkdirSync(path.join(f.dir,"saves"));
+      writeFileSync(path.join(f.dir,"saves",save),"A");
+      const session = {...base, turn:1, year:-4000, latest_save:save, saved_seq:0, saved_hash:"",
+        save_receipts:{[save]:{bytes:1,sha256:sha("A")}}};
+      write(f.session,session);
+      write(f.lock,{id,instance_id,dir:f.dir});
+      const response = {...session,ok:true,checkpoint:{...session,ok:true,verified:true}};
+      write(path.join(f.dir,"log.jsonl"),{request_id,command:"session new",session_id:id,instance_id,response});
+      return response;
+    },undefined,request_id,args), transport);
+  assert.equal(result.ok,true);
+  assert.equal(pending.outcome,"unknown");
+  assert.equal(pending.live,false);
+  const history = readFileSync(f.file);
+  const healthy = inspect();
+  assert.equal(healthy.outcome,"confirmed");
+  assert.equal(healthy.live,true);
+  f.advance(59000);
+  assert.deepEqual(inspect(),healthy);
+  f.advance(1001);
+  assert.deepEqual(inspect(),{...healthy,live:false});
+  assert.equal(changes,1);
+  const restart = f.gateway();
+  assert.deepEqual(inspect(restart),{...healthy,live:false});
+  assert.equal(restart.lifecycle.authenticate("fresh"),undefined);
+  assert.deepEqual(readFileSync(f.file),history);
+  assert.equal(a.gate.leaseId(),null);
+  assert.equal(changes,2);
+});
+
+test("an unsent command and a failed operation are distinct from an unknown host outcome", async t => {
+  for (const type of ["unsent", "unconfirmed", "timeout"] as const) {
+    const f = fixture(t), a = f.gateway();
+    const {generation, grant_request_id} = a.grant("fresh");
+    const p = a.player("fresh"),lease = await a.claim(p);
+    const request_id = "attempt";
+    const failure = await a.mutate(p,"start_game",lease,{request_id},raw({ok:false,error:type, ...(type==="unsent" && {dispatched:false})}));
+    assert.equal(failure.ok,false);
+    const proof = a.control("receipt",{generation,grant_request_id,action_request_id:request_id});
+    assert.equal(proof.live,false);
+    assert.equal(proof.result,undefined);
+    assert.equal(proof.outcome,type==="unsent"?"failed":"unknown");
+  }
 });

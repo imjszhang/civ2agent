@@ -1,11 +1,135 @@
 // A player segment is accepted from native MCP receipts, never model prose.
 // Credentials and complete tool payloads must not enter the task or event log.
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
 const writes = new Set([...actions,'start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
+
+// Preserve only fields needed to prove that this exact grant was revoked.
+const revokeKeys = ['ok','request_id','task_id','generation','grant_request_id','record_mode',
+  'id','instance_id','game_pid','title','created','turn','latest_save','status',
+  'granted','held','busy','recovery_required'];
+export const revocationReceipt = reply => Object.fromEntries(revokeKeys.map(k=>[k,reply[k]]));
+
+function requireProof(valid, reason) {
+  if (!valid) throw Object.assign(Error(reason), {lifecycle:reason});
+}
+
+// Consume the entire transcript in task order before checking the last run's
+// digest. Filtering by the last run first would hide foreign writes.
+function transcript(lines, segments, expected, reason) {
+  requireProof(Array.isArray(lines) && Array.isArray(segments) && segments.length>0,reason);
+  const runs = new Set();
+  let cursor = 0, start, lastEnd;
+  for (const [i,segment] of segments.entries()) {
+    requireProof(segment?.segment===i+1 && typeof segment.runId==='string' && segment.runId.length>0 &&
+      !runs.has(segment.runId) && typeof segment.started==='string' && typeof segment.ended==='string' &&
+      (i===0 || lastEnd<=segment.started) && (i===segments.length-1 || segment.status==='verified'),reason);
+    runs.add(segment.runId);
+    start = cursor;
+    let previous = segment.started;
+    while (lines[cursor]?.segment===segment.segment) {
+      const row = lines[cursor++];
+      requireProof(row.runId===segment.runId && typeof row.time==='string' &&
+        previous<=row.time && row.time<=segment.ended,reason);
+      previous = row.time;
+    }
+    requireProof(cursor>start,reason);
+    lastEnd = segment.ended;
+  }
+  requireProof(cursor===lines.length,reason);
+  const rows = lines.slice(start);
+  const hash = createHash('sha256');
+  for (const row of rows) hash.update(JSON.stringify(row)+'\n');
+  requireProof(hash.digest('hex')===expected,reason);
+  return rows;
+}
+
+// Only a public pause proof. This cannot establish private history, authorize
+// resumption or turn an interrupted invocation into a completed one.
+export function verifyInterruptedPause(task, proof, events, archive) {
+  const s = task.segments.at(-1);
+  const same = (a,b,keys) => keys.every(k=>a[k]!=null && a[k]===b[k]);
+  requireProof(s && s.segment===task.segments.length && s.runtime==='interrupted' && !s.protect &&
+    task.status==='interrupted' && s.status===task.status && task.closed===true && task.pause_verified===true &&
+    s.failure===s.interruption?.failure && s.failure===s.reason && s.reason===task.reason &&
+    s.fence?.turn===task.turn && s.interruption.turn===task.turn && task.task_id===task.title &&
+    same(task,s,['id','instance_id','game_pid','turn','sequence','latest_save','state_sha256',
+      'continuity_sha256','recordMode','closed','pause_verified','generation','grant_request_id','invocation']),
+    'interruption_identity_mismatch');
+  requireProof(proof.ok===true && proof.status==='paused' && proof.pause_state_sha256===task.state_sha256 &&
+    same(task,proof,['id','title','created','instance_id','turn','sequence','hash','latest_save','version']),
+    'pause_mismatch');
+  const rev = s.revocation;
+  requireProof(s.revoked===true && rev && rev.ok===true && rev.request_id===s.revoke_request_id &&
+    typeof rev.request_id==='string' && rev.request_id.length>0 && rev.request_id!==s.grant_request_id &&
+    rev.status==='paused' && rev.record_mode===task.recordMode && rev.granted===false && rev.held===false &&
+    rev.busy===false && rev.recovery_required===false &&
+    same(task,rev,['task_id','generation','grant_request_id','id','instance_id','game_pid','title','created','turn','latest_save']) &&
+    isDeepStrictEqual(rev,revocationReceipt(rev)) && digest(JSON.stringify(rev))===s.revocationHash,
+    'revocation_mismatch');
+
+  const receipts = transcript(archive,task.segments,s.hostArchiveHash,'archive_history_mismatch');
+  const final = receipts.at(-1);
+  requireProof(receipts.every(r=>r.ok===true) && final.phase==='final' && final.status==='paused' &&
+    final.record_mode===task.recordMode && final.executions?.format==='v2' && final.executions.pending===0 &&
+    final.executions.seq===task.sequence && final.executions.hash===task.hash &&
+    final.pause_state_sha256===task.state_sha256 && isDeepStrictEqual(final.pause,proof.pause) &&
+    same(task,final,['id','created','turn','sequence','instance_id','latest_save','version']),
+    'final_archive_mismatch');
+  const log = transcript(events,task.segments,s.hostEventsHash,'event_history_mismatch');
+  const offset = s.fence.event_count;
+  const owner = log[offset-1];
+  requireProof(Number.isSafeInteger(offset) && offset>0 && offset<log.length && offset%2===0 &&
+    owner.name==='read_game' && owner.ok===true && owner.held===true && owner.busy===false &&
+    owner.recovery_required===false && owner.time<=s.fence.time && s.fence.time<=log[offset].time && log.length%2===0,
+    'interruption_fence_mismatch');
+  const tail = [];
+  for (let i=0;i<log.length;i+=2) {
+    const start = log[i], end = log[i+1];
+    requireProof(start.phase==='started' && end.phase==='completed' && start.name===end.name &&
+      !end.unverified, 'missing_tool_completion');
+    if (i>=offset) {
+      requireProof(end.session_id===task.id && end.instance_id===task.instance_id,'shutdown_identity_mismatch');
+      tail.push(end);
+    }
+  }
+  const city = s.fence.city_window;
+  const writesAfter = tail.filter(r=>writes.has(r.name));
+  requireProof(typeof city==='boolean' && s.shutdown?.city===city &&
+    isDeepStrictEqual(writesAfter.map(r=>r.name),city?['close-city','close_game']:['close_game']),
+    'unexpected_shutdown_write');
+  const close = writesAfter.at(-1);
+  const dialog = tail.find(r=>r.name==='dialog');
+  requireProof(dialog?.ok && dialog.turn===task.turn && tail.indexOf(dialog)<tail.indexOf(writesAfter[0]),
+    'missing_shutdown_observation');
+  if (city) {
+    const action = writesAfter[0];
+    requireProof(action.request_id && action.request_id===s.shutdown.request_id && action.request_id!==close.request_id &&
+      action.ok===true && action.effect==='applied' && action.action_applied===true && action.dispatched===true &&
+      action.turn_before===task.turn && action.turn_after===task.turn && action.record_seq===s.shutdown.sequence &&
+      action.record_seq===task.sequence && action.record_seq>s.fence.sequence,'shutdown_action_mismatch');
+  } else requireProof(s.fence.sequence===task.sequence && !s.shutdown.request_id,'unexpected_shutdown_write');
+  const before = tail.slice(city?tail.indexOf(writesAfter[0])+1:0,tail.indexOf(close));
+  const board = before.findLast(r=>r.name==='state');
+  requireProof(board?.ok && board.player_view===1 && board.turn===task.turn &&
+    board.state_sha256===task.state_sha256 && board.continuity_sha256===task.continuity_sha256 &&
+    close.ok && close.request_id && close.saved && close.exited && close.restored && close.unlocked &&
+    close.files_verified && close.pause_verified && close.record_seq===task.sequence &&
+    same(task,close,['id','turn','latest_save']),'shutdown_pause_mismatch');
+  const after = tail.slice(tail.indexOf(close)+1);
+  const release = after.findIndex(r=>r.name==='release');
+  const idle = r=>r.name==='read_game' && r.ok && r.busy===false && r.running===false &&
+    r.connected===false && r.inGame===false && r.recovery_required===false;
+  requireProof(release>0 && after[release].ok && after.filter(r=>r.name==='release').length===1 &&
+    after.slice(0,release).some(idle) && after.slice(0,release).some(r=>r.name==='game_status' &&
+      r.ok===false && r.error==='illegal') && after.slice(release+1).some(r=>idle(r) && r.held===false) &&
+    after.at(-1).time<=final.time,'release_mismatch');
+  return {...proof,released:true,revoked:true,shutdown_request_id:city?s.shutdown.request_id:null};
+}
 // A stop can only drain an already active window and close the game.
 export const needsRunningGrant = name => (writes.has(name) && !popup.has(name) && name!=='close_game');
 const identifiers = ['id','record_mode','request_id','session_id','instance_id','latest_save','loaded','error','raw_error','effect','pending_action'];

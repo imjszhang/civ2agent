@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 export { runTask, inspectTask } from './lifecycle.mjs';
 export { openPlayer } from './player-transport.mjs';
 import { gatewayOrigin } from './player-transport.mjs';
+import { verifyInterruptedPause } from './lifecycle-evidence.mjs';
 
 // The gateway assigns globally unique opaque references on first observation.
 // The private archive uses separate slot spaces for cities and units. Map
@@ -74,11 +75,20 @@ export function createClient({url, credential, root, hostId}) {
     });
   }
 
+  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256}, shutdown) {
+    return invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version,
+      record_mode:recordMode, state_sha256, shutdown});
+  }
+
   return Object.freeze({
     control: payload => invoke('control', payload),
     sync: payload => invoke('sync', payload),
-    verifyLocal: ({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode}) =>
-      invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version, record_mode:recordMode}),
+    verifyLocal: task => verifyLocal(task),
+    async verifyInterruption(task, {events, archive}) {
+      const segment = task.segments.at(-1);
+      const proof = await verifyLocal(task, {sequence:segment?.fence?.sequence, request_id:segment?.shutdown?.request_id});
+      return verifyInterruptedPause(task, proof, events, archive);
+    },
     preflight: (options = {}) => invoke('preflight', options),
   });
 }

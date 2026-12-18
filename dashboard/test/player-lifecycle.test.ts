@@ -94,6 +94,32 @@ test("a lost start reply and a crash after journal commit restore one owner, nev
   assert.equal(receipt.id, id);
 });
 
+test("an expired player's client cannot retake or modify a successor's game even after release", async t => {
+  const f = fixture(t), gateway = f.gateway();
+  const { p, lease } = await gateway.start();
+  const { generation } = gateway.control("status");
+  f.advance(11000);
+  const second = gateway.grant("fresh", { id, generation });
+  assert.ok(second.ok && second.granted);
+  const fresh = gateway.player("fresh");
+  await gateway.claim(fresh);
+  const stale = { id, generation };
+  assert.equal(gateway.grant("late", stale).error, "wrong_generation");
+  for (const op of ["stop", "revoke", "register"])
+    assert.equal(gateway.control(op, stale).error, "wrong_generation");
+  let invoked = 0;
+  const write = await p.call("end-turn", { ...stale, instance_id, turn, lease, request_id: "late-write" },
+    async () => { invoked++; return { ok: true }; });
+  assert.equal(write.ok, false);
+  assert.equal(invoked, 0);
+  assert.equal(gateway.control("status").held_by_task, true);
+  assert.equal(gateway.control("revoke", { generation: second.generation }).granted, false);
+  assert.equal(gateway.control("status").busy, false);
+  assert.equal(gateway.grant("late", stale).error, "wrong_generation");
+  assert.equal(gateway.lifecycle.authenticate("late"), undefined);
+  assert.ok(gateway.grant("third", { id, generation: second.generation }).ok);
+});
+
 test("handoff requires a fresh lease, recovery, complete state, new references and a matching record mode", async t => {
   const f = fixture(t), a = f.gateway();
   const { p, lease } = await a.start();

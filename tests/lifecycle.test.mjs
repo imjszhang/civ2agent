@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync,readFileSync,rmSync } from 'node:fs';
+import { mkdtempSync,readFileSync,rmSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { digest } from '../cli/lifecycle-evidence.mjs';
+import { digest,verifyInterruptedPause } from '../cli/lifecycle-evidence.mjs';
 import { runTask,inspectTask } from '../cli/lifecycle.mjs';
 
 function simulated(t) {
@@ -30,6 +30,8 @@ function simulated(t) {
       const r = tasks.get(task_id) ?? {ok:true,task_id,status:'absent',held:false,busy:false,granted:false,
         generation:0,recovery_required:false,seq:0,city:'settler'};
       if (op==='grant') {
+        if (r.id) assert.equal(args.generation,r.generation);
+        else assert.equal(args.generation,undefined);
         assert(!current && !r.held && args.id===r.id);
         current = r;
         tasks.set(task_id,r);
@@ -50,7 +52,7 @@ function simulated(t) {
       if (op==='stop' || op==='revoke') assert.equal(args.generation,r.generation);
       if (op==='stop') { r.stopping = true; r.rotating = args.rotate===true; }
       if (op==='revoke') { r.granted = false; r.held = false; current = undefined; }
-      return {...r};
+      return {...r,...(op!=='status' && {request_id:args.request_id})};
     },
     async sync({id,title,phase}) {
       const r = tasks.get(title);
@@ -327,6 +329,67 @@ test('live handoff does not accept a stale grant generation',async t=>{
   assert.equal(task.status,'recovery_required');
   assert.equal(task.reason,'remote_mismatch');
   assert.equal(calls.filter(op=>op==='grant').length,1);
+});
+
+test('a competing grant after preflight prevents reload, including when its owner already released it',async t=>{
+  for(const held of [true,false]){
+    const {config,calls,tasks}=simulated(t);
+    const paused=await runTask({...config,target:2,changeAt:undefined});
+    const remote=tasks.get(paused.task_id);
+    const start=calls.length;
+    let attempted;
+    const result=await runTask({...config,op:'resume',target:3,changeAt:undefined,
+      async sync(args){
+        const receipt=await config.sync(args);
+        assert.equal(args.phase,'preflight');
+        remote.generation++;
+        Object.assign(remote,{granted:held,held,grant_request_id:'competing'});
+        return receipt;
+      },
+      async control(args){
+        if(args.op==='grant'){
+          attempted=args.generation;
+          if(attempted!==remote.generation)return {ok:false,error:'wrong_generation'};
+        }
+        return config.control(args);
+      },execute:assert.fail});
+    assert.equal(attempted,paused.generation);
+    assert.equal(result.status,'recovery_required');
+    assert.equal(result.reason,'grant_rejected');
+    assert.equal(remote.granted,held);
+    assert.deepEqual(calls.slice(start),['status','status']);
+    assert.equal(remote.grant_request_id,'competing');
+    assert.equal(result.segments.at(-1).revoked,undefined);
+  }
+});
+
+test('stale inspection and a late registration cannot stop or revoke the successor',async t=>{
+  const {config,calls,tasks}=simulated(t);
+  let checkedGeneration, oldGeneration, oldRequest;
+  const task=await runTask({...config,recordMode:'managed',target:2,changeAt:undefined,
+    async execute({task,segment,register}){
+      const remote=tasks.get(task.task_id);
+      oldGeneration=segment.generation;
+      oldRequest=segment.grant_request_id;
+      Object.assign(remote,{generation:oldGeneration+1,grant_request_id:'successor',held:true});
+      await assert.rejects(inspectTask({...config,op:'stop'}),/unknown_generation/);
+      await register({id:'match',instance_id:'instance',turn:1,action:'move',action_request_id:'stale',parameters:{}});
+    },
+    async control(args){
+      if(['register','stop','revoke'].includes(args.op)){
+        const remote=tasks.get(args.task_id);
+        if(args.op==='register')checkedGeneration=args.generation;
+        if(args.generation!==remote.generation)return {ok:false,error:'wrong_generation'};
+      }
+      return config.control(args);
+    }});
+  assert.equal(checkedGeneration,oldGeneration);
+  assert.equal(task.status,'recovery_required');
+  const remote=tasks.get(task.task_id);
+  assert.ok(remote.granted && remote.held);
+  assert.notEqual(remote.grant_request_id,oldRequest);
+  assert.equal(task.segments.at(-1).revoked,undefined);
+  assert.ok(!calls.some(op=>['register','stop','revoke'].includes(op)));
 });
 
 test('a command without its completion never qualifies as a verified pause',async t=>{
@@ -706,6 +769,7 @@ function interruptedSession({city=true,fault}={}) {
     if(fault==='changed-board')r.city='changed';
     if(fault==='new-action')await input.onTool('end-turn','started');
     if(fault!=='no-reread')await observe();
+    segment.shutdown={city:false};
     if(city){
       const request_id=rid();
       if(register)await register({...identity(),action:'close-city',action_request_id:request_id,
@@ -713,6 +777,7 @@ function interruptedSession({city=true,fault}={}) {
       await emit('close-city',{...identity(),request_id,dispatched:true,action_applied:true,
         effect:fault==='uncertain'?'unknown':'applied',turn_before:r.turn,turn_after:r.turn,
         requires_response:false,recovery_required:false,record_seq:++r.seq});
+      segment.shutdown={city:true,request_id,sequence:r.seq};
       if(fault==='repeated')await input.onTool('close-city','started');
       screen.city_window=screen.dialog_id=null;
       if(fault!=='no-final')await observe();
@@ -733,6 +798,36 @@ test('interruption is a verified host pause but never certifies a completed or r
     assert.ok(task.closed && task.pause_verified && task.turn===1 && task.target===6);
     assert.equal(seg.status,'interrupted');
     assert.ok(seg.pause_verified && seg.revoked && seg.runtime==='interrupted');
+    const lines=name=>readFileSync(join(config.dir,'A',name+'.jsonl'),'utf8').trim().split('\n').map(s=>JSON.parse(s));
+    const events=lines('events'),archive=lines('archive');
+    const proof={...archive.at(-1),ok:true,status:'paused',title:task.title,hash:task.hash};
+    const check=(t=task,p=proof,e=events,a=archive)=>verifyInterruptedPause(t,p,e,a);
+    assert.deepEqual(check(),{...proof,revoked:true,released:true,shutdown_request_id:seg.shutdown.request_id??null});
+    for(const mutate of [
+      s=>s.revocation.granted=true, s=>s.revocation.generation++, s=>delete s.revocation,
+      s=>s.revoke_request_id='wrong', s=>s.shutdown.request_id='wrong', s=>s.fence.event_count-=2,
+      s=>s.status='verified',s=>s.revocationHash='wrong'
+    ]){
+      const copy=structuredClone(task);
+      mutate(copy.segments[0]);
+      assert.throws(()=>check(copy));
+    }
+    assert.throws(()=>check(task,{...proof,pause_state_sha256:'wrong'}),/pause_mismatch/);
+    assert.throws(()=>check(task,proof,events.slice(1)),/event_history/);
+    assert.throws(()=>check(task,proof,events,archive.slice(1)),/archive_history/);
+    // A locally recomputed digest cannot turn the wrong host or a failed
+    // close/release into a valid receipt.
+    const rebound=structuredClone(task);
+    const bad=rebound.segments[0];
+    bad.revocation.grant_request_id='other-grant';
+    bad.revocationHash=digest(JSON.stringify(bad.revocation));
+    assert.throws(()=>check(rebound),/revocation_mismatch/);
+    for(const [name,field] of [['close_game','restored'],['close_game','unlocked'],['release','ok']]){
+      const t=structuredClone(task),rows=structuredClone(events);
+      rows.find(r=>r.phase==='completed' && r.name===name)[field]=false;
+      t.segments[0].hostEventsHash=digest(rows.map(r=>JSON.stringify(r)+'\n').join(''));
+      assert.throws(()=>check(t,proof,rows),/shutdown_pause_mismatch|release_mismatch/);
+    }
     assert.equal(seg.fence.city_window,city);
     assert.equal(remote.status,'paused');
     assert.ok(!remote.granted && !remote.held && !remote.busy);
@@ -744,6 +839,49 @@ test('interruption is a verified host pause but never certifies a completed or r
     await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
     await assert.rejects(runTask({...config,op:'reconcile'}),/nothing_to_reconcile/);
     assert.equal(calls.filter(op=>op==='grant').length,1);
+  }
+});
+
+test('interruption proof consumes every segment of both transcripts in order',async t=>{
+  const {config}=simulated(t);
+  const interrupt=interruptedSession({city:false});
+  config.changeAt=undefined;
+  config.interrupt=ctx=>ctx.input.segment.segment===2 ? interrupt(ctx) : undefined;
+  const task=await runTask(config);
+  assert.equal(task.status,'interrupted',task.reason);
+  assert.equal(task.segments.length,2);
+  const lines=name=>readFileSync(join(config.dir,'A',name+'.jsonl'),'utf8').trim().split('\n').map(s=>JSON.parse(s));
+  const events=lines('events'),archive=lines('archive');
+  const proof={...archive.at(-1),ok:true,status:'paused',title:task.title,hash:task.hash};
+  assert.ok(verifyInterruptedPause(task,proof,events,archive).revoked);
+  for (const [rows,reason] of [[events,/event_history/],[archive,/archive_history/]]) {
+    const check=bad=>verifyInterruptedPause(task,proof,rows===events?bad:events,rows===archive?bad:archive);
+    const first=rows.filter(row=>row.segment===1), last=rows.filter(row=>row.segment===2);
+    const foreign={...rows[0],name:'move',segment:9,runId:'foreign'};
+    for (const bad of [
+      [foreign,...rows],[...first,foreign,...last],[...rows,foreign],
+      first,last,[...last,...first],[...rows,first[0]],
+      [{...rows[0],runId:'foreign'},...rows.slice(1)],
+      [{...rows[0],time:'9999'},...rows.slice(1)],
+    ]) assert.throws(()=>check(bad),reason);
+  }
+});
+
+test('ordinary resume rejects interrupted history even when marked protected and paused',async t=>{
+  const {config,calls}=simulated(t);
+  const task=await runTask(config);
+  assert.equal(task.status,'paused');
+  assert.equal(task.segments.length,2);
+  const file=join(config.dir,'A','task.json');
+  const count=calls.length;
+  for(const marker of [{status:'interrupted'},{runtime:'interrupted'},{interrupted:true},
+    {fence:{}},{interruption:{}},{fence:null},{interruption:null}]){
+    const copy=structuredClone(task);
+    Object.assign(copy.segments[0],marker,{protect:true});
+    writeFileSync(file,JSON.stringify(copy));
+    await assert.rejects(runTask({...config,op:'resume',changeAt:undefined}),/reconciliation_required/);
+    assert.equal(calls.length,count);
+    assert.deepEqual(JSON.parse(readFileSync(file,'utf8')),JSON.parse(JSON.stringify(copy)));
   }
 });
 

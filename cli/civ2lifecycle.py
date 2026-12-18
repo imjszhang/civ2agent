@@ -178,6 +178,27 @@ def sync(url, token, payload, root, host):
     return archive.retry(once)
 
 
+def _check_shutdown(rows, session, shutdown):
+    """A fenced executor can only drain one city on the original turn."""
+    seq = shutdown.get("sequence")
+    require(type(seq) is int and 0 <= seq <= len(rows), "bad shutdown sequence")
+    request = shutdown.get("request_id")
+    tail = rows[seq:]
+    if request is None:
+        require(not tail, "unexpected shutdown write")
+        return
+    require(isinstance(request, str) and request and len(tail) == 2
+            and [r["kind"] for r in tail] == ["intent", "result"]
+            and all(r["request_id"] == request and r["command"] == "close-city"
+                    and r["source"] == "mcp" and r["turn"] == session["turn"]
+                    and r["instance_id"] == session["instance_id"] for r in tail), "wrong shutdown action")
+    result = tail[-1]
+    require(result.get("effect") == "applied" and result.get("ok") is True
+            and result.get("action_applied") is True and result.get("dispatched") is True
+            and result.get("turn_before") == result.get("turn_after") == session["turn"]
+            and result.get("requires_response") is False, "unverified shutdown action")
+
+
 def verify_local(root, payload, host):
     """Verify a resume point without touching credentials or the network."""
     gid = payload["id"]
@@ -203,7 +224,23 @@ def verify_local(root, payload, host):
                     version=location.parent.name)
     require(all(type(payload[k]) is type(v) and payload[k] == v for k, v in observed.items()),
             "resume point mismatch")
-    return dict(ok=True, status=meta["status"], **observed)
+    result = dict(ok=True, status=meta["status"], **observed)
+    if meta["status"] == "paused":
+        # read_version already validates the snapshot and save contents, including
+        # historical saves, their receipts and the v2 chain. Bind those checks to
+        # the exact view observed by the caller before the process exited.
+        point = session["pause"]
+        board = archive.pause_snapshot(files, point["snapshot"])
+        digest = _pause_digest(board)
+        require(point["instance_id"] == observed["instance_id"] and point["turn"] == observed["turn"]
+                and point["save"] == observed["latest_save"] and point["seq"] == observed["sequence"]
+                and point["hash"] == observed["hash"] and head["pending"] == 0
+                and payload.get("state_sha256") == digest, "pause point mismatch")
+        result.update(pause=point, pause_state_sha256=digest)
+    if "shutdown" in payload:
+        require(meta["status"] == "paused", "shutdown is not paused")
+        _check_shutdown(rows, session, payload["shutdown"])
+    return result
 
 
 def _credential(path):

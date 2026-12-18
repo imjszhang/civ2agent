@@ -14,10 +14,15 @@ import civ2lifecycle as client
 from civ2archive import inspect
 
 
-def paused():
+def paused(*, city=False):
     files = pack()
-    append(files, 1, "intent", "move1", command="move", args={})
-    append(files, 1, "result", "move1", command="move", dispatched=True, effect="applied")
+    if city:
+        append(files, 1, "intent", "close-once", command="close-city", args={"dialog_id":"window"})
+        append(files, 1, "result", "close-once", command="close-city", dispatched=True, effect="applied",
+               ok=True, action_applied=True, turn_before=1, turn_after=1, requires_response=False)
+    else:
+        append(files, 1, "intent", "move1", command="move", args={})
+        append(files, 1, "result", "move1", command="move", dispatched=True, effect="applied")
     s = json.loads(files["session.json"])
     name = "pauses/" + 32 * "b" + ".json.gz"
     raw = files[name] = gzip.compress(files["snapshots/T0001.json"])
@@ -113,10 +118,14 @@ class TestLifecycleClient(unittest.TestCase):
                 receipt = client.sync("url", "token", dict(id="sample", title="test", record_mode="generic"), root, "pc")
             anchor = dict(id="sample", title="test", created=receipt["created"], version=receipt["version"],
                           turn=1, sequence=2, record_mode="generic", hash=receipt["executions"]["hash"], latest_save="P0001-12345678.SAV",
-                          instance_id="run")
+                          instance_id="run", state_sha256=receipt["pause_state_sha256"])
             with patch.object(client.archive, "fetch", side_effect=AssertionError):
                 self.assertEqual(client.verify_local(root, anchor, "pc"),
-                                 dict(ok=True, status="paused", **{k: v for k, v in anchor.items() if k != "record_mode"}))
+                                 dict(ok=True, status="paused", pause=receipt["pause"],
+                                      pause_state_sha256=receipt["pause_state_sha256"],
+                                      **{k: v for k, v in anchor.items() if k not in ("record_mode", "state_sha256")}))
+                with self.assertRaisesRegex(ValueError, "pause point mismatch"):
+                    client.verify_local(root, {**anchor, "state_sha256":None}, "pc")
                 with self.assertRaises(ValueError):
                     client.verify_local(root, anchor, "different")
                 for field in anchor:
@@ -136,6 +145,50 @@ class TestLifecycleClient(unittest.TestCase):
             self.assertEqual(client._credential(secret), "stub")
             with self.assertRaisesRegex(ValueError, "credential"):
                 client._credential(link)
+
+    @unittest.skipUnless(os.name == "posix", "Mac archive")
+    def test_offline_shutdown_rejects_missing_extra_or_misbound_actions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = paused(city=True)
+            root = Path(temp)
+            with patch.object(client.archive, "fetch", return_value=(files, "a")):
+                receipt = client.sync("url", "token", dict(id="sample", title="test", record_mode="generic"), root, "pc")
+            anchor = dict(id="sample", title="test", created=receipt["created"], version=receipt["version"],
+                          turn=1, sequence=2, record_mode="generic", hash=receipt["executions"]["hash"],
+                          latest_save=receipt["latest_save"], instance_id="run", state_sha256=receipt["pause_state_sha256"])
+            with patch.object(client.archive, "fetch", side_effect=AssertionError):
+                valid = dict(sequence=0, request_id="close-once")
+                self.assertTrue(client.verify_local(root, dict(anchor, shutdown=valid), "pc")["ok"])
+                for bad in (dict(sequence=0), dict(sequence=0, request_id="not-original"),
+                            dict(valid,sequence=1), dict(valid,sequence=-1), dict(valid,sequence=False)):
+                    with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "shutdown"):
+                        client.verify_local(root, dict(anchor, shutdown=bad), "pc")
+
+    @unittest.skipUnless(os.name == "posix", "Mac archive")
+    def test_offline_pause_compares_the_view_even_after_checksums_are_recomputed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = paused()
+            with patch.object(client.archive, "fetch", return_value=(files, "a")):
+                receipt = client.sync("url", "token", dict(id="sample", title="test", record_mode="generic"), root, "pc")
+            anchor = dict(id="sample", title="test", created=receipt["created"], version=receipt["version"],
+                          turn=1, sequence=2, record_mode="generic", hash=receipt["executions"]["hash"],
+                          latest_save=receipt["latest_save"], instance_id="run", state_sha256=receipt["pause_state_sha256"])
+            data = (root / "games/sample").resolve()
+            manifest = data.parent / "manifest.json"
+            local = json.loads(manifest.read_bytes())
+            session = json.loads(files["session.json"])
+            name = session["pause"]["snapshot"]
+            board = client.archive.pause_snapshot(files, name)
+            board["civ"]["gold"] += 1
+            files[name] = gzip.compress(encode(board))
+            session["pause"]["sha256"] = hashlib.sha256(files[name]).hexdigest()
+            files["session.json"] = encode(session)
+            for key in (name, "session.json"):
+                (data / key).write_bytes(files[key])
+            manifest.write_bytes(encode(dict(local,files=client.archive.manifest(files))))
+            with self.assertRaisesRegex(ValueError, "pause point mismatch"):
+                client.verify_local(root, anchor, "pc")
 
     def test_latest_pause_and_anchor(self):
         files = paused()

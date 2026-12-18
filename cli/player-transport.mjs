@@ -179,9 +179,16 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
           data = {...data,receipt_source:'wire'};
         }
       }
-      if (data.ok && name==='state' && data.in_game && (!parameters.only || 'reports' in data))
-        check(validReports(data),'invalid_reports');
-      if (data.ok && name==='recover_game' && data.state?.in_game)
+      if (data.ok && name==='state') {
+        // Match the CLI field selector. An empty selection requests the full board.
+        const fields=typeof parameters.only==='string'
+          ? parameters.only.split(',').map(s=>s.trim()).filter(Boolean) : [];
+        if ('reports' in data || (data.in_game && (!fields.length || fields.includes('reports'))))
+          check(validReports(data),'invalid_reports');
+      }
+      // Recovery identifies the live game with a partial board. The lifecycle
+      // still requires a separate full state before the player can act.
+      if (data.ok && name==='recover_game' && data.state && Object.hasOwn(data.state,'reports'))
         check(validReports(data.state),'invalid_reports');
       await onTool(name,'completed',data);
       if (name==='server_info') {

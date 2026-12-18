@@ -197,7 +197,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.7.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.7.1.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 

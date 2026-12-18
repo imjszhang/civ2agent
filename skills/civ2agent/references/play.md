@@ -29,7 +29,7 @@
 | start_game、resume_game | 传开局 `spec`，顶层和 `spec` 均不填 `id`。续玩传本令牌已暂停局的 `id`。记录 `id`、`instance_id`、`game_pid` 和 `turn`。 |
 | 局内动作、close_game | 传 id、instance_id 和最新现场 turn。用 game_status 核实本局摘要，另读 status、state 验证进程号和回合。 |
 | respond、窗口内的 close-city、rates、produce | 除局内参数外，还要从 dialog 重新取 dialog_id。即使窗口标题相同也先重读。 |
-| recover_game | 持租约核对当前 id、instance_id 和现场 turn。仅为核对本凭据发出的未决写入附 resolve_request_id。 |
+| recover_game | 持租约核对当前 id、instance_id 和现场 turn。返回的局部 state 可省略 reports，接续前另读完整 state。仅为核对本凭据发出的未决写入附 resolve_request_id。 |
 
 `read_game.fresh` 未确认为真、繁忙、断连、回合倒退或实例不符时不要根据旧画面派发。新开或重载后必须更新 `instance_id`。已确认退出可见 `running=false`，管道失联时 `running=null` 表示状态未确认。
 

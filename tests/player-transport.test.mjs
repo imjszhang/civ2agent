@@ -295,6 +295,52 @@ test('missing or incompatible national reports stop the player at the handshake'
   }
 });
 
+const partial = {ok:true,in_game:true,turn:1,player_view:1,game_pid:42,civ:{},cities:[],units:[],
+  dialog:null,dialog_id:null,city_window:null,tax_window:null};
+const reports = {score:null,demographics:null,finance:null};
+const recovery = state=>({ok:true,id:'game',instance_id:'a'.repeat(32),turn:1,
+  active:true,running:true,in_game:true,recovery_required:false,dialog:null,state});
+
+test('recover_game accepts the gateway identity view without inventing reports before a full read',async t=>{
+  const full={...partial,tiles:[],reports};
+  const replies=[recovery(partial),partial,full,recovery({...partial,reports})];
+  const m=await gateway(t,(res,id)=>res.writeHead(200,{'content-type':'application/json'})
+    .end(packet(id,tool(replies.shift()))));
+  const p=await openPlayer(m.args);
+  t.after(()=>p.close());
+  await p.call('server_info');
+  const args={id:'game',instance_id:'a'.repeat(32),turn:1,lease:'test'};
+  assert.deepEqual(await p.call('recover_game',args),recovery(partial));
+  assert.deepEqual(await p.call('state',{only:'civ,cities,units,dialog,city_window,tax_window'}),partial);
+  assert.deepEqual(await p.call('state'),full);
+  assert.deepEqual(await p.call('recover_game',args),recovery({...partial,reports}));
+  assert.deepEqual(m.calls.map(c=>c.name),['server_info','recover_game','state','state','recover_game']);
+});
+
+test('missing required or malformed supplied reports stop the segment before audit completion',async t=>{
+  for(const [name,args,reply] of [
+    ['recover_game',{},recovery({...partial,reports:null})],
+    ['recover_game',{},recovery({...partial,reports:{...reports,score:{total:26}}})],
+    ['state',{},{ok:true,in_game:false,reports:{}}],
+    ['state',{only:'civ'},{...partial,reports:{}}],
+    ['state',{only:'civ, reports '},partial],
+    ['state',{only:' , '},{...partial,tiles:[]}],
+    ['state',{},{...partial,tiles:[]}],
+    ['state',{},{...partial,tiles:[],reports:{...reports,extra:true}}]
+  ]){
+    const m=await gateway(t,(res,id,params)=>res.writeHead(200,{'content-type':'application/json'})
+      .end(packet(id,tool(params.name===name?reply:recovery(partial)))));
+    const p=await openPlayer(m.args);
+    t.after(()=>p.close());
+    await p.call('server_info');
+    if(name==='state')await p.call('recover_game',{id:'game',instance_id:'a'.repeat(32),turn:1,lease:'test'});
+    await assert.rejects(p.call(name,args),{lifecycle:'invalid_reports'});
+    await assert.rejects(p.call('move',{unit:3}),/player_unavailable/);
+    assert.deepEqual(m.audit.at(-1),[name,'started',undefined]);
+    assert.deepEqual(m.calls.map(c=>c.name),name==='state'?['server_info','recover_game','state']:['server_info',name]);
+  }
+});
+
 test('intent creation is exclusive and neither mismatched parameters nor local I/O errors send a write',async t=>{
   const s=await scenario(t,'start_game');
   symlinkSync('player.json',s.file(s.base+'.json'));

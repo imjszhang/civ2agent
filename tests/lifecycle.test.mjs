@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { digest,verifyInterruptedPause } from '../cli/lifecycle-evidence.mjs';
-import { runTask,inspectTask } from '../cli/lifecycle.mjs';
+import { runTask,inspectTask,verifyStopRequests } from '../cli/lifecycle.mjs';
 
 function simulated(t) {
   const dir = mkdtempSync(join(tmpdir(),'lifecycle-'));
@@ -125,7 +125,7 @@ function simulated(t) {
           record_seq:++r.seq,action_applied:true});
         await state();
       }
-      if (r.stopping) await emit('read_game',{stopping:true,rotating:r.rotating});
+      if (r.stopping) await emit('read_game',{...identity(),stopping:true,rotating:r.rotating});
       if(!interrupted && s.recordMode==='managed' && !config.skipHead) s.privateHead={seq:i,hash:digest(s.runId)};
       const close = Boolean(interrupted) || (r.stopping ? !r.rotating : s.finish!=='handoff');
       const idle = {running:!close,connected:!close,inGame:!close,busy:false,holder:null,source:null,recovery_required:false};
@@ -145,7 +145,7 @@ function simulated(t) {
   return {config,calls,tasks};
 }
 
-test('rotate live, pause after change, resume, switch to B, then reload A without advancing',async t=>{
+test('rotate live, pause after change, resume, switch to B, then reject completed goal A',async t=>{
   const {config,calls} = simulated(t);
   const first = await runTask(config);
   assert.equal(first.status,'paused',first.reason);
@@ -163,13 +163,10 @@ test('rotate live, pause after change, resume, switch to B, then reload A withou
   const b = await runTask({...config,name:'B',target:2,changeAt:undefined,budget:1});
   assert.equal(b.status,'paused',b.reason);
   assert.notEqual(first.id,b.id);
-  const last = await runTask(resume);
-  assert.equal(last.status,'paused',last.reason);
-  assert.equal(last.turn,6);
-  assert.equal(last.sequence,second.sequence);
-  assert.equal(last.id,first.id);
-  assert.equal(last.title,first.title);
-  assert.equal(calls.filter(op=>op==='grant').length,5);
+  await assert.rejects(runTask(resume),/goal_reached/);
+  const last = JSON.parse(readFileSync(join(config.dir,'A','task.json')));
+  assert.deepEqual(last,JSON.parse(JSON.stringify(second)));
+  assert.equal(calls.filter(op=>op==='grant').length,4);
   for (const file of ['task.json','archive.jsonl','events.jsonl'])
     assert.doesNotMatch(readFileSync(join(config.dir,'A',file),'utf8'),/secret-lease|mcp-session/);
   await assert.rejects(runTask(config),{code:'EEXIST'});
@@ -1008,8 +1005,8 @@ test('a second interruption stays fenced, bound to its ancestor, and never retri
   assert.equal(last.turn,11);
   assert.equal(last.segments[2].continuedFrom,2);
   const count=calls.filter(c=>c==='grant').length;
-  const stale=await runTask({...options,attempt:1,verifyContinuation:()=>true});
-  assert.equal(stale.status,'recovery_required');
+  await assert.rejects(runTask({...options,attempt:1,verifyContinuation:()=>true}),/stale_attempt/);
+  assert.deepEqual(JSON.parse(readFileSync(join(folder(1),'task.json'))),JSON.parse(JSON.stringify(second)));
   assert.equal(calls.filter(c=>c==='grant').length,count);
 });
 
@@ -1099,4 +1096,182 @@ test('continuation persists revoke intent before dispatch and only reads status 
     assert.equal(last.remote.granted,!committed);
     assert.deepEqual(calls.slice(calls.indexOf('revoke')),['revoke','status']);
   }
+});
+
+test('user pause after continuation resumes the latest verified copy and preserves the original goal',async t=>{
+  for (const [recordMode,op] of [['managed','pause'],['generic','stop']]) {
+    const {options,config,source,folder,calls}=await continuation(t,{at:2,recordMode});
+    assert.equal(source.turn,6);
+    let advances=0;
+    config.afterTurn=async()=>{
+      if (++advances!==2) return;
+      const paused = await inspectTask({...options,op});
+      assert.equal(paused.requested,op);
+      await assert.rejects(inspectTask({...options,op:'pause'}),/request_pending/);
+    };
+    const parent=await runTask(options);
+    assert.equal(parent.status,'paused',parent.reason);
+    assert.equal(parent.turn,8);
+    assert.equal(parent.reason,op);
+    assert.equal(calls.filter(c=>c==='stop').length,1);
+    assert.equal(verifyStopRequests(folder(1),parent),true);
+    const file=join(folder(1),'request-3.json'), result=readFileSync(file,'utf8');
+    assert.equal(existsSync(join(folder(1),'request.json')),false);
+    assert.equal(digest(result),parent.segments[2].stopRequestHash);
+    assert.equal(JSON.parse(result).grant_request_id,parent.grant_request_id);
+    const preserved=readFileSync(join(folder(1),'task.json'));
+    cpSync(folder(1),folder(2),{recursive:true});
+    const resume={...options,op:'resume',attempt:2,verifyContinuation:task=>task.invocation===parent.invocation};
+    const count=calls.length;
+    const requestPath=join(folder(2),'request-3.json');
+    writeFileSync(requestPath,result+' ');
+    await assert.rejects(runTask(resume),/invalid_stop_request/);
+    writeFileSync(requestPath,result);
+    writeFileSync(join(folder(2),'request.json'),result);
+    await assert.rejects(runTask(resume),/request_pending/);
+    rmSync(join(folder(2),'request.json'));
+    for (const patch of [{target:14},{budget:10},{segmentMs:10},{op:'continue-interrupted'}]) {
+      await assert.rejects(runTask({...resume,...patch}),/continuation_override|not_continuable/);
+    }
+    assert.equal(calls.length,count);
+    const last=await runTask(resume);
+    assert.equal(last.status,'paused',last.reason);
+    assert.equal(last.turn,11);
+    assert.equal(last.sequence-parent.sequence,3);
+    assert.equal(last.reason,'target');
+    assert.equal(last.segments[3].continuedFrom,3);
+    assert.equal(last.segments[3].start,8);
+    assert.equal(last.segments[3].mode,'paused');
+    assert.equal(last.target,11);
+    assert.equal(last.budget,5);
+    assert.equal(last.id,source.id);
+    assert.equal(last.task_id,source.task_id);
+    assert.notEqual(last.instance_id,parent.instance_id);
+    assert.equal(verifyStopRequests(folder(2),last),true);
+    assert.equal(readFileSync(file,'utf8'),result);
+    assert.deepEqual(readFileSync(join(folder(1),'task.json')),preserved);
+    for(const s of last.segments){
+      assert.ok(s.revoked && s.revoke_request_id===s.revocation.request_id && s.hostArchiveHash && s.hostEventsHash);
+    }
+  }
+});
+
+test('ordinary resume inherits omitted budgets and timeouts after a T3 pause',async t=>{
+  const {config}=simulated(t);
+  let advances=0;
+  config.afterTurn=async()=>{if(++advances===2)await inspectTask({...config,op:'pause'});};
+  const first=await runTask({...config,target:11,budget:5,segmentMs:60000,graceMs:5000,changeAt:undefined});
+  assert.equal(first.turn,3);
+  const task=await runTask({...config,op:'resume',budget:undefined,target:undefined,changeAt:undefined});
+  assert.equal(task.status,'paused',task.reason);
+  assert.equal(task.target,11);
+  assert.equal(task.budget,5);
+  assert.equal(task.segmentMs,60000);
+  assert.equal(task.graceMs,5000);
+  assert.deepEqual(task.segments.map(s=>s.limit),[6,8,11]);
+  assert.equal(verifyStopRequests(join(config.dir,'A'),task),true);
+});
+
+test('a pause at the goal keeps the stop request and cannot authorize another grant',async t=>{
+  const {config,calls}=simulated(t);
+  config.afterTurn=async()=>inspectTask({...config,op:'stop'});
+  const input={...config,target:2,changeAt:undefined};
+  const task=await runTask(input);
+  const path=join(config.dir,config.name);
+  assert.equal(task.reason,'stop');
+  assert.equal(task.target,task.turn);
+  assert.equal(verifyStopRequests(path,task),true);
+  for(const key of ['outer','segment','both','request','digest']){
+    const copy=structuredClone(task),end=copy.segments.at(-1);
+    if(key==='outer'||key==='both')copy.reason='target';
+    if(key==='segment'||key==='both')end.reason='target';
+    if(key==='request')end.stopRequest.invocation='foreign';
+    if(key==='digest')end.stopRequestHash='altered';
+    assert.throws(()=>verifyStopRequests(path,copy));
+  }
+  const count=calls.length;
+  await assert.rejects(runTask({...input,op:'resume'}),/goal_reached/);
+  assert.equal(calls.length,count);
+});
+
+test('lost stop acknowledgement leaves a pending request and never repeats the stop',async t=>{
+  const {config,calls}=simulated(t);
+  const control=async args=>{
+    const receipt=await config.control(args);
+    if(args.op==='stop')throw Error('lost reply');
+    return receipt;
+  };
+  config.afterTurn=async()=>assert.rejects(inspectTask({...config,control,op:'pause'}),/lost reply/);
+  const task=await runTask({...config,control,target:4,changeAt:undefined});
+  assert.equal(task.status,'recovery_required');
+  assert.equal(task.reason,'stop_unconfirmed');
+  assert.equal(calls.filter(c=>c==='stop').length,1);
+  assert.ok(existsSync(join(config.dir,'A','request.json')));
+  assert.ok(!existsSync(join(config.dir,'A','request-1.json')));
+});
+
+for (const owner of [true,false]) test('a model failure racing with pause stays unverified, owner confirmed '+owner,async t=>{
+  const {config,calls}=simulated(t);
+  // A final read may still identify the player, or have already lost the
+  // grant. The former is a conflict, the latter must not even try to save.
+  const execute=config.execute;
+  if(owner)config.execute=input=>execute({...input,onTool:(name,phase,value)=>{
+    if (name==='read_game' && value?.stopping) Object.assign(value,{busy:false,
+      connected:true,inGame:true,holder:input.segment.runId,source:'mcp',recovery_required:false});
+    return input.onTool(name,phase,value);
+  }});
+  config.interrupt=async ctx=>{
+    await inspectTask({...config,op:'pause'});
+    return interruptedSession({city:false})(ctx);
+  };
+  const task=await runTask({...config,target:3,changeAt:undefined});
+  const s=task.segments.at(-1);
+  assert.equal(task.status,'recovery_required');
+  assert.equal(task.reason,owner?'conflicting_stop':'unsafe_shutdown');
+  assert.equal(s.interruption.failure,'unexpected_cursor_tool');
+  assert.equal(s.status,'unverified');
+  assert.ok(existsSync(join(config.dir,'A','request.json')));
+  assert.equal(calls.filter(c=>c==='stop').length,1);
+  const count=calls.length;
+  for(const op of ['resume','reconcile','protect'])await assert.rejects(runTask({...config,op}),/request_pending/);
+  assert.equal(calls.length,count);
+});
+
+test('consecutive user pauses then a protected model interruption preserve each request independently',async t=>{
+  const {config,calls}=simulated(t);
+  const original=join(config.dir,config.name);
+  const child=n=>join(original+'.attempts',String(n));
+  const next=async(n,op)=>{
+    const base=n===1?original:child(n-1);
+    const parent=JSON.parse(readFileSync(join(base,'task.json')));
+    cpSync(base,child(n),{recursive:true});
+    return runTask({...config,op,attempt:n,verifyContinuation:task=>task.invocation===parent.invocation,
+      budget:undefined,target:undefined,changeAt:undefined});
+  };
+  config.afterTurn=async()=>inspectTask({...config,op:'pause'});
+  const origin=await runTask({...config,target:5,budget:4,changeAt:undefined});
+  assert.equal(origin.reason,'pause');
+  config.afterTurn=async()=>inspectTask({...config,attempt:1,op:'stop'});
+  const second=await next(1,'resume');
+  assert.equal(second.reason,'stop');
+  assert.equal(second.turn,3);
+  assert.notEqual(second.segments[1].stopRequest.request_id,origin.segments[0].stopRequest.request_id);
+  delete config.afterTurn;
+  config.interrupt=interruptedSession({city:false});
+  const third=await next(2,'resume');
+  assert.equal(third.status,'interrupted',third.reason);
+  assert.equal(third.turn,3);
+  const rows=name=>readFileSync(join(child(2),name+'.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  const archive=rows('archive'), events=rows('events');
+  const proof={...archive.at(-1),ok:true,status:'paused',title:third.title,hash:third.hash};
+  assert.equal(verifyInterruptedPause(third,proof,events,archive).revoked,true);
+  assert.equal(verifyStopRequests(child(2),third),true);
+  delete config.interrupt;
+  const last=await next(3,'continue-interrupted');
+  assert.equal(last.status,'paused',last.reason);
+  assert.equal(last.turn,5);
+  assert.equal(last.reason,'target');
+  assert.equal(verifyStopRequests(child(3),last),true);
+  assert.equal(calls.filter(c=>c==='stop').length,2);
+  assert.equal(calls.filter(c=>c==='grant').length,4);
 });

@@ -192,7 +192,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.4.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.5.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 
@@ -214,13 +214,17 @@ For an interrupted task use `await client.verifyInterruption(task, {events, arch
 
 If the model stops unexpectedly, first disconnect it and drain accepted callbacks. The executor records the same fixed error code in `segment.failure` and `segment.interruption.failure`, then calls `onInterruption(code)` under the original grant. Repeat the visible dialog, state and lease checks. Only a matching, unambiguous city screen may be closed once. Managed mode still requires registration. After verifying a clear board, pause on that same turn, confirm exit and release the lease. Return `{status:'interrupted',failure:code}` only after these checks. The supervisor independently checks the pause snapshot, execution head and revocation. The remote game is paused while the local task stays `interrupted` with `pause_verified: true`. Ordinary resume refuses this task. Leave unresolved activity for inspection. Never use a new protect grant to issue a game action.
 
-### Explicit continuation after an interruption
+### Continuing the same game after a verified stop
 
-The player must freeze the original goal and budget before play, retain the interrupted directory unchanged and serialize all attempts under one family lock. For each explicit request it creates a fresh working copy at `<dir>/<name>.attempts/<positive integer>`. Use the original game and task identity. Call `runTask` with `op: 'continue-interrupted'`, the original `dir` and `name`, the new `attempt`, and a `verifyContinuation(source)` callback. Supply no goal, budget or time overrides. Managed play still requires `verifyPrivate` for completed segments. Pass the same attempt to `inspectTask` for status, pause or stop.
+Keep the original target and per-segment limits. The player holds one family lock, retains every parent and creates a fresh copy of the latest verified task under `<dir>/<name>.attempts/<positive integer>`. Use the original `dir` and `name`. Supply the new `attempt`, a `verifyContinuation(source)` callback, and no goal or time overrides. Choose the operation from the last recorded outcome.
 
-Under the runner lock the client calls the callback before changing the copy and again after remote preflight, before requesting a grant. Both calls receive a clone of the original interruption. Return `true` or `{ok:true}` only after checking the latest eligible attempt, its frozen goal, the original public proof and complete private history. Ordinary resume still rejects interrupted history. On a lost reply inspect the saved request and generation without retrying a write.
+- Use `op: 'continue-interrupted'` for a protected model interruption. Use `op: 'resume'` for a verified user pause or stop, even if earlier segments were interrupted. Only the latest eligible attempt may receive a new grant. Managed play still requires `verifyPrivate`.
+- Pass the current attempt to `inspectTask`. A user request creates a pending `request.json`. The supervisor checks the matching stop reply, archive and grant revocation before consuming the request. A verified pause retains the receipt as `request-N.json` for segment N. Call `verifyStopRequests(folder,task)` to check this history offline. A pending or contradictory record blocks continuation. Preserve the files and inspect the original request rather than retrying.
+- Ordinary resume without an attempt rejects interrupted history. Omitted limits inherit the task budget, segment timeout and grace period. Reaching the fixed turn target blocks another grant for the same goal even if the final reason was a user stop.
 
-To review an earlier interrupted attempt after play advances, use `client.verifyInterruption(task, {events, archive, historical:true})` with the original records. This checks the pinned archive version and its prefix in the current archive, without moving the current pointer. Only current verification is eligible for continuation. Paused proofs expose the native save digest, full player view digest and a continuity digest excluding transient notices.
+The callback receives a clone of the parent under the runner lock before editing the copy and again after remote preflight, before the grant. Return `true` or `{ok:true}` only after checking the latest eligible attempt, frozen goal, public proof and private history.
+
+For earlier pauses use `client.verifyLocal(task, {historical:true})`. For protected interruptions use `client.verifyInterruption(task, {events, archive, historical:true})` with the original records. Both check a pinned archive version and its prefix in the current archive without moving the pointer. Only the current version can authorize play. The proof includes native save and full player view digests and a continuity digest excluding transient notices.
 
 ### Take manual control
 

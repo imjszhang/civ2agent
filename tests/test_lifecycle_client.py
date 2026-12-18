@@ -175,8 +175,11 @@ class TestLifecycleClient(unittest.TestCase):
                 pinned = dict(point, historical=True)
                 self.assertEqual(client.verify_local(root, pinned, "pc"), old)
                 self.assertEqual(link.resolve(), destination)
-                with self.assertRaisesRegex(ValueError, "historical interruption only"):
-                    client.verify_local(root, {k:v for k,v in pinned.items() if k!="shutdown"}, "pc")
+                clean_pause = {k:v for k,v in pinned.items() if k!="shutdown"}
+                self.assertEqual(client.verify_local(root, clean_pause, "pc"), old)
+                self.assertEqual(link.resolve(), destination)
+                with self.assertRaisesRegex(ValueError, "invalid historical verification flag"):
+                    client.verify_local(root, dict(clean_pause, historical=1), "pc")
                 for name in ("..","../escape","a/b","",latest["version"]):
                     with self.assertRaises(ValueError):
                         client.verify_local(root, dict(pinned,version=name), "pc")

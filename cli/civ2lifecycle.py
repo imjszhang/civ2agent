@@ -208,7 +208,7 @@ def verify_local(root, payload, host):
     pointer = root / "games" / gid
     location = pointer.resolve(strict=True)
     historical = payload.get("historical", False)
-    require(type(historical) is bool and (not historical or "shutdown" in payload), "historical interruption only")
+    require(type(historical) is bool, "invalid historical verification flag")
     if historical:
         meta, files = archive.read_historical_pause(root, gid, payload["version"])
     else:

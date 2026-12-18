@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-export { runTask, inspectTask } from './lifecycle.mjs';
+export { runTask, inspectTask, verifyStopRequests } from './lifecycle.mjs';
 export { openPlayer } from './player-transport.mjs';
 import { gatewayOrigin } from './player-transport.mjs';
 import { verifyInterruptedPause } from './lifecycle-evidence.mjs';
@@ -83,7 +83,7 @@ export function createClient({url, credential, root, hostId}) {
   return Object.freeze({
     control: payload => invoke('control', payload),
     sync: payload => invoke('sync', payload),
-    verifyLocal: task => verifyLocal(task),
+    verifyLocal: (task,{historical=false}={}) => verifyLocal(task,undefined,historical),
     async verifyInterruption(task, {events, archive, historical=false}) {
       const segment = task.segments.at(-1);
       const proof = await verifyLocal(task, {sequence:segment?.fence?.sequence, request_id:segment?.shutdown?.request_id}, historical);

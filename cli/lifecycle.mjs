@@ -1,7 +1,7 @@
 // The supervisor owns control and sync. A segment has one player MCP session
 // and can span any number of model calls. Only the transport supplies receipts.
-import { appendFileSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -94,6 +94,73 @@ function verifyRemote(remote, expected, status) {
     'remote_mismatch');
 }
 
+// Publish a complete request exactly once, even if two pause clients race.
+// Only the matching stop receipt permits publishing the immutable segment copy.
+function publish(path, request) {
+  const tmp = path+'.'+randomUUID();
+  writeFileSync(tmp,JSON.stringify(request)+'\n',{mode:0o600,flag:'wx',flush:true});
+  try { linkSync(tmp,path); }
+  catch (e) {
+    if (e.code==='EEXIST') checked(false,'request_pending');
+    throw e;
+  } finally { unlinkSync(tmp); }
+}
+const requestPath = (folder,s) => join(folder,'request-'+s.segment+'.json');
+const userStop = op => op==='pause' || op==='stop';
+function requestFor(s,op,request_id) {
+  const {invocation,segment,runId,generation,grant_request_id} = s;
+  return {op,invocation,segment,runId,request_id,generation,grant_request_id};
+}
+function readRequest(path,s) {
+  const info = lstatSync(path);
+  checked(info.isFile() && info.size<=2048,'invalid_stop_request');
+  const raw = readFileSync(path,'utf8'), request = JSON.parse(raw);
+  checked(userStop(request?.op) && typeof request.request_id==='string' &&
+    /^[a-f0-9-]{36}$/.test(request.request_id) && request.request_id!==s.grant_request_id &&
+    request.request_id!==s.revoke_request_id && Number.isSafeInteger(s.segment) &&
+    Number.isSafeInteger(s.generation) && s.grant_request_id && s.invocation && s.runId &&
+    raw===JSON.stringify(requestFor(s,request.op,request.request_id))+'\n','invalid_stop_request');
+  return {request,hash:digest(raw)};
+}
+function pending(files,s) {
+  if (!lstatSync(files.request,{throwIfNoEntry:false})) return;
+  return readRequest(files.request,s).request;
+}
+
+// Offline verification also covers old requests retained in descendant copies.
+// A pending file is never consumed by a fresh invocation.
+export function verifyStopRequests(folder,task) {
+  const files = new Set(readdirSync(folder).filter(n=>n.startsWith('request-') || n.startsWith('request.json')));
+  const seen = new Set();
+  const last = task.segments.at(-1);
+  if (last && ['verified','interrupted'].includes(last.status))
+    checked(task.reason===last.reason,'stop_reason_mismatch');
+  for (const s of task.segments) {
+    if (!userStop(s.reason)) {
+      checked(!Object.hasOwn(s,'stopRequest') && !Object.hasOwn(s,'stopRequestHash'),'unexpected_stop_request');
+      if (s.status==='verified') {
+        const expected = s.timed || (s.protect?'protected':s.finish==='change'?'changed':s.closed?'target':'turn_budget');
+        checked(s.reason===expected && (s.reason!=='target' || s.turn===s.target) &&
+          (!s.timed || s.timed==='deadline' || s.timed==='rotation'),'stop_reason_mismatch');
+      }
+      continue;
+    }
+    checked(s.status==='verified' && s.runtime==='completed' && s.closed && !s.protect && !s.timed &&
+      (s.stopping || s.turn===s.limit) && s.revoked && s.revocation?.status==='paused' &&
+      s.revocation.granted===false && s.revocation.generation===s.generation &&
+      s.revocation.request_id===s.revoke_request_id && s.revocation.grant_request_id===s.grant_request_id &&
+      digest(JSON.stringify(s.revocation))===s.revocationHash &&
+      s.stopRequest?.op===s.reason && !seen.has(s.stopRequest.request_id) &&
+      files.delete('request-'+s.segment+'.json'),'stop_request_mismatch');
+    const {request,hash} = readRequest(requestPath(folder,s),s);
+    checked(isDeepStrictEqual(request,s.stopRequest) && s.stopRequestHash===hash,
+      'stop_request_mismatch');
+    seen.add(request.request_id);
+  }
+  checked(files.size===0,'request_pending');
+  return true;
+}
+
 export async function inspectTask({dir,name,control,op='status',attempt}) {
   const files = location(dir,name,attempt);
   const task = load(files);
@@ -101,12 +168,23 @@ export async function inspectTask({dir,name,control,op='status',attempt}) {
   let remote = await command(control,task,'status');
   if (op !== 'status' && task.status === 'running') {
     const last = task.segments.at(-1);
-    if (remote.granted) checked(last && last.grant_request_id===remote.grant_request_id &&
-      (last.generation===undefined || last.generation===remote.generation),'unknown_generation');
-    atomic(files.request,{op,invocation:task.invocation});
-    if (remote.granted && !last.revoke_request_id) remote = await command(control,task,'stop',generationOf(remote));
+    checked(remote.granted && last && last.grant_request_id===remote.grant_request_id &&
+      last.generation===remote.generation,'unknown_generation');
+    const fresh = load(files), current = fresh.segments.at(-1);
+    checked(fresh.status==='running' && fresh.invocation===task.invocation &&
+      current?.runId===last.runId && last.invocation===task.invocation && current.status==='running' &&
+      !current.runtime && !current.revoke_request_id && !current.fence && !current.protect && !remote.recovery_required,
+      'stop_unavailable');
+    const request = requestFor(last,op,randomUUID());
+    publish(files.request,request);
+    remote = await command(control,task,'stop',{...generationOf(remote),request_id:request.request_id});
+    checked(remote.request_id===request.request_id && remote.generation===request.generation &&
+      remote.grant_request_id===request.grant_request_id && remote.stopping===true && remote.granted,
+      'stop_unconfirmed');
+    publish(requestPath(files.root,last),request);
+    return {task,remote,requested:op};
   }
-  return {task,remote,requested:existsSync(files.request) ? read(files.request).op : null};
+  return {task,remote,requested:pending(files,task.segments.at(-1))?.op??null};
 }
 
 function validate({target,budget,changeAt,timeMs,segmentMs,graceMs}) {
@@ -129,7 +207,7 @@ async function verifyPlayer(task, verifyPrivate) {
 }
 
 // The player owns the independent goal, attempt lineage and private evidence.
-// Always give it the original interrupted task, including after the working
+// Always give it the original paused task, including after the working
 // copy has acquired its own invocation, preflight receipt and grant request.
 async function recheckContinuation(source, verifyContinuation) {
   try {
@@ -139,17 +217,25 @@ async function recheckContinuation(source, verifyContinuation) {
   checked(false,'continuation_verification_failed');
 }
 
-function continuationPoint(files, task, name) {
+function continuationPoint(files, task, name, op) {
   const s = task.segments.at(-1);
-  checked(s && task.name===name && task.id && task.status==='interrupted' &&
-    task.closed===true && task.pause_verified===true && !s.protect &&
-    s.status==='interrupted' && s.runtime==='interrupted' && s.segment===task.segments.length &&
+  if (op==='resume') {
+    checked(task.status==='paused' && s?.status==='verified' && s.runtime==='completed' &&
+      userStop(task.reason) && s.stopRequest?.op===task.reason &&
+      !s.interruption && !s.fence && !s.failure && !s.timed && !s.interruptionSeal,'invalid_attempt');
+  } else {
+    checked(task.status==='interrupted' && task.pause_verified===true && s?.pause_verified===true &&
+      s.status==='interrupted' && s.runtime==='interrupted' &&
+      s.fence?.turn===task.turn && s.interruption?.failure===task.reason,'not_continuable');
+  }
+  checked(s && task.name===name && task.id && task.closed===true && !s.protect &&
+    s.segment===task.segments.length && s.reason===task.reason &&
     s.revoked===true && s.revocation?.granted===false && s.revocation?.status==='paused' &&
-    s.fence?.turn===task.turn && s.interruption?.failure===task.reason &&
     task.segments.every((r,i)=>r.segment===i+1 && !r.protect && ['verified','interrupted'].includes(r.status)) &&
     ['id','turn','generation','grant_request_id','instance_id','game_pid','sequence','latest_save',
-     'invocation','state_sha256','continuity_sha256','target','budget','closed','pause_verified','recordMode']
+     'invocation','state_sha256','continuity_sha256','target','budget','closed','recordMode']
       .every(k=>task[k]!=null && task[k]===s[k]),'not_continuable');
+  verifyStopRequests(files.root,task);
   checked(task.target>task.turn && task.timeMs===undefined && task.deadline===undefined &&
     task.changeAt===undefined,'invalid_continuation_goal');
   const path = join(files.root,'archive.jsonl');
@@ -255,13 +341,13 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
 // The next executor cannot start before release, archive and revoke all agree.
 export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segmentMs,graceMs,attempt,verifyContinuation,
     control,sync,execute,stateDigest,recordMode,verifyPrivate,yieldOnHandoff=false,progress=()=>{},clock=realClock}) {
-  const continuing = op==='continue-interrupted';
-  checked(continuing===(attempt!==undefined),'invalid_attempt');
+  const continuing = attempt!==undefined;
+  checked(continuing ? op==='continue-interrupted' || op==='resume' : op!=='continue-interrupted','invalid_attempt');
   const files = location(dir,name,attempt);
   const protect = op==='protect';
   checked(['managed','generic'].includes(recordMode),'invalid_record_mode');
   checked(continuing || ['new','resume','reconcile','protect'].includes(op),'invalid_operation');
-  if (!continuing) {
+  if (!continuing && op!=='resume') {
     if (budget===undefined) budget=9999;
     if (segmentMs===undefined) segmentMs=42*60000;
     if (graceMs===undefined) graceMs=3*60000;
@@ -276,15 +362,24 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
   }
   acquire(files.lock);
   let task, source, point;
+  const family=join(dir,name+'.attempts');
+  function latest() {
+    const members = readdirSync(family).filter(n=>n!=='continue.lock');
+    checked(members.length===attempt && members.every((_,i)=>
+      lstatSync(join(family,String(i+1)),{throwIfNoEntry:false})?.isDirectory()),'stale_attempt');
+  }
   try {
     task = load(files);
     checked(task.recordMode===recordMode,'different_record_mode');
+    checked(!lstatSync(files.request,{throwIfNoEntry:false}),'request_pending');
     if (continuing) {
       checked([target,budget,timeMs,changeAt,segmentMs,graceMs].every(v=>v===undefined) && !yieldOnHandoff,
         'continuation_override');
       checked(typeof verifyContinuation==='function' &&
         (recordMode!=='managed' || typeof verifyPrivate==='function'),'missing_continuation_verifier');
-      point = continuationPoint(files,task,name);
+      latest();
+      point = continuationPoint(files,task,name,op);
+      checked(isDeepStrictEqual(task,load(location(dir,name,attempt>1?attempt-1:undefined))),'changed_source');
       ({target,budget,segmentMs,graceMs}=task);
       validate({target,budget,segmentMs,graceMs});
       source = structuredClone(task);
@@ -303,30 +398,33 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
       changeAt = timeMs = undefined;
       budget = 1;
     }
-    if (op==='resume') {
+    if (op==='resume' && !continuing) {
       checked(task.id && ['active','paused'].includes(task.status),'reconciliation_required');
       // A later protect or rewritten summary cannot make an interrupted
       // history eligible for ordinary resume. Check under the task lock.
       checked(!task.segments.some(s=>s.status==='interrupted' || s.runtime==='interrupted' ||
         s.interrupted || Object.hasOwn(s,'fence') || Object.hasOwn(s,'interruption')),'reconciliation_required');
+      checked(!lstatSync(family,{throwIfNoEntry:false}) || readdirSync(family).length===0,'stale_attempt');
+      verifyStopRequests(files.root,task);
       if (target===undefined && timeMs===undefined) target=task.target;
+      if (budget===undefined) budget=task.budget;
+      if (segmentMs===undefined) segmentMs=task.segmentMs;
+      if (graceMs===undefined) graceMs=task.graceMs;
       validate({target,budget,changeAt,timeMs,segmentMs,graceMs});
       checked(!(target < task.turn) && !(changeAt < task.turn),'past_goal');
+      checked(target!==task.turn,'goal_reached');
       await verifyPlayer(task,verifyPrivate);
     }
     const now = () => new Date(clock.now()).toISOString();
     const deadline = timeMs ? clock.now()+timeMs : undefined;
     task.invocation = randomUUID();
     if (!protect) Object.assign(task,{target,budget,timeMs,segmentMs,graceMs,changeAt,deadline});
-    if (existsSync(files.request)) unlinkSync(files.request);
     function save() {
       task.updated = now();
       atomic(files.file,task);
     }
     function requested() {
-      if (!existsSync(files.request)) return;
-      const r = read(files.request);
-      if (r.invocation===task.invocation) return r.op;
+      return pending(files,task.segments.at(-1));
     }
     for (;;) {
       const mode = task.status;
@@ -357,7 +455,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
       let queue = Promise.resolve();
       const aborter = new AbortController();
       const stop = (rotate=false) => {
-        if (granted && !segment.revoke_request_id) stopPromise ??= command(control,task,'stop',{...generationOf(granted),...(rotate && {rotate:true})})
+        if (granted && !segment.revoke_request_id && !existsSync(files.request)) stopPromise ??= command(control,task,'stop',{...generationOf(granted),...(rotate && {rotate:true})})
           .catch(()=>{ error ??= 'stop_unconfirmed'; aborter.abort(); });
       };
       function fail(code) {
@@ -416,7 +514,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         if (reload) checked(remote.game_pid===task.game_pid && !remote.pending_request_id &&
           !remote.pending_command && !remote.verification_required,'remote_not_ready');
         if (mode!=='new' && !protect) await archive({...task,phase:'preflight'});
-        if (reload && !error) await recheckContinuation(source,verifyContinuation);
+        if (reload && !error) {
+          await recheckContinuation(source,verifyContinuation);
+          latest();
+          verifyStopRequests(files.root,source);
+        }
         checked(!error && !requested(),error || 'interrupted');
         const token = randomBytes(32).toString('hex');
         const grant = await command(control,task,'grant',{token_sha256:digest(token),request_id:segment.grant_request_id,
@@ -534,10 +636,13 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         const evidence = audit.finish();
         Object.assign(segment,evidence);
         segment.timed = timed;
+        save();
         const request = requested();
         if (interruption) {
+          if (request) fail('conflicting_stop');
           if (!evidence.closed || evidence.turn!==segment.fence.turn) fail('interruption_not_paused');
         } else {
+          if (request && (timed || (!evidence.stopping && evidence.turn!==limit))) fail('stop_unconfirmed');
           if (!timed && !request && evidence.turn !== limit) fail('wrong_turn');
           if (!evidence.closed && (request || timed==='deadline' || (finish!=='handoff' && !timed))) fail('pause_missing');
           if (evidence.closed && !timed && !request && finish==='handoff') fail('unexpected_close');
@@ -546,7 +651,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         if (!error) await archive({...evidence,phase:evidence.closed?'final':'handoff'});
         checked(!error && final, error || 'missing_archive');
         checked(final.latest_save===evidence.latest_save,'wrong_save');
-        if (interruption) checked(final.pause_state_sha256===evidence.state_sha256,'pause_unconfirmed');
+        if (interruption || request) checked(final.pause_state_sha256===evidence.state_sha256,'pause_unconfirmed');
         const next = {...evidence,recordMode,title:task.title,created:final.created,generation:segment.generation,
           grant_request_id:segment.grant_request_id,status:evidence.closed?'paused':'active'};
         const after = await command(control,{...task,id:evidence.id},'status');
@@ -559,12 +664,20 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         checked(!error,error);
         Object.assign(next,{version:final.version,
           hash:final.executions.hash});
-        if (interruption || continuing) {
-          checked(revoked.request_id===segment.revoke_request_id && revoked.game_pid===evidence.game_pid,'revoke_unconfirmed');
-          const revocation = revocationReceipt(revoked);
-          Object.assign(segment,{revoked:true,
-            revocation,revocationHash:digest(JSON.stringify(revocation)),
-            hostEventsHash:eventsHash.digest('hex'),hostArchiveHash:archiveHash.digest('hex')});
+        checked(revoked.request_id===segment.revoke_request_id && revoked.game_pid===evidence.game_pid,'revoke_unconfirmed');
+        const revocation = revocationReceipt(revoked);
+        Object.assign(segment,{revoked:true,
+          revocation,revocationHash:digest(JSON.stringify(revocation)),
+          hostEventsHash:eventsHash.digest('hex'),hostArchiveHash:archiveHash.digest('hex')});
+        checked(isDeepStrictEqual(requested(),request),'conflicting_stop');
+        if (request) {
+          const path = requestPath(files.root,segment);
+          checked(existsSync(path),'stop_unconfirmed');
+          const receipt = readRequest(path,segment);
+          checked(isDeepStrictEqual(receipt.request,request),'stop_unconfirmed');
+          segment.stopRequest=request;
+          segment.stopRequestHash=receipt.hash;
+          unlinkSync(files.request);
         }
         if (interruption) {
           // The host pause is verified. Never certify interrupted private
@@ -573,9 +686,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           Object.assign(segment,{status:'interrupted',reason:interruption,pause_verified:true});
         } else {
           if (!protect) await verifyPlayer({...task,...next},verifyPrivate);
-          segment.reason = request || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
+          segment.reason = request?.op || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
           segment.status = 'verified';
-          if (!continuing) delete segment.revoke_request_id;
         }
         Object.assign(task,next,{reason:segment.reason});
       } catch (e) {

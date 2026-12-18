@@ -26,9 +26,14 @@ function transcript(lines, segments, key, reason) {
   let cursor = 0, start, lastEnd;
   for (const [i,segment] of segments.entries()) {
     const prior = segments[i-1];
-    if (prior?.status==='interrupted') {
-      requireProof(prior.runtime==='interrupted' && prior.closed && prior.pause_verified && prior.revoked &&
-        prior.fence?.turn===prior.turn && prior.interruption?.failure===prior.failure &&
+    if (prior?.status==='interrupted' || segment?.continuedFrom!==undefined) {
+      const source = prior?.status==='interrupted'
+        ? prior.runtime==='interrupted' && prior.pause_verified && prior.fence?.turn===prior.turn &&
+          prior.interruption?.failure===prior.failure
+        : prior?.status==='verified' && prior.runtime==='completed' && ['pause','stop'].includes(prior.reason) &&
+          prior.stopRequest?.op===prior.reason && prior.stopRequest.invocation===prior.invocation &&
+          prior.stopRequest.generation===prior.generation && !!prior.stopRequestHash;
+      requireProof(source && prior.closed && prior.revoked &&
         segment?.continuedFrom===prior.segment && segment.mode==='paused' && segment.start===prior.turn &&
         segment.target===prior.target && segment.budget===prior.budget && segment.id===prior.id &&
         segment.invocation!==prior.invocation && segment.instance_id!==prior.instance_id &&

@@ -192,7 +192,7 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.4.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.5.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 
@@ -214,13 +214,17 @@ const capabilities = await client.preflight({ record_mode: 'managed' });
 
 模型异常退出时，先断开模型，等待已接纳的调用结束。执行器在 `segment.failure` 和 `segment.interruption.failure` 写入同一固定错误码，再于原授权内调用 `onInterruption(code)`。重新核对窗口、局面及租约。只有确认仍为同一个独立城市窗口时才可关闭一次，受管模式仍须登记。核实无窗口的完整局面后，在同回合暂停，确认退出并释放租约，最后返回 `{status:'interrupted',failure:code}`。客户端独立核对暂停快照、执行记录及撤权结果。验证成功后远端游戏暂停，本机任务保留 `interrupted` 与 `pause_verified: true`，不能直接续玩。遇到未决动作应停写并保留现场，禁止用新的保护授权执行游戏动作。
 
-### 显式续接已核实的中断
+### 从已核实的暂停点继续原局
 
-玩家须在开局前固定目标和预算，保留原中断目录，所有尝试共用同一把任务锁。每次显式请求时，将原任务复制到新的 `<dir>/<name>.attempts/<正整数>` 工作目录，保留原局号和原任务身份。调用 `runTask` 时传入 `op: 'continue-interrupted'`、原有 `dir` 与 `name`、新 `attempt` 和 `verifyContinuation(source)` 回调，不能覆盖目标、预算或时限。受管模式的正常段仍需要 `verifyPrivate`。查询、暂停或停止该尝试时向 `inspectTask` 传入相同的 `attempt`。
+玩家在开局前固定目标和每段预算。所有尝试共用同一把任务锁，每次显式继续时把最新已核实的任务复制到新的 `<dir>/<name>.attempts/<正整数>` 目录，保留每份原件。向 `runTask` 传入原来的 `dir`、`name`、新的 `attempt` 和 `verifyContinuation(source)` 回调，不能覆盖目标、预算或时限。
 
-客户端在运行锁内调用两次回调，一次在改动副本之前，一次在远端预检之后、申请授权之前。回调每次收到原中断任务的副本。仅在核实最新可续尝试、固定目标、原暂停证明与完整私人记录后返回 `true` 或 `{ok:true}`。普通续玩仍拒绝中断历史。响应丢失时只按落盘请求号和授权代次查证，禁止重发写入。
+- 受保护的模型中断使用 `op: 'continue-interrupted'`。用户主动暂停或停止已经核实时使用 `op: 'resume'`，即使更早的段有中断历史。只有最新暂停点可申请新授权。受管模式仍须提供 `verifyPrivate`。
+- 向 `inspectTask` 传入当前尝试序号。用户请求先写入 `request.json`。核对停止回包、归档与撤权后，保留第 N 段的 `request-N.json`，清除待处理标记。用 `verifyStopRequests(folder,task)` 离线核对历史请求。未决或矛盾的记录会阻止继续，应保留现场按原请求查证，禁止重发。
+- 无尝试序号的普通续玩仍拒绝中断历史。省略的预算、单段时限与收尾时限沿用任务设置。达到固定回合目标时即使停止原因是用户暂停，也不能再为同一目标申请授权。
 
-继续游戏后，用原任务和原日志调用 `client.verifyInterruption(task, {events, archive, historical:true})` 复核旧中断。客户端校验固定归档版本及其在当前归档中的历史前缀，保留当前指针。只有当前暂停点可申请续接。暂停证明包含原生存档摘要、完整玩家视图摘要和去除临时提示的连续性摘要。
+客户端在运行锁内调用两次回调，一次在改动副本前，一次在远端预检后、申请授权前。每次传入父任务的副本。仅在核实最新可续尝试、固定目标、暂停证明与完整私人记录后返回 `true` 或 `{ok:true}`。
+
+历史正常暂停用 `client.verifyLocal(task, {historical:true})`，历史中断用 `client.verifyInterruption(task, {events, archive, historical:true})`。两者均核对指定版本及其在当前归档中的历史前缀，保留当前指针。只有当前版本可用于接续。暂停证明包含原生存档摘要、完整玩家视图摘要和去除临时提示的连续性摘要。
 
 ### 在观察页手动干预
 

@@ -34,6 +34,7 @@ struct Job {
   int expected_turn = -1;
   std::string dialog_id;
   bool tiles = true;
+  bool omit_reports = false;
   std::string lease;
   std::string client;
   std::string action;
@@ -134,7 +135,7 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     return;
   }
   if (job->op == "snapshot") {
-    FinishJob(job, WithId(job->id, GameSnapshotJson(job->tiles)));
+    FinishJob(job, WithId(job->id, GameSnapshotJson(job->tiles, job->omit_reports)));
     return;
   }
   if (job->writer.admitted && civ2::desktopPaused) {
@@ -512,6 +513,7 @@ class Parser {
       }
       if (key == "windows") job.act.windows = val;
       else if (key == "tiles") job.tiles = val;
+      else if (key == "omit_reports") job.omit_reports = val;
       return true;
     }
     if (Peek() == 'n') {

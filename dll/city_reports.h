@@ -14,6 +14,9 @@ struct Access {
   bool improvements = false;
   bool techs = false;
   bool progress = false;
+  bool score = false;
+  bool demographics = false;
+  bool finance = false;
 };
 
 struct Resources {
@@ -24,7 +27,8 @@ struct Resources {
 // the advisors. Avoid even opening resource files in a blocked state.
 template <typename ReadResources>
 Access Allowed(Access approved, const Resources& expected, bool stable, ReadResources read) {
-  if (!stable || !(approved.output || approved.improvements || approved.techs || approved.progress)) return {};
+  if (!stable || !(approved.output || approved.improvements || approved.techs || approved.progress ||
+                   approved.score || approved.demographics || approved.finance)) return {};
   if (expected.exe.empty() || expected.rules.empty() || expected.labels.empty() || expected.uia.empty()) return {};
   const auto actual = read();
   if (actual.exe != expected.exe || actual.rules != expected.rules ||
@@ -105,5 +109,6 @@ Access CurrentAccess();
 std::string ProgressJson(Access allowed, int human, const CivHead& civ);
 std::string TechNamesJson(Access allowed, const std::vector<int>& discovered);
 std::string CityFieldsJson(Access allowed, int human, const City& city);
+std::string ReportsJson(Access allowed, int human, const City* cities, int count);
 
 }  // namespace civ2::reports

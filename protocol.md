@@ -1,8 +1,8 @@
 # civ2agent 命令行接口
 
-2026-12-16 更新。管道协议 6，玩家视角版本 `player_view=1`。字段名见 [protocol/schema.json](protocol/schema.json)。
+2026-12-18 更新。管道协议 6，玩家视角版本 `player_view=1`。字段名见 [protocol/schema.json](protocol/schema.json)。
 
-Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部玩家程序通过[玩家 MCP](#玩家与管理员)执行游戏动作，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
+Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1-reports1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部玩家程序通过[玩家 MCP](#玩家与管理员)执行游戏动作，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
 
 ## 三条规则
 
@@ -59,7 +59,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 查看，不改变游戏：
 
 - `status` 报告 `protocol`、`player_view`、`background`、`desktop_paused`、`game_pid`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window` 和 `lease`。本机的 `lease` 为 `null` 或持有人与空闲秒数。
-- `state` 返回[局面](#局面)。`--only civ,cities,units` 等按逗号选取分组，另有 `foreign_units`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice` 和 `dialog`。CLI 在验证完整响应后裁剪，保留 `player_view`、`game_pid`、`dialog_id`、`human_turn`、`turn`、`year` 等上下文。未请求的分组与空列表含义不同。主机 CLI 可用 `--out 文件` 另存。观察页直连管道时可在 `snapshot` 上带 `"tiles": false` 跳过地图，此时 `tiles=[]` 不能用来推断尚未探索世界。
+- `state` 返回[局面](#局面)。`--only civ,cities,units` 等按逗号选取分组，另有 `reports`、`foreign_units`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice` 和 `dialog`。CLI 在验证完整响应后裁剪，保留 `player_view`、`game_pid`、`dialog_id`、`human_turn`、`turn`、`year` 等上下文。未请求的分组与空列表含义不同。主机 CLI 可用 `--out 文件` 另存。观察页直连管道时可在 `snapshot` 上带 `"tiles": false` 跳过地图，此时 `tiles=[]` 不能用来推断尚未探索世界。
 - `dialog` 返回 `game_pid`、`dialog_id`、`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，在对局内还返回 `turn`。主菜单和开局设置也是对话框。Windows 文件框阻塞游戏线程时无法读取回合。
 - `events`：取走并清空上次以来的事件，见「事件」。
 
@@ -119,7 +119,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 ### 可选报告
 
-四组分别审核。普通构建全部关闭，字段值为 `null`。已启用时也只在稳定的单人己方回合读取。桌面暂停或不安全、动作待定、城市窗口或锁、对话框、顾问页、税率窗口、影片和议会等均可阻止本次读数。文件指纹不符或某组读数无法核实也返回 `null`。不沿用前次结果，不主动开窗或推进游戏。`0` 表示已知的零，`[]` 表示已核实的空列表。
+七组分别审核。普通构建全部关闭，字段值为 `null`。已启用时也只在稳定的单人己方回合读取。桌面暂停或不安全、动作待定、城市窗口或锁、对话框、顾问页、税率窗口、影片和议会等均可阻止本次读数。文件指纹不符或某组读数无法核实也返回 `null`。不沿用前次结果，不主动开窗或推进游戏。`0` 表示已知的零，`[]` 表示已核实的空列表。
 
 | 清单组 | 局面字段 | 含义 |
 | --- | --- | --- |
@@ -127,12 +127,17 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 | `improvements` | `cities[].improvement_names` | 城市窗口已建设施的游戏名称。不把在建项目、奇观等列为设施，也不推断是否仍生效。 |
 | `techs` | `civ.tech_names` | 己方已掌握的科技名称，按 `techs` 的位置逐项对应。名称缺失时不给残缺列表。 |
 | `progress` | `civ.beakers`、`civ.research_cost` | F6 科技顾问能直接显示的精确分子和分母。分母来自游戏对本国的计算。无当前研究或数值不一致时两项一起为空。 |
+| `score` | `reports.score` | F9 总分、人民、科技、和平、污染、蛮族。未出现的可选行保持空值。 |
+| `demographics` | `reports.demographics` | F11 本方 13 项 `{value,rank}`，家庭人口按十分之一个儿童记录。 |
+| `finance` | `reports.finance` | F5 本方城市、设施维护和全国合计。按城市坐标关联，暴动空列保留 `null`。 |
+
+完整玩家局面必须含上述三个 `reports` 键。服务端 `server_info.game_reports=1` 表明支持这个结构，具体启用情况由清单和当次局面决定。分组请求使用 `state(only="reports")`。未请求该组的部分读取可跳过报表计算，禁止拿省略组的局面代替完整归档或重载摘要。参见[报表口径与隔离核验](docs/national-reports.md)。
 
 各列表保留同名项。只对同回合、同视角、单位和口径一致的已知值求和，部分覆盖时注明覆盖范围。首次安全存盘的 `snapshots/` 保留当时可用的报告，回合摘要不能替代完整快照。
 
 ### 生成报告证据清单
 
-这是可信构建者的可选步骤。默认构建无需清单。先在隔离副本里独立查看中文游戏的城市状态表、城市窗口或 F6。在证据中记录版本、规则、显示选项、观察方、回合、页面位置、读数单位和刷新时点。逐组核对同名项、空列表、真实零值、不可用状态和弹窗前后的变化。只对实际显示的精度作出判断。仅看到进度条时不得启用精确进度。不要以 MCP、DLL、网页回显或存档内容替代原生画面。
+这是可信构建者的可选步骤。默认构建无需清单。先在隔离副本里独立查看中文游戏的城市状态表、城市窗口、F6、F9、F11 或 F5。在证据中记录版本、规则、显示选项、观察方、回合、页面位置、读数单位和刷新时点。逐组核对同名项、空列表、真实零值、不可用状态和弹窗前后的变化。只对实际显示的精度作出判断。仅看到进度条时不得启用精确进度。不要以 MCP、DLL、网页回显或存档内容替代原生画面。
 
 把审核过的非空截图、抄录或证据包放到仓库外。以下 PowerShell 示例以 `%LOCALAPPDATA%\civ2agent-evidence\profile.txt` 为清单路径。先在同一目录准备 `profile.txt.techs`，并在当前 PowerShell 进程把 `CIV2AGENT_GAME` 指向被核实的安装目录。示例只启用 `techs`。每多审核一组，就准备对应的 `profile.txt.<组名>` 并在 `$groups` 追加该组。若一份原生画面分别证明两组，可以给两个文件使用相同内容。
 

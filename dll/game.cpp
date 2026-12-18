@@ -279,7 +279,7 @@ bool GameBlockedCached(std::string& err) { return Blocked(err); }
 
 // A glimpse is not permission to keep refreshing live data. Return only
 // supported player fields and the game's own last-seen map memory.
-std::string GameSnapshotJson(bool tiles) {
+std::string GameSnapshotJson(bool tiles, bool omit_reports) {
   std::string err;
   if (Blocked(err)) return err;
   if (!MatchLive()) {
@@ -395,7 +395,9 @@ std::string GameSnapshotJson(bool tiles) {
            ",\"building_name\":" + JsonString(ProductionName(c.building)) +
            civ2::reports::CityFieldsJson(reports, human, c) + "}";
   }
-  out += "],\"foreign_cities\":[";
+  out += "],\"reports\":" + civ2::reports::ReportsJson(
+      tiles && !omit_reports ? reports : civ2::reports::Access{}, human, cities, nc);
+  out += ",\"foreign_cities\":[";
   first = true;
   for (const auto& city : known_cities) {
     if (!first) out += ',';

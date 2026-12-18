@@ -101,6 +101,7 @@ def preflight(url, token, payload):
         require(required <= names, "missing lifecycle tools")
         info = _call(rpc, "server_info")
         require(info["ok"] and info["protocol"] == 6 and "turn_records" not in info
+                and type(info.get("game_reports")) is int and info["game_reports"] == 1
                 and type(info.get("lifecycle_receipts")) is int and info["lifecycle_receipts"] == 1
                 and type(info.get("execution_records")) is int and info["execution_records"] == 2
                 and set(info["tools"]) == names and not names.intersection(
@@ -114,7 +115,7 @@ def preflight(url, token, payload):
             game.get("reason") or "").startswith("没有进行中的游戏局")
         busy = view["busy"] or game.get("error") == "busy"
         require(idle or game["ok"] or busy, "unknown game state")
-        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, tools=len(names),
+        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=1, tools=len(names),
                     busy=busy, held=held, active=not idle)
 
 

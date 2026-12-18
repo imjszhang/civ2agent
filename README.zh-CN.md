@@ -86,7 +86,7 @@ Win32 构建将以下运行文件放在 `build/bin/`。
 
 ### 可选报告
 
-上面的默认编译命令会清空 CMake 缓存的报告清单。四组读数独立审核，默认值均为 `null`。
+上面的默认编译命令会清空 CMake 缓存的报告清单。七组读数独立审核，默认值均为 `null`。
 
 | 清单组 | 核实后可用的字段 |
 | --- | --- |
@@ -94,6 +94,11 @@ Win32 构建将以下运行文件放在 `build/bin/`。
 | `improvements` | `cities[].improvement_names` 列出已建设施，排除在建项目和奇观 |
 | `techs` | `civ.tech_names` 与己方已掌握的 `civ.techs` 逐项对应 |
 | `progress` | F6 科技顾问可直接显示精确数字时，成对提供 `civ.beakers` 和 `civ.research_cost` |
+| `score` | `reports.score` 的 F9 总分及显示分项 |
+| `demographics` | `reports.demographics` 的 F11 本国 13 项数值和名次 |
+| `finance` | `reports.finance` 的 F5 逐城收入、科研、设施维护和全国合计 |
+
+连接要求 `game_reports=1`，三组仍可独立为空。启用 F9 和 F11 需要额外的 32 位计算依赖。详见[字段口径和构建核验](docs/national-reports.md)。
 
 需要启用时，先在隔离副本中取得原生游戏界面证据，核对单位、精度及刷新时点。按[证据清单示例](protocol.md#生成报告证据清单)在仓库外生成清单，包含 `civ2.exe`、`RULES.TXT`、`LABELS.TXT`、`Civ2UIA.dll` 和各已审核组的 SHA-256。例如 `techs` 还要在 `profile.txt` 旁放置非空的 `profile.txt.techs`。配置时传 `-DCIV2_REPORT_PROFILE:FILEPATH=<清单路径>`。CMake 只校验证据文件的一致性，部署前仍需逐项比对实际画面与读数。
 
@@ -107,7 +112,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-管道 `\\.\pipe\civ2agent-v6-player1` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。专用桌面用于隔离输入，本机管道依然没有身份校验。
+管道 `\\.\pipe\civ2agent-v6-player1-reports1` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。专用桌面用于隔离输入，本机管道依然没有身份校验。
 
 ## 自己操作
 
@@ -192,7 +197,7 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.6.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.7.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 

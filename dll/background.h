@@ -7,7 +7,7 @@ namespace civ2 {
 
 // An older server can still click the desktop even when it reports via=game.
 // Give the new interface its own pipe. Never negotiate down on a write.
-inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\civ2agent-v6-player1";
+inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\civ2agent-v6-player1-reports1";
 inline constexpr wchar_t kDesktopPrefix[] = L"Civ2Agent-";
 
 inline std::wstring DesktopName(HDESK desktop) {

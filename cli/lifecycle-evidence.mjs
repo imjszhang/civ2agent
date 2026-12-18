@@ -152,7 +152,7 @@ export function verifyInterruptedPause(task, proof, events, archive) {
 // A stop can only drain an already active window and close the game.
 export const needsRunningGrant = name => (writes.has(name) && !popup.has(name) && name!=='close_game');
 const identifiers = ['id','record_mode','request_id','session_id','instance_id','latest_save','loaded','error','raw_error','effect','pending_action'];
-const flags = ('ok turn year player_view protocol execution_records lifecycle_receipts busy running connected inGame in_game recovery_required admitted dispatched ' +
+const flags = ('ok turn year player_view protocol execution_records lifecycle_receipts game_reports busy running connected inGame in_game recovery_required admitted dispatched ' +
   'verified record_seq game_pid active attached pause_verified saved exited restored unlocked status turn_limit action_turn_limit ' +
   'stopping turn_limit_reached turn_before turn_after turn_ended turn_advanced action_applied requires_response raw_ok acknowledgement ' +
   'changed').split(' ');
@@ -323,7 +323,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     if (name === 'server_info') {
       player = row.ok && row.access === 'player' && row.player_view === 1 && row.protocol===6 &&
-        !Object.hasOwn(value,'turn_records') && row.lifecycle_receipts===1 && row.execution_records===2 && row.record_mode===task.recordMode;
+        !Object.hasOwn(value,'turn_records') && row.lifecycle_receipts===1 && row.game_reports===1 && row.execution_records===2 && row.record_mode===task.recordMode;
       if (!player) fail('invalid_player_scope');
     } else if (!player) fail('unverified_player_scope');
     if (name === 'claim' && row.ok) {

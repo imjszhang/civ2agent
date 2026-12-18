@@ -29,7 +29,7 @@ def identity_of(state):
 
 
 def identity():
-    state = transact({"op": "snapshot"}, connect_s=10)
+    state = transact({"op": "snapshot", "omit_reports": True}, connect_s=10)
     if not state.get("in_game"):
         raise SessionError("not_in_game", "不在对局中", state=state)
     return identity_of(state)

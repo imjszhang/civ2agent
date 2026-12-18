@@ -66,7 +66,7 @@ std::string CheckGameTarget(int turn, const std::string& dialog_id);
 void InvalidateWindowId();
 // tiles false skips the map. The tiles array is then empty; a caller that
 // asked for false keeps the map it already has.
-std::string GameSnapshotJson(bool tiles = true);
+std::string GameSnapshotJson(bool tiles = true, bool omit_reports = false);
 std::string GameEventsJson();
 std::string GameActJson(const ActArgs& args);
 // end_turn and the unit acts post the game's own menu command or key and

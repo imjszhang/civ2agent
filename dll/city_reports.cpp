@@ -1,4 +1,5 @@
 #include "city_reports.h"
+#include "national_reports.h"
 #include "desktop.h"
 #include "internal.h"
 #include "jsonutil.h"
@@ -38,7 +39,8 @@ Access CurrentAccess() {
                       G()->turn > 0 && HumansTurn() && !GameDialogOpen() &&
                       !GameModalScreenOpen() && !GameCityWindowOpen() && !CityWindowLocked() &&
                       !GameTaxWindowOpen() && !GameMovieOpen() && !GameCouncilOpen();
-  return Allowed({CIV2_REPORT_OUTPUT, CIV2_REPORT_IMPROVEMENTS, CIV2_REPORT_TECHS, CIV2_REPORT_PROGRESS},
+  return Allowed({CIV2_REPORT_OUTPUT, CIV2_REPORT_IMPROVEMENTS, CIV2_REPORT_TECHS, CIV2_REPORT_PROGRESS,
+                  CIV2_REPORT_SCORE, CIV2_REPORT_DEMOGRAPHICS, CIV2_REPORT_FINANCE},
                  {CIV2_REPORT_EXE, CIV2_REPORT_RULES, CIV2_REPORT_LABELS, CIV2_REPORT_UIA},
                  stable, LoadedResources);
 #else
@@ -46,7 +48,7 @@ Access CurrentAccess() {
 #endif
 }
 
-#if defined(CIV2_REPORT_PROGRESS) && CIV2_REPORT_PROGRESS
+#if CIV2_REPORT_PROGRESS || CIV2_REPORT_FINANCE
 // Use Civ2's own cost for this player. Do not infer a cost from the
 // advance count, known rivals, difficulty or any other hidden values.
 static int AdvanceCost(int human) {
@@ -95,6 +97,83 @@ std::string CityFieldsJson(Access allowed, int human, const City& city) {
   const auto& value = *report.output;
   return fields + "{\"food\":" + std::to_string(value.food) +
          ",\"shields\":" + std::to_string(value.shields) + ",\"trade\":" + std::to_string(value.trade) + "}";
+}
+
+#if CIV2_REPORT_FINANCE
+static int FacilityFee(int human, int facility) {
+  __try {
+    return GameFn<int(__cdecl*)(int, int)>(0x004F00F0)(human, facility);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return -1;
+  }
+}
+#endif
+
+static std::string Amount(std::optional<int> value) {
+  return value ? std::to_string(*value) : "null";
+}
+
+static std::string FinanceJson(const Finance& f) {
+  std::string json = R"({"income":)" + std::to_string(f.income) +
+      R"(,"science":)" + std::to_string(f.science) + R"(,"expense":)" + std::to_string(f.expense) +
+      R"(,"balance":)" + std::to_string(f.income - f.expense) +
+      R"(,"turns_per_advance":)" + std::to_string(f.turns) + R"(,"cities":[)";
+  for (const auto& row : f.cities) {
+    if (json.back() != '[') json += ',';
+    json += R"({"x":)" + std::to_string(row.x) + R"(,"y":)" + std::to_string(row.y) +
+            R"(,"disorder":)" + (row.disorder ? "true" : "false") +
+            R"(,"gold":)" + Amount(row.gold) + R"(,"science":)" + Amount(row.science) + "}";
+  }
+  json += R"(],"maintenance":[)";
+  for (const auto& row : f.maintenance) {
+    if (json.back() != '[') json += ',';
+    json += R"({"name":)" + JsonString(row.name) + R"(,"count":)" + std::to_string(row.count) +
+            R"(,"cost":)" + std::to_string(row.cost) + "}";
+  }
+  return json + "]}";
+}
+
+std::string ReportsJson(Access allowed, int human, const City* cities, int count) {
+  std::string score = "null", demographics = "null", finance = "null";
+  // Scenario and cheat screens have a different presentation.
+  if ((allowed.score || allowed.demographics || allowed.finance) && human == Human() &&
+      human > 0 && human < kCivSlots && cities == Cities() && count >= 0 && count <= kCitySlots &&
+      !(G()->map_flags & 0xa0)) {
+#if CIV2_REPORT_SCORE
+    if (allowed.score) {
+      if (const auto s = ScoreReport(human, cities, count)) {
+        score = R"({"total":)" + std::to_string(s->total) + R"(,"people":)" + std::to_string(s->people) +
+                R"(,"technology":)" + std::to_string(s->technology) +
+                R"(,"peace":)" + (s->peace ? std::to_string(s->peace) : "null") +
+                R"(,"pollution":)" + (s->pollution ? std::to_string(s->pollution) : "null") +
+                R"(,"barbarians":)" + std::to_string(s->barbarians) + "}";
+      }
+    }
+#endif
+#if CIV2_REPORT_DEMOGRAPHICS
+    if (allowed.demographics) {
+      if (const auto d = DemographicReport(human)) {
+        demographics = "{";
+        for (size_t i = 0; i < d->size(); ++i) {
+          const auto& row = (*d)[i];
+          if (i) demographics += ',';
+          demographics += JsonString(kMetrics[i]) + R"(:{"value":)" + std::to_string(row.value) +
+                          R"(,"rank":)" + std::to_string(row.rank) + "}";
+        }
+        demographics += "}";
+      }
+    }
+#endif
+#if CIV2_REPORT_FINANCE
+    static_assert(offsetof(City, tax) == 0x4c && offsetof(City, science) == 0x4a);
+    if (allowed.finance) {
+      if (const auto f = TradeReport(allowed, human, cities, count, FacilityFee,
+                                    [](int id) { return ProductionName(-id); }, AdvanceCost))
+        finance = FinanceJson(*f);
+    }
+#endif
+  }
+  return R"({"score":)" + score + R"(,"demographics":)" + demographics + R"(,"finance":)" + finance + "}";
 }
 
 }  // namespace civ2::reports

@@ -1,4 +1,4 @@
-#include "city_reports.h"
+#include "national_reports.h"
 
 #include <iostream>
 
@@ -19,8 +19,8 @@ void TestAccess() {
   const auto expected = files;
   int reads = 0;
   auto inspect = [&] { ++reads; return files; };
-  auto disabled = [](Access a) { return !a.output && !a.improvements && !a.techs && !a.progress; };
-  const Access all{true, true, true, true};
+  auto disabled = [](Access a) { return !a.output && !a.improvements && !a.techs && !a.progress && !a.finance && !a.score && !a.demographics; };
+  const Access all{true, true, true, true, true, true, true};
   Check(disabled(Allowed({}, expected, true, inspect)), "no approval");
   Check(disabled(Allowed(all, expected, false, inspect)), "unstable view");
   Check(disabled(Allowed(all, {}, true, inspect)) && !reads, "no probing before approval");
@@ -130,6 +130,45 @@ void TestCities() {
   auto damaged = OwnCity(all, 5, city, [](int id) -> std::string { return id == 8 ? "" : "built"; });
   Check(!damaged.output && !damaged.improvements, "no incomplete field groups");
 }
+
+void TestTrade() {
+  Access allow{};
+  allow.finance = true;
+  City rows[4]{};
+  rows[0].owner = 5; rows[0].id = 1; rows[0].size = 1;
+  rows[0].tax = 4; rows[0].science = 3;
+  rows[0].improvements[0] = 6;
+  rows[1] = rows[0]; rows[1].owner = 4; rows[1].tax = 30000;
+  rows[2] = rows[0]; rows[2].id = 2; rows[2].x = 2;
+  rows[2].attributes = 1; rows[2].tax = -1; rows[2].science = -1;
+  rows[3] = rows[0]; rows[3].id = 0;
+  int fees = 0, costs = 0;
+  auto read = [&](Access a, int human) {
+    return TradeReport(a, human, rows, 4, [&](int who, int id) {
+      ++fees;
+      Check(who == 5 && (id == 1 || id == 2), "fee only for own facilities");
+      return id == 1 ? 0 : 3;
+    }, [](int id) { return std::to_string(id); }, [&](int who) {
+      ++costs;
+      Check(who == 5, "own advance interval");
+      return 10;
+    });
+  };
+  Check(!read({}, 5) && !read(allow, 0) && !fees && !costs, "no read when denied");
+  auto f = read(allow, 5);
+  Check(f && f->cities.size() == 2 && f->income == 4 && f->science == 3 &&
+        f->expense == 6 && f->turns == 4 && fees == 2 && costs == 1, "F5 totals");
+  Check(f && f->cities[1].disorder && !f->cities[1].gold && !f->cities[1].science &&
+        f->maintenance.size() == 2 && f->maintenance[0].count == 2 && !f->maintenance[0].cost,
+        "unprinted values stay absent, zero fees stay present");
+  rows[0].science = 0;
+  f = read(allow, 5);
+  Check(f && f->turns == 10, "zero research rate");
+  rows[2].x = 0;
+  Check(!read(allow, 5), "ambiguous city");
+  rows[2].x = 2; rows[2].attributes = 0;
+  Check(!read(allow, 5), "invalid revenue");
+}
 }  // namespace
 
 int main() {
@@ -137,5 +176,6 @@ int main() {
   TestAdvances();
   TestProgress();
   TestCities();
+  TestTrade();
   return failed != 0;
 }

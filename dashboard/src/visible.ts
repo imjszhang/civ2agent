@@ -1,3 +1,5 @@
+import { validReports } from "../../cli/reports.mjs";
+
 /** Imported frames are untrusted. Allowlist each nested field. */
 type Row = Record<string, unknown>;
 const row = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
@@ -47,6 +49,12 @@ export function visibleBoard(source: Row): Row {
     Object.assign(civ,{beakers:valid ? c.beakers : null, research_cost:valid ? c.research_cost : null,
       tech_names: names && Array.isArray(c.techs) && names.length===c.techs.length ? names : null});
     out.civ = civ;
+  }
+  // A partial state need not contain reports. If supplied, require the
+  // complete allowlisted group before projection, including imported frames.
+  if ("reports" in source) {
+    if (!validReports(source)) throw Error("报表字段或合计不符");
+    out.reports = source.reports;
   }
   if ("cities" in source) out.cities = items(source.cities, city);
   if ("units" in source) out.units = items(source.units, u => {

@@ -6,7 +6,7 @@ import time
 
 from civ2lib.board import player_read, without_lease
 
-PIPE = r"\\.\pipe\civ2agent-v6-player1"
+PIPE = r"\\.\pipe\civ2agent-v6-player1-reports1"
 PROTOCOL = 6
 
 EXIT_OK = 0

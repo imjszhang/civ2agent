@@ -87,7 +87,7 @@ function simulated(t) {
         }
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,record_mode:s.recordMode});
+      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,game_reports:1,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});
@@ -95,7 +95,7 @@ function simulated(t) {
         r.latest_save='T'+String(r.turn).padStart(4,'0')+'.SAV';
         return {ok:true,verified:true,...identity(),latest_save:r.latest_save};
       };
-      const state = ()=>emit('state',{turn:r.turn,game_pid:r.game_pid,in_game:true,player_view:1,tiles:[],
+      const state = ()=>emit('state',{turn:r.turn,game_pid:r.game_pid,in_game:true,player_view:1,tiles:[],reports:{score:null,demographics:null,finance:null},
         dialog:null,dialog_id:null,city_window:null,tax_window:null,
         civ:{},cities:[],units:[],city:r.city});
       if (s.mode!=='active') {

@@ -1,4 +1,5 @@
 """The same stable-turn contract is checked at capture and on the offline client."""
+from .reports import REPORTS, consistent_reports
 
 
 def without_lease(value):
@@ -110,7 +111,7 @@ _TILE = dict(x=int, y=int, t=(_NULL, int), f=int)
 _DIPLOMACY = dict(civ=int, name=str, status=str, embassy=bool)
 _BOARD = dict(**_MENU, player_view=int, turn=int, year=int, human=int, difficulty=int,
               active_unit=int, move_unit=int, human_turn=bool, desktop_paused=bool, background=bool,
-              civ=_CIV, cities=[_CITY], units=[_UNIT], foreign_units=[_FOREIGN_UNIT],
+              civ=_CIV, reports=REPORTS, cities=[_CITY], units=[_UNIT], foreign_units=[_FOREIGN_UNIT],
               foreign_cities=[_FOREIGN_CITY], tiles=[_TILE], diplomacy=[_DIPLOMACY])
 
 
@@ -127,6 +128,8 @@ def player_snapshot(state):
     if not state["ok"] or not state["in_game"] or state["player_view"] != 1 or state["game_pid"] <= 0:
         return False
     civ = state["civ"]
+    if not consistent_reports(state):
+        return False
     if not _progress(civ) or (civ["tech_names"] is not None and len(civ["tech_names"]) != len(civ["techs"])):
         return False
     for tile in state["tiles"]:

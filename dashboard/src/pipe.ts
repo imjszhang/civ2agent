@@ -1,7 +1,7 @@
 import net from "node:net";
 
 /** The pipe the injected DLL serves. One instance, so each call connects and leaves. */
-export const DEFAULT_PIPE = "\\\\.\\pipe\\civ2agent-v6-player1";
+export const DEFAULT_PIPE = "\\\\.\\pipe\\civ2agent-v6-player1-reports1";
 
 export type PipeResponse = { ok: true; response: Record<string, unknown> };
 export type PipeFailure = {

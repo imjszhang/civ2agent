@@ -73,7 +73,7 @@ def build_respond(command, args):
     return request("act", "respond")(command, args)
 
 
-STATE_FIELDS = ("civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
+STATE_FIELDS = ("civ", "reports", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
                 "city_window", "tax_window", "notice", "dialog")
 STATE_ALWAYS = ("player_view", "ok", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit",
                 "move_unit", "game_pid", "dialog_id", "human_turn")
@@ -83,6 +83,9 @@ def build_state(command, args):
     for field in fields_of(args.only):
         if field not in STATE_FIELDS:
             raise UsageError(f"state --only 没有 {field}，可选：{','.join(STATE_FIELDS)}")
+    fields = fields_of(args.only)
+    if fields and "reports" not in fields:
+        return request("snapshot", omit_reports=True)(command, args)
     return request("snapshot")(command, args)
 
 
@@ -182,7 +185,7 @@ COMMANDS = (
     Command("status", "observe", "连接状态：协议版本、civ2.exe 哈希、是否在对局中、是否有对话框。",
             build=request("hello"), connect_s=2.0),
     Command("state", "observe",
-            "当前局面，只含玩家在画面上能看到的：己方文明、单位和城市，看得见的外国单位和城市，探索过的地形，外交状态，当前对话框。"
+            "当前局面，只含玩家在画面上能看到的：己方文明、单位和城市，看得见的外国单位和城市，探索过的地形，外交状态，当前对话框。reports 含已核对的 F9、F11、F5，空值代表不可用。"
             "tiles 很大，用 --only 只取需要的部分。",
             params=(Param("only", "string", "只返回这些部分，逗号分隔：" + ",".join(STATE_FIELDS) +
                           "（turn、year 等总是返回）", wire=""),

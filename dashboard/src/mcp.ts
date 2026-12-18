@@ -318,7 +318,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1,
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 1,
     tools: [...documented.keys()],
     ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
   on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });

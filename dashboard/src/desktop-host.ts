@@ -76,7 +76,7 @@ export function desktopHost(options: DashboardOptions, pipe: string, file: strin
     control: (target, action, switch_id, lease, client) => request({ op: "desktop", action,
       expected_pid: target.game_pid, created: target.created, switch_id, lease, client, idle_ms: options.idleMs }),
     async board(target) {
-      const snapshot = await request({ op: "snapshot", tiles: true, timeout_ms: 900 });
+      const snapshot = await request({ op: "snapshot", tiles: true, omit_reports: true, timeout_ms: 900 });
       const lock = await readActive(gamesDir);
       if (!lock || lock.id !== target.id || lock.instance_id !== target.instance_id) throw Error("活动局已变化");
       const session = JSON.parse(await readFile(path.join(lock.dir, "session.json"), "utf8"));

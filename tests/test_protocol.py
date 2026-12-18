@@ -44,7 +44,13 @@ class Schema(unittest.TestCase):
     def test_response_fields_are_written_by_the_dll(self):
         missing = [name for op in ("hello", "menu", "desktop") for name in SCHEMA["responses"][op] if not quoted(name)]
         snap = SCHEMA["responses"]["snapshot"]
+        metrics = (ROOT / "dll" / "national_reports.h").read_text().split("kMetrics[] = {")[1].split("};")[0]
+        from civ2lib.reports import METRICS
+        self.assertEqual(list(METRICS), snap["demographics"])
+        self.assertEqual(re.findall(r'"([a-z_]+)"', metrics), list(METRICS))
         for section, names in snap.items():
+            if section == "demographics":
+                continue
             missing += [f"{section}.{name}" for name in names if not quoted(name)]
         self.assertEqual(missing, [])
 

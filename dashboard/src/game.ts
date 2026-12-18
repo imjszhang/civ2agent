@@ -156,7 +156,7 @@ export async function readGame(
   let tiles: TileBrief[] = inGame && !changed ? (previous?.tiles ?? []) : [];
   let settled = !inGame;
   if (inGame && (changed || stale || afterWrite || next.tilesAt === 0)) {
-    const full = await ask({ op: "snapshot", tiles: true }, 12000);
+    const full = await ask({ op: "snapshot", tiles: true, omit_reports: true }, 12000);
     if (!full.ok || full.response.ok !== true || (full.response.in_game === true && !Array.isArray(full.response.tiles))) {
       const reason = protocolReason || (full.ok ? String(full.response.reason ?? "地图暂时读不到") : full.reason);
       return { view: fromBody(body, tiles, true, reason), cursor: next, settled: false, dllLease: leaseHeld(body) };

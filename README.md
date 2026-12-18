@@ -86,7 +86,7 @@ The Win32 build puts the following runtime files in `build/bin/`.
 
 ### Optional reports
 
-The standard build above clears any cached report profile. Four groups default to `null` and require separate review against the installed game's own screens.
+The standard build above clears any cached report profile. Seven groups default to `null` and require separate review against the installed game's own screens.
 
 | Profile group | Player fields |
 | --- | --- |
@@ -94,6 +94,11 @@ The standard build above clears any cached report profile. Four groups default t
 | `improvements` | `cities[].improvement_names` for completed facilities, excluding wonders and the current order |
 | `techs` | `civ.tech_names` in the same order as the discovered IDs in `civ.techs` |
 | `progress` | `civ.beakers` and `civ.research_cost` together, only where F6 shows both exact numbers |
+| `score` | F9 total and displayed components under `reports.score` |
+| `demographics` | F11 values and ranks for the player's own civilization under `reports.demographics` |
+| `finance` | F5 own city revenue, science, upkeep and national totals under `reports.finance` |
+
+The client requires `game_reports=1` at connection time. Each of the three fields can still be null. F9 and F11 require an additional, pinned 32-bit calculation engine at build time. See [report semantics and build checks](docs/national-reports.md).
 
 For a reviewed build, keep independent UI evidence outside the checkout. Follow the [PowerShell example](protocol.md#生成报告证据清单) to write a manifest of lowercase SHA-256 digests for `civ2.exe`, `RULES.TXT`, `LABELS.TXT` and `Civ2UIA.dll`, plus one digest for each approved group. For example, a `techs` entry requires a nonempty file named `profile.txt.techs` beside `profile.txt`. Pass the manifest path as `-DCIV2_REPORT_PROFILE:FILEPATH=<path>` at configuration time. CMake checks the files. The reviewer must verify the meaning, precision and refresh timing against the game. Check the readings independently in an isolated copy before deployment.
 
@@ -107,7 +112,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-The launcher reuses a ready `\\.\pipe\civ2agent-v6-player1` endpoint. If another game or launcher is already running, it refuses to attach. Check `status` for `protocol=6`, `player_view=1`, `background=true` and `desktop_paused=false`. This separation protects desktop input. The local pipe still has no authentication.
+The launcher reuses a ready `\\.\pipe\civ2agent-v6-player1-reports1` endpoint. If another game or launcher is already running, it refuses to attach. Check `status` for `protocol=6`, `player_view=1`, `background=true` and `desktop_paused=false`. This separation protects desktop input. The local pipe still has no authentication.
 
 ## Drive a game by hand
 
@@ -192,7 +197,7 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.6.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.7.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 

@@ -59,7 +59,7 @@ def latest_file(path, session):
 
 def progress(state):
     # Ignore only transient entity IDs that the game regenerates on reload.
-    board = {k: state.get(k) for k in ("turn", "year", "human", "difficulty", "civ", "diplomacy", "tiles",
+    board = {k: state.get(k) for k in ("turn", "year", "human", "difficulty", "civ", "reports", "diplomacy", "tiles",
                                        "active_unit", "move_unit")}
     for k in ("cities", "units", "foreign_cities", "foreign_units"):
         board[k] = [{key: value for key, value in row.items() if key != "id"} for row in state.get(k, [])]

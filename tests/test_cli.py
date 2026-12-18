@@ -74,7 +74,9 @@ class RequestMapping(unittest.TestCase):
 
     def test_cli_only_params_stay_out_of_the_request(self):
         self.assertEqual(build(["state", "--out", "s.json"]), {"op": "snapshot"})
-        self.assertEqual(build(["state", "--only", "civ,units"]), {"op": "snapshot"})
+        self.assertEqual(build(["state", "--only", "civ,units"]), {"op": "snapshot", "omit_reports": True})
+        self.assertEqual(build(["state", "--only", "reports"]), {"op": "snapshot"})
+        self.assertEqual(build(["state", "--only", "civ,reports"]), {"op": "snapshot"})
 
     def test_overwrite_confirm_uses_the_caption_when_the_button_id_is_zero(self):
         dialog = {"via": "windows", "kind": "message", "options": [

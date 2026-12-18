@@ -1,0 +1,26 @@
+{
+  "score": {"total": 70, "people": 32, "technology": 20, "peace": 3, "pollution": -10, "barbarians": 25},
+  "demographics": {
+    "approval": {"value": 54, "rank": 1},
+    "population": {"value": 90000, "rank": 3},
+    "gnp": {"value": 5, "rank": 2},
+    "manufactured_goods": {"value": 6, "rank": 6},
+    "land_area": {"value": 30000, "rank": 1},
+    "literacy": {"value": 30, "rank": 1},
+    "disease": {"value": 11, "rank": 2},
+    "pollution": {"value": 0, "rank": 1},
+    "life_expectancy": {"value": 45, "rank": 4},
+    "family_size_tenths": {"value": 40, "rank": 2},
+    "military_service": {"value": 2, "rank": 3},
+    "daily_income": {"value": 11, "rank": 4},
+    "productivity": {"value": 70, "rank": 7}
+  },
+  "finance": {
+    "income": 4, "science": 3, "expense": 6, "balance": -2, "turns_per_advance": 4,
+    "cities": [
+      {"x": 2, "y": 2, "disorder": false, "gold": 4, "science": 3},
+      {"x": 4, "y": 2, "disorder": true, "gold": null, "science": null}
+    ],
+    "maintenance": [{"name": "皇宫", "count": 1, "cost": 0}, {"name": "图书馆", "count": 2, "cost": 6}]
+  }
+}

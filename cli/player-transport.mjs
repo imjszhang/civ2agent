@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
+import { validReports } from './reports.mjs';
 import { isSwitch } from './switch-receipts.mjs';
 
 const protocolVersion = '2025-06-18';
@@ -178,10 +179,14 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
           data = {...data,receipt_source:'wire'};
         }
       }
+      if (data.ok && name==='state' && data.in_game && (!parameters.only || 'reports' in data))
+        check(validReports(data),'invalid_reports');
+      if (data.ok && name==='recover_game' && data.state?.in_game)
+        check(validReports(data.state),'invalid_reports');
       await onTool(name,'completed',data);
       if (name==='server_info') {
         check(data.ok && data.access==='player' && data.protocol===6 && data.player_view===1 &&
-          data.execution_records===2 && data.lifecycle_receipts===1 && !('turn_records' in data) &&
+          data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===1 && !('turn_records' in data) &&
           ['managed','generic'].includes(data.record_mode),'wrong_player_role');
         verified = true;
       }

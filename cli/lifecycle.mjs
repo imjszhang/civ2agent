@@ -621,7 +621,9 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 // This is a refusal of this specific control request, not a
                 // completed action. A missing response never enters this path.
                 checked(matched && ack.admitted===false && ack.registered===false && ack.dispatched===false &&
-                  ack.status==='recovery_required' && ack.recovery_required && !interruption &&
+                  (turn===audit.progress().turn
+                    ? ack.status==='active' && !ack.recovery_required
+                    : ack.status==='recovery_required' && ack.recovery_required) && !interruption &&
                   !ack.pending_request_id && !ack.pending_command &&
                   syncedHead?.pending===0 && syncedHead.seq===audit.progress().sequence &&
                   audit.refusedWindow(request),'unconfirmed_refusal');

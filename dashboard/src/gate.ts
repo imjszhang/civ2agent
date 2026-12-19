@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { corroborate } from "./proof.js";
+import { provesArrival } from "./arrival-proof.js";
 import { fingerprint, Journal } from "./journal.js";
 import type { CliResult } from "./cli.js";
 
@@ -32,6 +33,7 @@ const LABELS: Record<string, string> = {
   start_game: "开局",
   resume_game: "续玩",
   checkpoint: "存盘",
+  settle_checkpoint: "完成回合存盘",
   close_game: "收尾",
   recover_game: "核对局面",
 };
@@ -93,6 +95,7 @@ export class Gate {
   private readonly journal?: Journal<Receipt>;
   private broken = false;
   private readonly pending = new Set<Receipt>();
+  private readonly pendingLease = new WeakMap<Receipt, number>();
   private desktop?: DesktopView;
   private readback?: Readback;
   private sideWrites = 0;
@@ -359,7 +362,17 @@ export class Gate {
       // Never infer that the original command succeeded from an unchanged turn.
       const observed = ACTIONS.has(item.command) && command === "recover_game" && sameGame && result.in_game === true &&
         result.turn === item.turn && (result.dialog || city?.modal || state?.tax_window);
-      if ((observed || (interaction && result.requires_response === true)) &&
+      // The last response to an unresolved modal can itself advance the
+      // turn. A new prompt then belongs to the arrival, not the old write.
+      // Neither a restart nor a new lease can claim that earlier transition.
+      const crossing = interaction && result.requires_response === true &&
+        (result.turn_advanced === true || advanced);
+      if (crossing) {
+        if (!ACTIONS.has(item.command) || this.pending.size !== 1 || !this.journalDir || !this.lastWrite ||
+            this.pendingLease.get(item) !== this.revision ||
+            !provesArrival(this.journalDir, item, this.lastWrite, result, args,
+              key => this.durableReceipt(key) ? this.history.get(key) : undefined)) continue;
+      } else if ((observed || (interaction && result.requires_response === true)) &&
           typeof result.dialog_id === "string" && result.dialog_id) {
         const updated = { ...item, requires_response: true, dialog_id: result.dialog_id };
         this.journal?.save(updated);
@@ -371,7 +384,7 @@ export class Gate {
       const exited = command === "recover_exited" && sameGame && result.unlocked === true;
       const verified = ACTIONS.has(item.command) && command === "recover_game" && sameGame && result.in_game === true &&
         advanced && args.turn === result.turn;
-      if (!answered && !exited && !verified && !corroborated) continue;
+      if (!crossing && !answered && !exited && !verified && !corroborated) continue;
       const resolution = { ...item, ...corroborated, resolved: true };
       this.journal?.save(resolution);
       Object.assign(item, resolution);
@@ -391,7 +404,10 @@ export class Gate {
         item.digest = prior.digest;
         this.journal?.save(item);
         this.lastWrite = item;
-        if (item.status === "unknown") this.pending.add(item);
+        if (item.status === "unknown") {
+          this.pending.add(item);
+          this.pendingLease.set(item, this.revision);
+        }
         if (item.request_id) {
           this.history.set(item.request_id, item);
           if (!this.journal && this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value!);

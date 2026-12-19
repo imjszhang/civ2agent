@@ -9,7 +9,7 @@ import { isSwitch } from './switch-receipts.mjs';
 const protocolVersion = '2025-06-18';
 const allowed = new Set(['server_info','read_game','list_games','game_status','list_saves',
   'claim','release','start_game','resume_game','recover_game','close_game',
-  'status','state','dialog','activate','move','goto','order','found-city',
+  'status','state','dialog','settle_checkpoint','activate','move','goto','order','found-city',
   'produce','close-city','respond','rates','revolt','end-turn']);
 
 export function gatewayOrigin(url) {
@@ -158,7 +158,9 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
         check(switches,'missing_switch_journal');
         journal = switches.prepare(name,parameters,session);
       }
-      await onTool(name,'started',journal?.started);
+      const settling=name==='settle_checkpoint';
+      if (settling) check(typeof parameters.request_id==='string' && /^[a-f0-9-]{36}$/.test(parameters.request_id));
+      await onTool(name,'started',settling ? {request_id:parameters.request_id} : journal?.started);
       journal?.validate();
       let data, recovered=false;
       try {
@@ -179,6 +181,10 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
           data = {...data,receipt_source:'wire'};
         }
       }
+      if (settling && data.ok) check(data.id===parameters.id && data.instance_id===parameters.instance_id &&
+        data.turn===parameters.turn && data.request_id===parameters.request_id && data.verified===true &&
+        data.latest_save==='T'+String(parameters.turn).padStart(4,'0')+'.SAV' && !data.recovery_required &&
+        !Object.hasOwn(data,'record_seq'), 'unverified_checkpoint');
       if (data.ok && name==='state') {
         // Match the CLI field selector. An empty selection requests the full board.
         const fields=typeof parameters.only==='string'
@@ -194,6 +200,7 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
       if (name==='server_info') {
         check(data.ok && data.access==='player' && data.protocol===6 && data.player_view===1 &&
           data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===1 && !('turn_records' in data) &&
+          Array.isArray(data.tools) && data.tools.includes('settle_checkpoint') &&
           ['managed','generic'].includes(data.record_mode),'wrong_player_role');
         verified = true;
       }

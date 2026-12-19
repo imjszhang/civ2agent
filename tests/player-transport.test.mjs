@@ -10,7 +10,7 @@ import { inspectReceipt, openPlayer, verifySwitches } from 'civ2agent-client';
 import { createSwitches } from '../cli/switch-receipts.mjs';
 
 const sid = 'player-session';
-const info = {ok:true,protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:1,access:'player',record_mode:'managed'};
+const info = {ok:true,tools:['settle_checkpoint'],protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:1,access:'player',record_mode:'managed'};
 const packet = (id,result)=>JSON.stringify({jsonrpc:'2.0',id,result});
 const tool = data=>({content:[{type:'text',text:JSON.stringify(data)}],isError:!data.ok});
 
@@ -63,6 +63,25 @@ async function gateway(t,reply,{role='player',initSid=sid,signal,onTool,serverIn
     }};
   return {args,calls,audit,sessions,removed:()=>removed};
 }
+
+test('only a current player endpoint can finish an unsaved turn, with an exact receipt',async t=>{
+  const legacy=await gateway(t,null,{serverInfo:{...info,tools:[]}});
+  const old=await openPlayer(legacy.args);
+  await assert.rejects(old.call('server_info'),/wrong_player_role/);
+  await old.close();
+  for (const patch of [{},{verified:false},{request_id:randomUUID()},{turn:4},{latest_save:'T0001.SAV'},{record_seq:9}]) {
+    const input={id:'a',instance_id:'i',turn:2,request_id:randomUUID()};
+    const m=await gateway(t,(res,id)=>res.writeHead(200,{'content-type':'application/json'}).end(
+      packet(id,tool({...input,ok:true,verified:true,latest_save:'T0002.SAV',...patch}))));
+    const rpc=await openPlayer(m.args);
+    await rpc.call('server_info');
+    const response=rpc.call('settle_checkpoint',input);
+    if (Object.keys(patch).length) await assert.rejects(response,/unverified_checkpoint/);
+    else assert.equal((await response).verified,true);
+    assert.equal(m.calls.filter(c=>c.name==='settle_checkpoint').length,1);
+    await rpc.close();
+  }
+});
 
 test('HEAD must prove player scope and initialize must supply a real session',async t=>{
   for (const fault of [{role:'admin'},{role:'unknown'},{initSid:''}]) {

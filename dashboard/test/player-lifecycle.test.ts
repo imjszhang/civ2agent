@@ -401,11 +401,13 @@ const answered = (turn_after: number) => ({
   checkpoint: { ok: true, verified: true, turn: turn_after },
 });
 
-async function managed(t: TestContext, arrival: CliResult = modal(1)) {
+async function managed(t: TestContext, arrival: CliResult = modal(1),
+    options: { record_mode?: "managed" | "generic"; turn_limit?: number; action_turn_limit?: number } = {}) {
   const f = fixture(t), a = f.gateway();
-  const g = a.grant("seg", { record_mode: "managed" });
+  const record_mode = options.record_mode ?? "managed";
+  const g = a.grant("seg", { record_mode, ...options });
   const p = a.player("seg"), lease = await a.claim(p);
-  const active = { ...base, saved_turn: turn, record_mode: "managed" };
+  const active = { ...base, saved_turn: turn, record_mode };
   const result = await a.mutate(p, "start_game", lease, { request_id: "start" }, async () => {
     createGame(f.dir);
     write(f.session, active);
@@ -421,8 +423,10 @@ async function managed(t: TestContext, arrival: CliResult = modal(1)) {
       id, instance_id, turn: 4, action_request_id, action: "respond", parameters: { dialog_id: "42-" + n, option: 1 }, ...args });
   async function act(action: string, expected: number, parameters: CliResult, outcome: CliResult,
       request_id: string = randomUUID()) {
-    const reg = await register(0, request_id, { action, turn: expected, parameters });
-    assert.ok(reg.registered, JSON.stringify(reg));
+    if (record_mode === "managed") {
+      const reg = await register(0, request_id, { action, turn: expected, parameters });
+      assert.ok(reg.registered, JSON.stringify(reg));
+    }
     const r = await a.mutate(p, action, lease, { ...parameters, request_id, turn: expected }, async () => {
       if ((outcome.checkpoint as CliResult)?.verified)
         write(f.session, { ...active, turn: outcome.turn_after, saved_turn: outcome.turn_after,
@@ -442,6 +446,309 @@ async function managed(t: TestContext, arrival: CliResult = modal(1)) {
   await act("end-turn", 3, {}, arrival, "advance");
   return { ...a, ...f, p, lease, register, head, observe, act, page, active, g };
 }
+
+const clear = { dialog: null, dialog_id: null, city_window: null, tax_window: null };
+const cityView = { dialog: null, city_window: { modal: true, city: 0, name: "北京" } };
+const taxView = { dialog: null, city_window: null, tax_window: { tax_rate: 4, science_rate: 6, max_rate: 8 } };
+
+const openCity = { city:7, name:"上海", modal:false };
+const cityBoard = {...board, turn:4, cities:[{id:23, index:7, name:"上海"}, {id:25, index:8, name:"南京"}]};
+const unlocked = {dialog:null, city_window:openCity};
+
+for (const record_mode of ["managed", "generic"] as const) {
+  test(record_mode + " production confirmation can leave an unlocked city to be closed once", async t => {
+    const a = await managed(t, answered(4), {record_mode});
+    const state = await a.p.call("state", {}, raw(cityBoard));
+    const city = (state.cities as CliResult[])[0].index;
+    assert.notEqual(city, openCity.city);
+    await a.act("produce", 4, {city, item:"战士"}, {...modal(10), checkpoint:undefined, ok:false,
+      error:"modal_open", effect:"unknown", action_applied:null, city_window:openCity}, "production");
+    assert.deepEqual((await a.observe(10, {city_window:openCity})).window_actions, ["respond"]);
+    await a.page(10, {ok:true, effect:"applied", action_applied:true, turn_after:4, requires_response:false,
+      dialog_id:"42-11", ...unlocked});
+    assert.equal(a.gate.writeStatus("production").requested_write?.resolved, true);
+    const view = await a.observe(11, unlocked);
+    assert.deepEqual(view.window_actions, ["close-city", "produce"]);
+    assert.equal((view.city_window as CliResult).city, city);
+    const params = {dialog_id:"42-11", city:(state.cities as CliResult[])[1].index, item:"战士"};
+    if (record_mode === "managed")
+      assert.equal((await a.register(11, "other", {action:"produce",parameters:params})).ok, false);
+    assert.equal((await a.mutate(a.p, "produce", a.lease, {...params,turn:4,request_id:"other"},
+      async () => assert.fail("other city"))).ok, false);
+    await a.act("close-city", 4, {dialog_id:"42-11"}, {...answered(4), ...clear}, "close");
+    assert.equal(a.gate.writeStatus("close").requested_write?.action_applied, true);
+    assert.deepEqual((await a.observe(12, clear)).window_actions, []);
+  });
+}
+
+test("nonmodal city permissions require a bound reference, valid control and fresh matching slot", async t => {
+  const a = await managed(t, answered(4));
+  assert.deepEqual((await a.observe(10, unlocked)).window_actions, []);
+  await a.p.call("state", {}, raw(cityBoard));
+  const close = () => a.register(11, "bad", {action:"close-city", parameters:{dialog_id:"42-11"}});
+  for (const change of [{name:null,city:null},{name:"  "},{name:"南京"},{city:null},{city:8},{city:-1},
+    {city:9},{modal:"false"},{modal:null}]) {
+    const view = await a.observe(11, {dialog:null,city_window:{...openCity, ...change}});
+    assert.deepEqual(view.window_actions, [], JSON.stringify(change));
+    assert.equal((await close()).ok, false);
+  }
+  assert.deepEqual((await a.observe(11, {...unlocked,tax_window:taxView.tax_window})).window_actions, []);
+  await a.observe(11, unlocked);
+  for (const change of [{name:"南京"}, {city:8}, {modal:true}]) {
+    a.setMenu(raw(menu(11, {dialog:null,city_window:{...openCity,...change}})));
+    assert.equal((await close()).ok, false);
+  }
+  assert.equal(a.gate.writeStatus("bad").requested_write, null);
+  a.control("stop");
+  assert.deepEqual((await a.observe(11, unlocked)).window_actions, []);
+  assert.equal((await close()).ok, false);
+});
+
+test("nonmodal cities do not expand production, stop or protection permissions", async t => {
+  for (const entered of [modal(1), answered(4)]) {
+    const a = await managed(t, entered, {turn_limit:entered.requires_response ? 8 : 4});
+    await a.p.call("state", {}, raw(cityBoard));
+    const view = await a.observe(4, unlocked);
+    assert.deepEqual(view.window_actions, ["close-city"]);
+    const args = {dialog_id:view.dialog_id, city:(view.city_window as CliResult).city, item:"战士"};
+    assert.equal((await a.register(4, "bad", {action:"produce", parameters:args})).ok, false);
+    await a.act("close-city", 4, {dialog_id:view.dialog_id}, answered(4));
+  }
+  const a = await managed(t, answered(4), {record_mode:"generic"});
+  a.control("revoke");
+  assert.equal(a.grant("protect", {id,protect:true}).protect, true);
+  const p = a.player("protect"), lease = await a.claim(p);
+  await p.call("recover_game", {id,instance_id,lease}, raw({...cityBoard,state:cityBoard}));
+  await p.call("state", {}, raw(cityBoard));
+  assert.deepEqual((await p.call("dialog", {}, raw(menu(3, unlocked)))).window_actions, []);
+});
+
+// A result on the old turn can cause arrival and a new, unrelated modal.
+// Use a real Gate and registry, including a same-turn intermediate response.
+async function chainedArrival(t: TestContext, record_mode: "managed" | "generic", fault = "") {
+  const old = { ...modal(1, turn), ok:false, error:"modal_open", effect:"unknown",
+    action_applied:null, checkpoint:undefined };
+  const middle = { ...modal(2, turn), checkpoint:undefined };
+  const a = await managed(t, old, {record_mode});
+  const saved_hash = sha("prefix"), saved_seq = 140;
+  write(a.session, {...a.active, saved_seq, saved_hash});
+  await a.observe(1, {turn});
+  const first = {dialog_id:"42-1",option:1}, last = {dialog_id:"42-2",option:1};
+  await a.act("respond", turn, first, middle, "middle");
+  assert.equal(a.gate.writeStatus().recovery_required, true);
+  assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id, "42-2");
+  await a.observe(2, {turn});
+  if (record_mode === "managed") assert.equal((await a.register(2, "answer", {turn})).registered, true);
+  const intent = (request_id:string, command:string, args:CliResult) => ({kind:"intent", request_id, command, args,
+    ...(record_mode==="managed" && {action_digest:fingerprint("mcp", command, {id,instance_id,turn,...args})})});
+  const result = (request_id:string, command:string, outcome:CliResult) => ({kind:"result", request_id, command,
+    dispatched:true, acknowledgement:false, turn_before:turn, turn_advanced:outcome.turn_after !== turn, ...outcome});
+  const rows:CliResult[] = [
+    intent("advance", "end-turn", {}), result("advance", "end-turn", old),
+    intent("middle", "respond", first), result("middle", "respond", middle),
+    intent("answer", "respond", last), result("answer", "respond", modal(3)),
+    {kind:"arrival", turn:4, from_turn:turn, request_id:"answer"},
+    {kind:"resolution", request_id:"advance", effect:"unknown", evidence_request_id:"answer", observed_turn:4},
+  ];
+  // Forge a consistent hash chain for each semantic fault.
+  if (fault === "old-window") rows[1].dialog_id = "42-27";
+  if (fault === "wrong-answer") rows[7].evidence_request_id = "middle";
+  if (fault === "wrong-arrival") rows[6].from_turn = 2;
+  if (fault === "lost-resolution") rows.pop();
+  if (fault === "foreign") rows[3].instance_id = "0".repeat(32);
+  if (fault === "unverified") rows[3].action_applied = null;
+  if (fault === "other-action") rows[2].action_digest = sha("foreign");
+  let hash = saved_hash;
+  const lines = rows.map((r, i) => {
+    const data = {v:2, id, instance_id, turn, at:"now", seq:saved_seq+i+1, prev:hash, source:"mcp", ...r};
+    hash = sha(JSON.stringify(data, (_, v) => v && typeof v==="object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
+    return {...data, hash};
+  });
+  for (const n of [3,4])
+    writeFileSync(path.join(a.dir,"executions","T000"+n+".jsonl"),
+      lines.filter(r=>r.turn===n).map(r=>JSON.stringify(r)+"\n").join(""));
+  const record_seq = saved_seq + rows.length;
+  write(a.head, {seq:record_seq, hash:fault==="broken-head" ? sha("unrelated") : hash});
+  if (fault === "journal")
+    write(path.join(path.dirname(a.file), ".operations", sha("middle") + ".json"), {});
+  const complete = raw({...modal(3), game_pid:42, turn_before:turn, turn_advanced:true, record_seq,
+    dispatched:true, acknowledgement:false, ...(fault==="record-error" && {record_error:"failed"})});
+  if (fault === "restart" || fault === "reclaim") {
+    const gate = fault === "restart" ? a.gateway().gate : a.gate;
+    if (fault === "reclaim") assert.equal(gate.release(a.lease, "mcp").ok, true);
+    const newLease = gate.claim("new", "mcp").lease as string;
+    const reply = await runMutation(gate, "respond", newLease, "mcp", complete, undefined, "answer",
+      {...last, id, instance_id, turn});
+    return {...a, gate, reply};
+  }
+  const reply = await a.mutate(a.p,"respond",a.lease,{...last, turn, request_id:"answer"},complete);
+  return { ...a, reply };
+}
+
+for (const mode of ["managed","generic"] as const) {
+  test(mode + " verified reply transfers a new modal to the next-turn checkpoint without replay", async t => {
+    const a = await chainedArrival(t, mode);
+    assert.equal(a.reply.recovery_required, false);
+    const prior = a.gate.writeStatus("advance").requested_write;
+    assert.equal(prior?.resolved, true);
+    assert.equal(prior?.effect, "unknown");
+    assert.equal(prior?.dialog_id, "42-2");
+    assert.equal(a.gate.writeStatus().last_write?.request_id, "answer");
+    assert.equal(a.control("status").status, "recovery_required"); // checkpoint still missing
+    const dialog = await a.observe(3);
+    assert.equal(dialog.checkpoint_pending, true);
+    assert.deepEqual(dialog.window_actions, ["respond"]);
+    await a.page(3, answered(4));
+    assert.equal(a.control("status").status, "active");
+    assert.equal(a.gateway().gate.writeStatus("advance").requested_write?.resolved, true);
+    assert.equal(a.gate.begin("end-turn", a.lease, "mcp", "advance", {id,instance_id,turn}).error,
+      "duplicate_request");
+  });
+}
+
+test("a reply indicating a new turn cannot by itself settle a pending write", async t => {
+  for (const issue of ["old-window","wrong-answer","wrong-arrival","lost-resolution","foreign",
+    "unverified","other-action","broken-head","record-error","journal"]) {
+    const a = await chainedArrival(t, "managed", issue);
+    assert.equal(a.reply.recovery_required, true, issue);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.resolved, false, issue);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id, "42-2", issue);
+    const dialog = await a.observe(3);
+    assert.equal(dialog.checkpoint_pending, false, issue);
+    assert.deepEqual(dialog.window_actions, [], issue);
+    assert.equal((await a.register(3)).ok, false, issue);
+  }
+});
+
+test("an identical arrival after restart or lease replacement grants no automatic recovery", async t => {
+  for (const issue of ["restart", "reclaim"]) {
+    const a = await chainedArrival(t, "generic", issue);
+    assert.equal(a.reply.recovery_required, true, issue);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.resolved, false);
+  }
+});
+
+test("same-turn registration rechecks topmost window and retires a moved or closed page", async t => {
+  for (const target of [menu(13), menu(13, clear)]) {
+    const a = await managed(t, answered(4));
+    const first = await a.observe(12);
+    assert.deepEqual(first.window_actions, ["respond"]);
+    assert.equal(first.checkpoint_pending, false);
+    a.setMenu(raw(target));
+    const rejected = await a.register(12, "page");
+    assert.deepEqual([rejected.status, rejected.error, rejected.registered, rejected.dispatched],
+      ["active", "stale_dialog", false, false]);
+    assert.equal(a.gate.writeStatus("page").requested_write, null);
+    assert.equal((await a.register(13)).ok, false);
+    await a.observe(12);
+    assert.equal((await a.register(12)).ok, false);
+    await a.observe(13);
+    assert.equal((await a.register(13, "page")).error, "duplicate_request");
+    await a.page(13, answered(4));
+  }
+});
+
+test("a city may accept production only for its own opaque reference outside the checkpoint", async t => {
+  const a = await managed(t, answered(4));
+  assert.deepEqual((await a.observe(8, cityView)).window_actions, ["close-city"]);
+  await a.p.call("state", {}, raw({...board, turn: 4, cities: [{id: 17, index: 0, name: "北京"}]}));
+  const menu = await a.observe(9, cityView);
+  const city = (menu.city_window as CliResult).city;
+  assert.ok(city);
+  assert.deepEqual(menu.window_actions, ["close-city", "produce"]);
+  const params = { city, item: "战士", dialog_id: "42-9" };
+  assert.equal((await a.register(9, "bad", {action:"produce", parameters:{...params, city:0}})).ok, false);
+  await a.act("produce", 4, params, answered(4));
+});
+
+for (const record_mode of ["managed", "generic"] as const) {
+  test(record_mode + " rejects the same unchanged window action under a new request number", async t => {
+    const a = await managed(t, answered(4), { record_mode });
+    await a.observe(3);
+    await a.page(3, { ok:true, turn_after:4, effect:"unchanged", action_applied:false,
+      requires_response:true, dialog_id:"42-3" });
+    await a.observe(3);
+    const result = record_mode === "managed" ? await a.register(3, "repeat") :
+      await a.mutate(a.p, "respond", a.lease,
+        {request_id:"repeat", turn:4, dialog_id:"42-3", option:1}, async () => assert.fail("repeated"));
+    assert.equal(result.error, "duplicate_action");
+    assert.equal(a.gate.writeStatus("repeat").requested_write, null);
+    await a.observe(4);
+    await a.page(4, { ...modal(5), effect: "partial", checkpoint: undefined });
+    await a.observe(5);
+    await a.act("respond", 4, { dialog_id:"42-5", text:"确定" }, answered(4));
+  });
+
+  test(record_mode + " reports permissions for checkpoint, limit, stop, and ordinary tax windows", async t => {
+    const atEnd = await managed(t, modal(1), { record_mode, turn_limit:4 });
+    assert.deepEqual((await atEnd.observe(2, taxView)).window_actions, []);
+    assert.equal((await atEnd.mutate(atEnd.p, "rates", atEnd.lease,
+      {turn:4, dialog_id:"42-2", request_id:"rates"}, async () => assert.fail("past limit"))).error, "turn_limit_reached");
+    assert.deepEqual((await atEnd.observe(3, cityView)).window_actions, ["close-city"]);
+    assert.equal((await atEnd.mutate(atEnd.p, "produce", atEnd.lease,
+      {turn:4, dialog_id:"42-3", request_id:"produce"}, async () => assert.fail("past limit"))).ok, false);
+    const normal = await managed(t, answered(4), { record_mode, action_turn_limit:4 });
+    assert.deepEqual((await normal.observe(5, taxView)).window_actions, ["rates"]);
+    await normal.act("rates", 4, {dialog_id:"42-5", tax:4, science:6}, answered(4));
+    normal.control("stop");
+    assert.deepEqual((await normal.observe(6, taxView)).window_actions, []);
+    const pending = await managed(t, modal(1), {record_mode});
+    assert.deepEqual((await pending.observe(2, cityView)).window_actions, ["close-city"]);
+    assert.deepEqual((await pending.observe(3, taxView)).window_actions, ["rates"]);
+    await pending.act("rates", 4, {dialog_id:"42-3", tax:4, science:6}, answered(4));
+  });
+
+  test(record_mode + " a clear observation alone cannot save and only the original arrival may settle once", async t => {
+    const a = await managed(t, modal(1), {record_mode, turn_limit:4});
+    const settle = (request_id:string, run:()=>Promise<CliResult> = async () => assert.fail("unexpected save")) =>
+      a.mutate(a.p, "settle_checkpoint", a.lease, {request_id, turn:4}, run);
+    assert.equal((await settle("unseen")).ok, false);
+    await a.observe(2);
+    assert.equal((await settle("covered")).ok, false);
+    const read = await a.observe(3, clear);
+    assert.deepEqual(read.window_actions, []);
+    assert.equal(read.checkpoint_pending, true);
+    await a.p.call("state", {}, raw({...board, turn:4, ...clear}));
+    assert.equal(a.gate.writeStatus().last_write?.request_id, "advance");
+    assert.equal(a.control("status").recovery_required, true);
+    write(a.head, {seq:142,hash:sha("different-executions")});
+    assert.equal((await settle("damaged")).ok, false);
+    write(a.head, {seq:142,hash:sha("advance")});
+    const result = await settle("complete", async () => {
+      const latest_save = "T0004.SAV";
+      write(a.session, {...a.active, turn:4, saved_turn:4, latest_save, saved_seq:142, saved_hash:sha("advance")});
+      return {ok:true, id, instance_id, turn:4, game_pid:42, verified:true, latest_save};
+    });
+    assert.equal(result.verified, true, JSON.stringify(result));
+    assert.equal((await a.observe(4, clear)).checkpoint_pending, false);
+    assert.equal((await settle("duplicate")).ok, false);
+    assert.equal(a.control("status").status, "active");
+  });
+}
+
+test("first state verification never registers a rates operation which the scope cannot dispatch", async t => {
+  const f = fixture(t), a = f.gateway();
+  const g = a.grant("new", { record_mode:"managed" });
+  const p = a.player("new"), lease = await a.claim(p);
+  const session = {...base, saved_turn:turn, record_mode:"managed"};
+  await a.mutate(p, "start_game", lease, {request_id:"start"}, async () => {
+    createGame(f.dir);
+    write(f.session, session);
+    write(f.lock, {id, instance_id, dir:f.dir});
+    return {...session, ok:true};
+  });
+  const screen = raw(menu(1, {...taxView, turn}));
+  a.setMenu(screen);
+  assert.deepEqual((await p.call("dialog", {}, screen)).window_actions, []);
+  const register = () => a.lifecycle.controlLive({op:"register",task_id:"a", request_id:randomUUID(),
+    generation:g.generation, id, instance_id, turn, action_request_id:"rates", action:"rates",
+    parameters:{dialog_id:"42-1", tax:4, science:6}});
+  assert.equal((await register()).error, "verification_required");
+  await p.call("state", {}, raw(board));
+  assert.deepEqual((await p.call("dialog", {}, screen)).window_actions, ["rates"]);
+  assert.equal((await register()).registered, true);
+});
 
 test("managed v2 can answer each confirmed dialog while the new turn checkpoint is pending", async t => {
   const a = await managed(t);

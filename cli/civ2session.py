@@ -303,6 +303,21 @@ def cmd_checkpoint(args):
     if session.get("game_pid"):
         os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
     with turn_records.reserve(path, session) as current:
+        if getattr(args, "settle_pending", None):
+            # The gateway supplies the original arrival proof. Check it again under
+            # the execution lock. Never let a late request reload or repair a save.
+            pid, seq, digest = args.settle_pending
+            turn = args.expected_turn
+            if (not turn or not args.expected_id or not args.expected_instance or
+                    current.get("game_pid") != int(pid) or not current.get("redirected") or
+                    current.get("saved_turn") != turn - 1 or current.get("turn") != turn - 1 or
+                    current.get("progress_gap") or current.get("status") != "active"):
+                raise SessionError("wrong_game", "跨回合补存前现场已变化")
+            head, _, pending = turn_records.position(path, current, turn)
+            target = f"T{turn:04d}.SAV"
+            if (pending or head != {"seq": int(seq), "hash": digest} or int(seq) <= 0 or
+                    target in current.get("save_receipts", {}) or (path / "saves" / target).exists()):
+                raise SessionError("record_error", "跨回合补存依据不一致，保留现场")
         return dict(checkpoint(path, current, expected_turn=args.expected_turn), dir=str(path))
 
 
@@ -560,6 +575,7 @@ def build_parser():
     p.add_argument("dir")
     p.set_defaults(run=cmd_setup)
     p = sub.add_parser("checkpoint", help="存盘点：存这一回合、记一行、保存可见局面；每回合一次")
+    p.add_argument("--settle-pending", nargs=3, metavar=("PID", "SEQ", "HASH"), help=argparse.SUPPRESS)
     expect(p)
     p.set_defaults(run=cmd_checkpoint)
     p = sub.add_parser("resume", help="从目录接着玩：启动游戏，读最新的存档，核对是这一局")

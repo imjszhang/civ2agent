@@ -17,7 +17,7 @@ const actions = new Set(["activate", "move", "goto", "order", "found-city", "pro
   "respond", "rates", "revolt", "end-turn"]);
 const allowed = new Set(["server_info", "read_game", "list_games", "game_status", "claim", "release",
   "start_game", "resume_game", "recover_game", "close_game", "list_saves",
-  "state", "status", "dialog", ...actions]);
+  "state", "status", "dialog", "settle_checkpoint", ...actions]);
 
 export type { RecordMode };
 const privateFields = new Set(["guide", "rule", "request", "plan_id", "step", "decision", "record_mode"]);
@@ -122,6 +122,16 @@ export class PlayerScope {
   }
 
   verificationRequired() { return this.verification ?? null; }
+
+  matchesCity(ref: unknown, name: unknown, slot?: number) {
+    return this.refs.matchesCity(ref, name, slot);
+  }
+
+  canVerifyWith(name: string, args: CliResult) {
+    if (!this.verification) return true;
+    return this.verification === "state" && (name === "respond" || name === "close-city") &&
+      typeof args.dialog_id === "string" && !!args.dialog_id;
+  }
 
   releaseOwnedLease() {
     if (this.lease && this.deps.gate.owns(this.lease, "mcp")) {
@@ -304,9 +314,8 @@ export class PlayerScope {
     }
     if (name === "recover_game" && args.resolve_request_id !== undefined &&
         !this.requests.has(String(args.resolve_request_id))) return denied;
-    const answering = (name === "respond" || name === "close-city") && args.dialog_id;
-    if (this.verification && !(answering && this.verification === "state") &&
-        (actions.has(name) || name === "close_game"))
+    if (!this.canVerifyWith(name, args) &&
+        (actions.has(name) || name === "close_game" || name === "settle_checkpoint"))
       return { ...denied, error: "verification_required", next: this.verification };
 
     const input = actions.has(name) ? this.refs.input(name, args) : args;
@@ -349,6 +358,14 @@ export class PlayerScope {
       return board;
     }
     const out = receipt(result);
+    if (name === "settle_checkpoint" && result.ok) {
+      const latest = saveName(result.latest_save, match.turn);
+      if (result.id !== match.id || result.turn !== match.turn || result.game_pid !== match.game_pid ||
+          result.instance_id !== match.instance_id || result.verified !== true || !latest?.startsWith("T") ||
+          result.request_id !== args.request_id || result.recovery_required !== false ||
+          !this.requests.has(String(args.request_id))) return unavailable;
+      Object.assign(out, { verified: true, latest_save: latest });
+    }
     if (name === "status") Object.assign(out, pick(result, "protocol background desktop_paused dialog_open"));
     if (actions.has(name)) {
       Object.assign(out, pick(result, "x y moves_left orders lost government tax_rate science_rate lux_rate max_rate " +

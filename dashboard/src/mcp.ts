@@ -308,6 +308,9 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   };
 
   const docs = mcpTools(deps.playTools);
+  if (player) docs.push(toolDoc("settle_checkpoint",
+    "仅在原段已核实跨回合、窗口自行清除且仍待存盘时，完成该回合的一次自动存档。",
+    true, { lease: LEASE_PROP }, ["lease"]));
   const documented = new Map((player ? playerTools(docs) : docs).map(tool => [tool.name, tool]));
   const on = (name: string, handler: (args: CliResult, extra: Extra) => Promise<CliResult>) => {
     const tool = documented.get(name);
@@ -421,6 +424,13 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   });
 
   on("checkpoint", async args => mutate("checkpoint", args, lease => session(["checkpoint", ...expectedArgs(args)], CHECKPOINT_MS, lease, args.request_id)));
+
+  on("settle_checkpoint", async args => mutate("settle_checkpoint", args, lease => {
+    const auth = player && lifecycle?.dispatchAuthorization(player, "settle_checkpoint", args);
+    if (!auth?.ok) return Promise.resolve({ ok: false, error: "forbidden", dispatched: false });
+    return session(["checkpoint", ...expectedArgs(args), "--settle-pending",
+      String(auth.game_pid), String(auth.sequence), String(auth.head)], CHECKPOINT_MS, lease, args.request_id);
+  }));
 
   on("close_game", async args => mutate("close_game", args, lease => session(
     [...closeArgs(args.status === "ended" ? "ended" : "paused", args.keep_running === true), ...expectedArgs(args)], SESSION_MS, lease, args.request_id,

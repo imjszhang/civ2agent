@@ -64,6 +64,29 @@ class TurnRecords(unittest.TestCase):
         self.board = fixture.recording_board(before["turn"] + 1)
         return receipts.receipt("end-turn", {"ok":True}, before, self.board, "applied", True)
 
+    def test_settle_cleared_window_requires_exact_head_and_never_replays_advance(self):
+        def arrived():
+            before = self.board
+            self.board = dict(fixture.recording_board(2), dialog=fixture.dialog("科技进展"), dialog_id="4242-1")
+            return receipts.receipt("end-turn", {"ok": True}, before, self.board, "applied", True)
+        result = self.act("arrived", arrived)
+        self.assertEqual(result["checkpoint"]["error"], "modal_open")
+        self.board = fixture.recording_board(2)
+        frozen = self.rows()
+        digest = frozen[-1]["hash"]
+        args = self.host.expected("checkpoint") + ["--expected-turn", "2", "--settle-pending"]
+        with self.game():
+            for values in [["111", "2", digest], ["4242", "4", digest], ["4242", "3", "b"*64]]:
+                self.assertFalse(fixture.run(args + values)[1]["ok"])
+                self.assertFalse((self.path / "saves/T0002.SAV").exists())
+            exact = args + ["4242", "3", digest]
+            code, out = fixture.run(exact)
+            self.assertEqual(code, 0, out)
+            self.assertEqual((out["turn"], out["verified"], out["latest_save"]), (2, True, "T0002.SAV"))
+            self.assertFalse(fixture.run(exact)[1]["ok"])
+        self.assertEqual(frozen, self.rows())
+        self.assertEqual(len(list((self.path / "saves").glob("T*.SAV"))), 2)
+
     def pause(self):
         with self.game(), patch.object(fixture.session, "game_running", side_effect=[True] + [False] * 12), \
                 patch.object(fixture.session, "after_start"), patch.object(fixture.session, "quit_game",

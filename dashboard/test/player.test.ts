@@ -69,6 +69,8 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
     assert.equal(info.player_view, 1);
     assert.deepEqual((await player.client.listTools()).tools.map(item => item.name).sort(), info.tools.sort());
     const all = (await owner.call("server_info")).tools;
+    assert.ok(info.tools.includes("settle_checkpoint"));
+    assert.ok(!all.includes("settle_checkpoint"));
     for (const name of ["lifecycle_control", "import_save", "pack_game", "events", "recover_exited", "checkpoint"]) {
       assert.ok(all.includes(name));
       assert.ok(!info.tools.includes(name));
@@ -506,13 +508,15 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
   }
 });
 
-test("MCP registration rechecks the actual game pipe and keeps the original turn receipt", async t => {
+for (const cleared of [false, true])
+test("MCP registration rechecks the pipe and keeps the original receipt: " + (cleared ? "cleared" : "new page"), async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "civ-window-"));
   const session = { ...base, record_mode: "managed", saved_turn: 3, latest_save: "T0003.SAV" };
   const current = { ok: true, in_game: true, game_pid: base.game_pid, turn: 4, dialog_id: "555-3",
     dialog: { title: "technology", buttons: ["确定"] }, city_window: null, tax_window: null,
     lease: { client: "segment" } };
-  const dll = await fakePipe(req => req.op === "menu" ? current : { ok: req.op === "lease" });
+  const latest = cleared ? { ...current, dialog: null, dialog_id: null } : current;
+  const dll = await fakePipe(req => req.op === "menu" ? latest : { ok: req.op === "lease" });
   const options = { ...opts(dir), pipe: dll.name, skipLeaseSync: false };
   const observed = path.join(dir, "observed.json");
   await writeFile(options.ctl, `
@@ -541,6 +545,12 @@ test("MCP registration rechecks the actual game pipe and keeps the original turn
       out({game_pid,turn_before:3,turn_after:4,turn_advanced:true,action_applied:true,effect:"applied",
         dispatched:true,acknowledgement:false,requires_response:true,dialog_id:"555-1",record_seq:142,
         checkpoint:{ok:false,pending:true,verified:false,turn:4,error:"modal_open"}});
+    } else if(args[0] === "checkpoint") {
+      if (args.slice(-4).join(" ") !== ["--settle-pending","555","142","1".repeat(64)].join(" "))
+        throw Error("wrong checkpoint proof");
+      write(path.join(dir,"session.json"),{...session,turn:4,saved_turn:4,saved_seq:142,
+        saved_hash:"1".repeat(64),latest_save:"T0004.SAV"});
+      out({game_pid,turn:4,verified:true,id,instance_id,latest_save:"T0004.SAV"});
     } else if(args.includes("respond")) {
       if(JSON.parse(args.at(-1)).dialog_id !== "555-3") throw Error("wrong window sent");
       write(head,{seq:144,hash:"2".repeat(64)});
@@ -570,7 +580,10 @@ test("MCP registration rechecks the actual game pipe and keeps the original turn
       control("register", { ...binding, turn: 4, action: "respond", action_request_id,
         parameters: { dialog_id, text: "确定" } });
     await writeFile(observed, JSON.stringify({ ...current, dialog_id: "555-2" }));
-    const stale = await register("old", (await player.call("dialog")).dialog_id);
+    const firstRead = await player.call("dialog");
+    assert.deepEqual(firstRead.window_actions, ["respond"]);
+    assert.equal(firstRead.checkpoint_pending, true);
+    const stale = await register("old", firstRead.dialog_id);
     assert.equal(stale.error, "stale_dialog", JSON.stringify(stale));
     assert.equal(stale.registered, false);
     assert.equal(stale.dispatched, false);
@@ -578,13 +591,26 @@ test("MCP registration rechecks the actual game pipe and keeps the original turn
     assert.equal(stale.grant_request_id, grant.grant_request_id);
     assert.equal(stale.game_pid, base.game_pid);
     assert.equal(stale.held_by_task, true);
-    await writeFile(observed, JSON.stringify(current));
+    await writeFile(observed, JSON.stringify(latest));
     const dialog = await player.call("dialog");
-    assert.equal((await register("new", dialog.dialog_id)).registered, true);
-    assert.equal(dll.seen.filter(req => req.op === "menu").length, 2);
-    const result = await player.call("respond", { id, instance_id, turn: 4, request_id: "new",
-      dialog_id: dialog.dialog_id, lease, text: "确定" });
-    assert.equal(result.checkpoint.verified, true);
+    assert.equal(dialog.checkpoint_pending, true);
+    if (cleared) {
+      assert.deepEqual(dialog.window_actions, []);
+      const args = { id, instance_id, turn: 4, request_id: "save-once", lease };
+      const result = await player.call("settle_checkpoint", args);
+      assert.equal(result.verified, true, JSON.stringify(result));
+      assert.equal(result.latest_save, "T0004.SAV");
+      assert.equal(result.game_pid, session.game_pid);
+      assert.equal(result.request_id, args.request_id);
+      assert.equal((await player.call("dialog")).checkpoint_pending, false);
+      assert.equal((await player.call("settle_checkpoint", {...args, request_id:"replay"})).ok, false);
+    } else {
+      assert.equal((await register("new", dialog.dialog_id)).registered, true);
+      assert.equal(dll.seen.filter(req => req.op === "menu").length, 2);
+      const result = await player.call("respond", { id, instance_id, turn: 4, request_id: "new",
+        dialog_id: dialog.dialog_id, lease, text: "确定" });
+      assert.equal(result.checkpoint.verified, true);
+    }
     assert.equal((await control("status")).status, "active");
     assert.equal((await player.call("read_game", { request_id: "advance" })).requested_write.dialog_id, "555-1");
   } finally {

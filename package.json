@@ -1,6 +1,6 @@
 {
   "name": "civ2agent-client",
-  "version": "2.8.0",
+  "version": "2.9.1",
   "description": "Civ2 v2 player transport, lifecycle and POSIX archive client",
   "private": true,
   "type": "module",

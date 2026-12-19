@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
-const writes = new Set([...actions,'start_game','resume_game','close_game']);
+const writes = new Set([...actions,'settle_checkpoint','start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
 
 // Preserve only fields needed to prove that this exact grant was revoked.
@@ -167,6 +167,11 @@ function summary(name, value) {
     const v = value[field];
     if (v === null || typeof v === 'boolean' || Number.isSafeInteger(v)) row[field] = v;
   }
+  if (name==='dialog' && typeof value.checkpoint_pending==='boolean') {
+    row.checkpoint_pending=value.checkpoint_pending;
+    if (Array.isArray(value.window_actions))
+      row.window_actions=value.window_actions.filter(a=>['respond','close-city','produce','rates'].includes(a));
+  }
   if (name === 'read_game') row.held = value.holder !== null || value.source !== null;
   if (name === 'server_info' && value.access === 'player') row.access = 'player';
   if (name === 'close_game') row.files_verified = value.files?.verified === true;
@@ -195,6 +200,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const registrations = new Set();
   let pending, fence;
   let arriving, observedWindow, observedAction, confirmedWindow, discardedWindow, cityLock;
+  let following, clearState, settleRequest, canSettle, needsSave;
+  const currentTurn=()=>arriving??turn;
   let windowKey, freshBoard, owned;
   const mayCloseCity = () => fence?.windowKey && !fence.attempted &&
     fence.windowKey === windowKey && owned;
@@ -216,12 +223,15 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   // The old window may expire before registration. Never synthesize a game
   // action or attach its ID to an unrelated, subsequently observed window.
   function refusedWindow({action_request_id:key,action,id:gid,instance_id:game,turn:expected,parameters}) {
-    if (task.recordMode!=='managed' || segment.protect || !ready() || fence || released || closed ||
+    if (task.recordMode!=='managed' || segment.protect || !(ready() || (mode==='new' && bound && lease && player)) ||
+        fence || released || closed ||
         pending || inflight || !key || registrations.has(key) || gid!==id || game!==instance ||
-        expected!==turn+1 || expected>limit || arriving!==expected || !confirmedWindow ||
-        parameters.dialog_id!==observedWindow || action!==observedAction) return false;
+        expected!==currentTurn() || expected>limit || !confirmedWindow || !observedWindow ||
+        parameters.dialog_id!==observedWindow ||
+        !(action===observedAction || (action==='produce' && observedAction==='close-city' && !arriving))) return false;
     registrations.add(key);
     discardedWindow={id:observedWindow,key};
+    following=undefined;
     confirmedWindow=false;
     return true;
   }
@@ -271,6 +281,17 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (writes.has(name)) {
       if (phase==='started') {
         if (discardedWindow) fail('unverified_window_change');
+        if (name==='settle_checkpoint') {
+          if (segment.protect || fence || !ready() || pending || !canSettle || arriving!==turn+1 ||
+              !/^[a-f0-9-]{36}$/.test(value?.request_id) || registrations.has(value.request_id))
+            return fail('unsafe_checkpoint');
+          row.request_id=settleRequest=value.request_id;
+          registrations.add(settleRequest);
+        }
+        if (arriving && name!=='settle_checkpoint' && !['respond','close-city','rates'].includes(name))
+          return fail('unsettled_checkpoint');
+        if (name!=='settle_checkpoint') following=undefined;
+        canSettle=clearState=needsSave=false;
         confirmedWindow=false;
         observedWindow=undefined;
         windowKey = undefined;
@@ -327,25 +348,42 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       // that lock is still a valid target for respond.
       const city=value.city_window;
       cityLock=Boolean(!value.dialog && city && !(typeof city.name==='string' && city.name.trim()));
+      // The normal player may close a bound modeless city after a
+      // production prompt. This is not an interruption cleanup permit.
+      const modeless=city?.modal===false && Number.isSafeInteger(city.city) && city.city>0 &&
+        value.dialog===null && value.tax_window===null &&
+        Array.isArray(value.window_actions) && value.window_actions.includes('close-city');
       observedAction=value.dialog ? 'respond' :
-        city && !cityLock && city.modal===true && !value.tax_window ? 'close-city' :
+        city && !cityLock && (city.modal===true || modeless) && !value.tax_window ? 'close-city' :
         !city && value.tax_window ? 'rates' : undefined;
-      observedWindow=arriving && row.turn===arriving && row.game_pid===pid && row.ok && row.in_game &&
-        !value.unidentified_modal && !value.desktop_paused && observedAction &&
-        typeof value.dialog_id==='string' ? value.dialog_id : undefined;
+      clearState=canSettle=false;
+      const local=row.turn===currentTurn() && row.game_pid===pid && row.ok && row.in_game &&
+        !value.unidentified_modal && !value.desktop_paused;
+      observedWindow=local && observedAction && typeof value.dialog_id==='string' && value.dialog_id
+        ? value.dialog_id : local && visibleWindow(value)===null ? '' : undefined;
+      needsSave=local && value.checkpoint_pending===true && arriving===row.turn;
       windowKey = row.turn===turn && row.game_pid===pid ? visibleWindow(value) : undefined;
       freshBoard = owned = false;
       if (fence && windowKey!==(fence.applied ? null : fence.windowKey)) fail('shutdown_window_changed');
     }
+    if (name==='state') {
+      clearState=Boolean(observedWindow==='' && row.ok && row.game_pid===pid && row.turn===currentTurn() &&
+        row.in_game && row.player_view===1 && visibleWindow(value)===null &&
+        Array.isArray(value.tiles) && Array.isArray(value.units) && Array.isArray(value.cities) && value.civ);
+      canSettle=confirmedWindow=false;
+    }
     if (name==='read_game' && !closed && !released) {
-      confirmedWindow=Boolean(observedWindow && row.ok && row.busy===false && row.recovery_required===false &&
+      confirmedWindow=Boolean((observedWindow || clearState) && row.ok && row.busy===false && row.recovery_required===false &&
         value.pending_dialog===false && row.connected===true && row.inGame===true && !value.desktop_paused &&
         value.holder===runId && value.source==='mcp' && row.id===id && row.instance_id===instance &&
-        (row.turn==null || row.turn===arriving));
-      if (discardedWindow && confirmedWindow && observedWindow!==discardedWindow.id &&
-          !row.stopping && !value.rotating) {
-        row.reobserved_action_request_id=discardedWindow.key;
+        (row.turn==null || row.turn===currentTurn()));
+      canSettle=confirmedWindow && clearState && needsSave && !row.stopping && !value.rotating;
+      const prior=discardedWindow??following;
+      if (prior && confirmedWindow && !row.stopping && !value.rotating && observedWindow!==prior.id &&
+          observedWindow!==prior.last) {
+        row.reobserved_action_request_id=prior.key;
         row.reobserved_dialog_sha256=digest(observedWindow);
+        following={...prior,last:observedWindow};
         discardedWindow=undefined;
       }
       owned = row.ok && row.busy===false && row.recovery_required===false && !value.pending_dialog &&
@@ -423,7 +461,14 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (row.record_seq < sequence) fail('execution_regression');
       sequence = Math.max(sequence,row.record_seq);
     }
-    const cp = value.checkpoint;
+    if (name==='settle_checkpoint') {
+      if (!row.ok || !row.verified || row.request_id!==settleRequest || !settleRequest ||
+          row.id!==id || row.instance_id!==instance || row.game_pid!==pid ||
+          row.turn!==arriving || row.recovery_required || 'record_seq' in value)
+        return fail('unverified_checkpoint');
+      settleRequest=arriving=undefined;
+    }
+    const cp = name==='settle_checkpoint' ? value : value.checkpoint;
     if (actions.has(name)) {
       const advanced=row.turn_before===turn && row.turn_advanced===true;
       const follow=arriving===turn+1 && row.turn_before===arriving && row.turn_advanced===false;
@@ -435,7 +480,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         cp.error==='modal_open' ? turn+1 : undefined;
     }
     let phaseToSync;
-    if (cp?.verified === true && (actions.has(name) || ['start_game','recover_game'].includes(name))) {
+    if (cp?.verified === true && (actions.has(name) || ['start_game','recover_game','settle_checkpoint'].includes(name))) {
       if (!cp.ok || cp.id !== id || cp.instance_id !== instance || cp.turn !== turn+1 ||
           cp.turn > limit || cp.latest_save !== 'T'+String(cp.turn).padStart(4,'0')+'.SAV') fail('invalid_checkpoint');
       else {
@@ -496,7 +541,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (discardedWindow) fail('unverified_window_change');
     if (inflight) fail('missing_completion');
     if (pending) fail('unmatched_registration');
-    if (!ready() || !baseline || !board) fail('incomplete_evidence');
+    if (arriving || settleRequest || !ready() || !baseline || !board) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
     if (!fence && segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');

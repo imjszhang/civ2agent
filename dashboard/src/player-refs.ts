@@ -2,7 +2,7 @@
  * observation of that owned object. Never derive it from a global slot/serial. */
 type Row = Record<string,unknown>;
 type Kind = "unit" | "city";
-type Entry = { slot:number; serial:number; ref:number };
+type Entry = { slot:number; serial:number; ref:number; name?:string };
 const isRow = (x: unknown): x is Row => !!x && typeof x==="object" && !Array.isArray(x);
 export class PlayerRefs {
   private next: number;
@@ -18,6 +18,11 @@ export class PlayerRefs {
     this.instance = instance;
   }
   private entries = {unit:new Map<number,Entry>(), city:new Map<number,Entry>()};
+  matchesCity(ref: unknown, name: unknown, slot?: number) {
+    return !!this.instance && typeof name === "string" && !!name.trim() &&
+      [...this.entries.city.values()].some(e => e.ref === ref && e.name === name &&
+        (slot === undefined || slot === e.slot));
+  }
   input(_name:string, args:Row): Row | null {
     const result={...args};
     for (const kind of ["unit","city"] as const) {
@@ -38,7 +43,8 @@ export class PlayerRefs {
       if (slot<0 || serial<=0 || fresh.has(slot)) throw new Error("无效对象引用");
       const previous=this.entries[kind].get(slot);
       if (this.next >= this.limit) throw Error("引用空间耗尽");
-      fresh.set(slot,previous?.serial===serial ? previous : {slot,serial,ref:this.next++});
+      const ref = previous?.serial === serial ? previous.ref : this.next++;
+      fresh.set(slot, {slot, serial, ref, ...(kind === "city" && typeof item.name === "string" && {name:item.name})});
     }
     this.entries[kind]=fresh;
   }

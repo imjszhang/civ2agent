@@ -7,30 +7,48 @@ import type { Match, PlayerMemory } from "./player.js";
 
 export type CheckpointDialog = {
   arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
-  observed?: { id: string; action: string };
+  observed?: WindowTarget;
 };
 
+export type WindowTarget = { id: string; action: string; city?: number; name?: string; modal?: boolean };
 const object = (v: unknown): v is CliResult => !!v && typeof v === "object" && !Array.isArray(v);
+
+function bound(menu: CliResult, match: Match, gate?: Gate) {
+  return menu.ok === true && menu.in_game === true && menu.game_pid === match.game_pid &&
+    menu.turn === match.turn && !menu.desktop_paused && !menu.unidentified_modal &&
+    (menu.instance_id === undefined || menu.instance_id === match.instance_id) &&
+    (!gate || (object(menu.lease) && typeof menu.lease.client === "string" &&
+      menu.lease.client === gate.holderName()));
+}
+
+/** Missing fields, a city lock and a closing system dialog are not a clear board. */
+export function clearMenu(menu: CliResult, match: Match, gate?: Gate) {
+  return bound(menu, match, gate) && menu.dialog_id === null && menu.dialog === null &&
+    menu.city_window === null && menu.tax_window === null && !menu.dialog_open;
+}
 
 /** The DLL increments this process-local generation for the entire window
  * stack. A city underneath an advisor is not the target of the response. */
-export function dialogTarget(menu: CliResult, match: Match, pending: CheckpointDialog, gate?: Gate) {
-  if (menu.ok !== true || menu.in_game !== true || menu.game_pid !== match.game_pid ||
-      menu.turn !== match.turn || menu.desktop_paused || menu.unidentified_modal ||
-      (menu.instance_id !== undefined && menu.instance_id !== match.instance_id)) return;
-  if (gate && (!object(menu.lease) || typeof menu.lease.client !== "string" ||
-      menu.lease.client !== gate.holderName())) return;
+export function dialogTarget(menu: CliResult, match: Match, pending: {latestWindow: number},
+    gate?: Gate): WindowTarget | undefined {
+  if (!bound(menu, match, gate)) return;
   const { dialog_id: id, dialog, city_window: city, tax_window: tax } = menu;
   if (typeof id !== "string" || !validWindow(id, match) || windowGeneration(id) < pending.latestWindow) return;
+  let target: WindowTarget;
+  if (object(dialog)) target = { id, action: "respond" };
+  else if (dialog !== null) return;
+  // modal describes the DLL lock. A production confirmation may leave an
+  // unlocked, visible city open. Only a locked, newly founded city can be
+  // closed before the player has observed its opaque reference.
+  else if (object(city) && typeof city.modal === "boolean" && typeof city.name === "string" && city.name.trim() &&
+      tax === null && (gate ? Number.isSafeInteger(city.city) && Number(city.city) >= 0 :
+        city.modal || (Number.isSafeInteger(city.city) && Number(city.city) > 0)))
+    target = { id, action: "close-city", name: city.name, modal: city.modal,
+      ...(typeof city.city === "number" && {city: city.city}) };
+  else if (object(tax) && city === null) target = { id, action: "rates" };
+  else return;
   pending.latestWindow = windowGeneration(id);
-  if (object(dialog)) return { id, action: "respond" };
-  if (dialog !== null) return;
-  // During a transition the lock alone can be present with null city/name.
-  // A player's opaque city reference can be null, but the raw DLL slot cannot.
-  if (object(city) && city.modal === true && typeof city.name === "string" && city.name.trim() &&
-      tax === null && (!gate || (Number.isSafeInteger(city.city) && Number(city.city) >= 0)))
-    return { id, action: "close-city" };
-  if (object(tax) && city === null) return { id, action: "rates" };
+  return target;
 }
 
 function validWindow(id: string, match: Match) {

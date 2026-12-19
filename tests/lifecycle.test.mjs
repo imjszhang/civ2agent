@@ -645,7 +645,7 @@ test('a lost managed registration reply cannot be accepted as a resumable handof
   assert.equal(calls.filter(c=>c==='register').length,1);
 });
 
-function staleWindow(t,{override={},applied=true,observe=true,intermediate=false}={}){
+function staleWindow(t,{override={},applied=true,observe=true,intermediate=false,same=false,clear=false,modeless}={}){
   const {config,calls}=simulated(t);
   const control=config.control;
   let receipt;
@@ -654,16 +654,18 @@ function staleWindow(t,{override={},applied=true,observe=true,intermediate=false
       const ack=await control(args);
       if(args.op!=='register' || args.parameters.dialog_id!=='B')return ack;
       return {...ack,ok:false,error:'stale_dialog',admitted:false,registered:false,
-        dispatched:false,status:'recovery_required',recovery_required:true,...override};
+        dispatched:false,status:same?'active':'recovery_required',recovery_required:!same,...override};
     },
     async interrupt({input,emit,r,state,identity,rid}){
-      const advance=rid();
-      await input.register({...identity(),action:'end-turn',parameters:{},action_request_id:advance});
-      r.turn++;
-      await emit('end-turn',{request_id:advance,turn_before:1,turn_after:2,turn_advanced:true,
-        dispatched:true,action_applied:applied,requires_response:true,record_seq:++r.seq,
-        game_pid:r.game_pid,recovery_required:false,effect:'applied',
-        checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
+      if(!same){
+        const advance=rid();
+        await input.register({...identity(),action:'end-turn',parameters:{},action_request_id:advance});
+        r.turn++;
+        await emit('end-turn',{request_id:advance,turn_before:1,turn_after:2,turn_advanced:true,
+          dispatched:true,action_applied:applied,requires_response:true,record_seq:++r.seq,
+          game_pid:r.game_pid,recovery_required:false,effect:'applied',
+          checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
+      }
       const dialog=async (dialog_id,placeholder=false)=>{
         await emit('dialog',{...identity(),dialog_id,in_game:true,dialog:placeholder?null:{title:'private dialog'},
           city_window:{name:null,city:null,modal:true},tax_window:null});
@@ -681,14 +683,42 @@ function staleWindow(t,{override={},applied=true,observe=true,intermediate=false
           game_pid:r.game_pid,recovery_required:false,effect:'partial',
           checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
       }
-      await dialog('B');
-      receipt=await register('B',rid());
+      if(modeless){
+        await emit('dialog',{...identity(),in_game:true,dialog_id:'B',dialog:null,tax_window:null,
+          city_window:{name:'上海',city:17,modal:false},window_actions:['close-city'],...modeless});
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+        receipt=await input.register({...identity(),action:'close-city',parameters:{dialog_id:'B'},action_request_id:rid()});
+      }else{
+        await dialog('B');
+        receipt=await register('B',rid());
+      }
       if(intermediate || observe==='lock')await dialog('placeholder',true);
       if(observe==='lock')await input.register({...identity(),action:'close-city',
         parameters:{dialog_id:'placeholder'},action_request_id:rid()});
+      if(clear){
+        await emit('dialog',{...identity(),dialog_id:null,in_game:true,dialog:null,city_window:null,
+          tax_window:null,checkpoint_pending:clear!=='unbound',window_actions:[]});
+        await state();
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+        const request_id=randomUUID();
+        r.latest_save='T0002.SAV';
+        await input.onTool('settle_checkpoint','started',{request_id});
+        await input.onTool('settle_checkpoint','completed',{...identity(),request_id,ok:true,
+          verified:clear!=='unverified',latest_save:r.latest_save});
+        await state();
+        return;
+      }
       if(observe)await dialog('C');
       const response=rid();
       await register('C',response);
+      if(same){
+        await emit('respond',{request_id:response,turn_before:1,turn_after:1,turn_advanced:false,
+          dispatched:true,action_applied:true,requires_response:false,record_seq:++r.seq});
+        await state();
+        return;
+      }
       r.latest_save='T0002.SAV';
       await emit('respond',{request_id:response,turn_before:2,turn_after:2,turn_advanced:false,
         dispatched:true,action_applied:true,requires_response:false,record_seq:++r.seq,
@@ -697,6 +727,44 @@ function staleWindow(t,{override={},applied=true,observe=true,intermediate=false
     }});
   return {config,calls,receipt:()=>receipt,path:join(config.dir,'A','registration-refusals.jsonl')};
 }
+
+test('only an authorized, named, bound modeless city can prove a stale close',async t=>{
+  for(const modeless of [{},{window_actions:[]},{city_window:{name:'上海',city:null,modal:false}},
+      {city_window:{name:'',city:17,modal:false}},{tax_window:{max_rate:7}},{dialog:{title:'advisor'}}]){
+    const {config,path}=staleWindow(t,{same:true,modeless});
+    const done=await runTask(config);
+    const valid=!Object.keys(modeless).length;
+    assert.equal(done.status,valid?'paused':'recovery_required',done.reason);
+    assert.equal(existsSync(path),valid);
+  }
+});
+
+test('same turn refusal retires the old window without claiming a checkpoint',async t=>{
+  const {config,receipt}=staleWindow(t,{same:true});
+  const done=await runTask(config);
+  assert.equal(done.status,'paused',done.reason);
+  assert.equal(receipt().registered,false);
+  assert.equal(done.sequence,2);
+});
+
+test('only a pending, cleared, verified checkpoint can advance the saved turn',async t=>{
+  for(const clear of [true,'unbound','unverified']){
+    const {config}=staleWindow(t,{clear});
+    const done=await runTask(config);
+    if(clear!==true){
+      assert.equal(done.status,'recovery_required',done.reason);
+      continue;
+    }
+    assert.equal(done.status,'paused',done.reason);
+    assert.equal(done.sequence,1);
+    const rows=readFileSync(join(config.dir,'A','events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.find(r=>r.reobserved_action_request_id).reobserved_dialog_sha256,digest(''));
+    const saves=rows.filter(r=>r.name==='settle_checkpoint');
+    assert.deepEqual(saves.map(r=>r.phase),['started','completed']);
+    assert.equal(saves[0].request_id,saves[1].request_id);
+    assert.equal(saves[1].saved_turn,2);
+  }
+});
 
 test('a bound stale refusal before registration consumes no action and requires a fresh observation',async t=>{
   const {config,calls,receipt,path}=staleWindow(t,{intermediate:true});

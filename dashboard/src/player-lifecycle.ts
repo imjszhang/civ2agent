@@ -5,7 +5,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
-import { checkpointDialog, dialogTarget, type CheckpointDialog } from "./checkpoint-dialog.js";
+import { checkpointDialog, clearMenu, dialogTarget, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
@@ -34,7 +34,10 @@ type Grant = {
   turn_limit?: number; action_turn_limit?: number;
   claimedVia?: () => boolean;
   lastSwitch?: { request: SwitchRequest; epoch: string };
-  checkpoint?: CheckpointDialog & { via?: () => boolean };
+  checkpoint?: CheckpointDialog & { via?: () => boolean; hash: string };
+  observation?: { epoch: string; turn: number; target?: WindowTarget; clear: boolean; via?: () => boolean };
+  cursor?: { instance: string; latestWindow: number };
+  unchanged?: Set<string>;
 };
 
 const denied = (error: string): CliResult => ({ ok: false, error, admitted: false, dispatched: false });
@@ -49,7 +52,7 @@ const save = (v: unknown, turn: number) => typeof v === "string" &&
   /^(?:T\d{4}|P\d{4}(?:-[a-f0-9]{8})?)\.SAV$/.test(v) && Number(v.slice(1,5)) === turn;
 const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
   "respond", "rates", "revolt", "end-turn"]);
-const writes = new Set([...actions, "start_game", "resume_game", "close_game"]);
+const writes = new Set([...actions, "start_game", "resume_game", "close_game", "settle_checkpoint"]);
 
 export class PlayerLifecycle {
   private readonly file: string;
@@ -257,24 +260,81 @@ export class PlayerLifecycle {
    * synchronously after the read. No client-supplied sample is accepted. */
   async controlLive(args: CliResult): Promise<CliResult> {
     const g = this.current;
-    if (args.op !== "register" || !g?.checkpoint?.observed || !this.deps.readMenu ||
+    const observation = g?.observation;
+    if (args.op !== "register" || !g || !observation?.target || !this.deps.readMenu ||
         args.id !== g.task.memory.match?.id || args.instance_id !== g.task.memory.match?.instance_id ||
-        args.turn !== g.checkpoint.turn || args.action !== g.checkpoint.observed.action ||
+        args.turn !== observation.turn || !this.observedAction(g, String(args.action), args.parameters as CliResult) ||
         args.task_id !== g.task.task_id || args.generation !== g.task.generation ||
-        this.busy || this.exclusive || !this.checkpointLive(g, g.checkpoint)) return this.control(args);
+        this.busy || this.exclusive || !this.observationLive(g)) return this.control(args);
     let menu: CliResult;
     this.busy++;
     this.exclusive = true;
     try { menu = await this.deps.readMenu(); }
     catch { return denied("recovery_required"); }
     finally { this.busy--; this.exclusive = false; }
-    if (this.current !== g) return denied("wrong_generation");
+    if (this.current !== g || observation !== g.observation) return denied("wrong_generation");
     return this.applyControl(args, menu);
   }
 
   private checkpointLive(g: Grant, p: NonNullable<Grant["checkpoint"]>) {
     return !this.broken && !g.stopping && this.now() < g.expires && g.scope.ownsLease() &&
       g.claimedVia === p.via && (!p.via || p.via()) && this.deps.gate.receiptLive(p.epoch, p.request);
+  }
+
+  private observationLive(g: Grant) {
+    const o = g.observation;
+    return !!o && this.current === g && o.turn === g.task.memory.match?.turn &&
+      g.scope.ownsLease() && !this.deps.gate.desktopPaused && this.now() < g.expires &&
+      o.via === g.claimedVia && (!o.via || o.via()) && o.epoch === this.deps.gate.epoch() &&
+      (!g.checkpoint || this.checkpointLive(g, g.checkpoint));
+  }
+
+  /** A player-provided city is opaque. The DLL check binds the raw city by the
+   * same window generation. Never pass a raw slot to the player. */
+  private observedAction(g: Grant, name: string, args: CliResult) {
+    const target = g.observation?.target;
+    // The unlocked city is ordinary play, never a shutdown/recovery exception.
+    if (target?.modal === false && (g.stopping || g.protect || g.scope.verificationRequired() ||
+        this.deps.gate.writeStatus().recovery_required || !g.scope.matchesCity(target.city, target.name))) return false;
+    return !!target && target.id === args?.dialog_id && (name === target.action ||
+      (!g.checkpoint && target.action === "close-city" && name === "produce" &&
+        positive(target.city) && args.city === target.city));
+  }
+
+  /** An unsaved turn is the only exception to the normal active-game check.
+   * Require the original dispatch, lease, grant and exact execution prefix. */
+  private checkpointError(g: Grant) {
+    const { task, checkpoint: p } = g;
+    const match = task.memory.match;
+    const gate = this.deps.gate;
+    const last = gate.writeStatus().last_write;
+    if (!match || !p || p.turn !== match.turn || !last?.dialog_id || last.request_id !== p.request ||
+        last.turn_after !== match.turn || last.id !== match.id || last.instance_id !== match.instance_id ||
+        !this.checkpointLive(g, p) || !gate.durableReceipt(p.request) ||
+        (p.arrival !== p.request && !gate.durableReceipt(p.arrival))) return "recovery_required";
+    const dir = path.join(this.deps.gamesDir, match.id);
+    const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
+    const head = read(path.join(dir, "executions", "head.json"));
+    if (lock.id !== match.id || lock.instance_id !== match.instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
+        s.id !== match.id || s.instance_id !== match.instance_id || s.game_pid !== match.game_pid ||
+        s.created !== task.created || s.title !== match.title || !matchesFormat(dir, s, task.record_mode) ||
+        s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1 ||
+        s.saved_turn !== s.turn || !save(s.latest_save, s.turn) || head.seq !== p.sequence || head.hash !== p.hash)
+      return "wrong_game";
+  }
+
+  private windowActions(g: Grant) {
+    const target = g.observation?.target;
+    const match = g.task.memory.match;
+    if (!target || !match || !this.observationLive(g) ||
+        (g.checkpoint ? !!this.checkpointError(g) : this.status(g.task.task_id, g.task).status !== "active")) return [];
+    const args = { dialog_id: target.id, city: target.city };
+    const journal = this.deps.gate.writeStatus();
+    if (journal.journal_error || journal.unresolved.some(w => w.id !== match.id ||
+        w.instance_id !== match.instance_id || !w.requires_response || (w.dialog_id && w.dialog_id !== target.id))) return [];
+    return [target.action, "produce"].filter(name => this.observedAction(g, name, args) &&
+      g.scope.canVerifyWith(name, args) && !this.blocked(g, name, args) &&
+      (!journal.recovery_required || name !== "produce"));
   }
 
   control(args: CliResult): CliResult { return this.applyControl(args); }
@@ -381,7 +441,7 @@ export class PlayerLifecycle {
     const refused = this.blocked(g, action, payload);
     if (refused) return refused;
     const answer = ["respond", "close-city", "rates"].includes(action) && !!payload.dialog_id;
-    if (status.verification_required && !(answer && status.verification_required === "state"))
+    if (!g.scope.canVerifyWith(action, payload))
       return denied("verification_required");
     const gate = this.deps.gate;
     const journal = gate.writeStatus(request);
@@ -395,31 +455,31 @@ export class PlayerLifecycle {
     if (registrations.some(r => r.generation === task.generation && !r.consumed && r.lease_revision === lease_revision))
       return denied("registration_pending");
     const action_digest = fingerprint("mcp", action, payload);
-    if (status.status !== "active" || g.checkpoint) {
-      const p = g.checkpoint;
-      const last = journal.last_write;
-      if (status.status !== "recovery_required" || !answer || !p || p.turn !== turn ||
-          !p.observed || p.observed.id !== payload.dialog_id || p.observed.action !== action ||
-          !last?.dialog_id || last.request_id !== p.request || last.turn_after !== turn ||
-          last.id !== id || last.instance_id !== instance_id || !this.checkpointLive(g, p) ||
-          !menu || !gate.durableReceipt(p.request) || (p.arrival !== p.request && !gate.durableReceipt(p.arrival)))
+    if (g.unchanged?.has(action_digest)) return denied("duplicate_action");
+    if (g.checkpoint) {
+      if (status.status !== "recovery_required" || !answer) return denied("recovery_required");
+      const error = this.checkpointError(g);
+      if (error) return denied(error);
+    } else if (status.status !== "active") return denied("recovery_required");
+    const observed = g.observation?.target;
+    if (payload.dialog_id || g.observation?.clear === false || action === "respond" || action === "close-city") {
+      if (!menu || !observed || !this.observationLive(g) || !this.observedAction(g, action, payload))
         return denied("recovery_required");
-      const dir = path.join(this.deps.gamesDir, match.id);
-      const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
-      const head = read(path.join(dir, "executions", "head.json"));
-      if (lock.id !== id || lock.instance_id !== instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
-          s.id !== id || s.instance_id !== instance_id || s.game_pid !== match.game_pid ||
-          s.created !== task.created || s.title !== match.title || !matchesFormat(dir, s, task.record_mode) ||
-          s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1 ||
-          s.saved_turn !== s.turn || !save(s.latest_save, s.turn) || head.seq !== p.sequence || !sha.test(head.hash))
-        return denied("wrong_game");
-      const target = dialogTarget(menu, match, p, gate);
-      if (!target) return denied("recovery_required");
-      if (target.id !== p.observed.id) {
-        delete p.observed;
+      const cursor = g.checkpoint ?? g.cursor!;
+      const target = dialogTarget(menu, match, cursor, gate);
+      if (target?.id !== observed.id) {
+        // A malformed, older, ambiguous or unowned sample cannot retire an
+        // intent. In particular, an unresolved write cannot be replanned.
+        if (journal.recovery_required || g.stopping || (!target && !clearMenu(menu, match, gate)))
+          return denied("recovery_required");
+        if (!target) cursor.latestWindow++;
+        delete g.observation;
+        if (g.checkpoint) delete g.checkpoint.observed;
         return { ...denied("stale_dialog"), registered: false, action_request_id: request, action_digest };
       }
-      if (target.action !== action) return denied("recovery_required");
+      if (target.action !== observed.action || target.modal !== observed.modal || target.name !== observed.name ||
+          (target.modal === false && !g.scope.matchesCity(observed.city, observed.name, target.city)))
+        return denied("recovery_required");
     }
     task.registrations = registrations;
     registrations.push({ generation: task.generation, request_id: request, action_digest, lease_revision, consumed: false });
@@ -430,7 +490,19 @@ export class PlayerLifecycle {
    * The request is already reserved, so any refusal here remains non-replayable. */
   dispatchAuthorization(scope: PlayerScope, name: string, args: CliResult): CliResult {
     const g = this.current;
-    if (!g || g.scope !== scope || !scope.ownsLease() || this.blocked(g, name, args)) return denied("forbidden");
+    if (!g || g.scope !== scope || !scope.ownsLease() || this.blocked(g, name, args) ||
+        (g.claimedVia && !g.claimedVia()) || !scope.canVerifyWith(name, args)) return denied("forbidden");
+    if (name === "settle_checkpoint") {
+      const p = g.checkpoint, match = g.task.memory.match;
+      const journal = this.deps.gate.writeStatus();
+      if (!p || !match || p.via !== g.claimedVia || (p.via && !p.via()) ||
+          g.task.pending?.command !== name || g.task.pending.request_id !== args.request_id ||
+          journal.current_write?.command !== name || journal.current_write.request_id !== args.request_id ||
+          journal.last_write?.request_id !== p.request || journal.recovery_required ||
+          args.id !== match.id || args.instance_id !== match.instance_id || args.turn !== p.turn)
+        return denied("forbidden");
+      return { ok: true, game_pid: match.game_pid, sequence: p.sequence, head: p.hash };
+    }
     if (g.task.record_mode === "generic") return { ok: true };
     const approved = g.task.registrations?.at(-1);
     if (!approved?.consumed || approved.request_id !== args.request_id || g.task.pending?.command !== name ||
@@ -450,8 +522,11 @@ export class PlayerLifecycle {
     if (this.broken || this.current !== g || this.now() >= g.expires) return denied("forbidden");
     if (!writes.has(name) || name === "close_game") return;
     if (g.protect) return denied("protected");
+    if (g.stopping && g.observation?.target?.modal === false) return denied("segment_stopped");
     if ((name === "respond" || name === "close-city") && args.dialog_id) return;
     if (g.stopping) return denied("segment_stopped");
+    // Finishing the arrival checkpoint does not advance or play the next turn.
+    if (name === "settle_checkpoint") return;
     const turn = g.task.memory.match?.turn ?? 0;
     if (name !== "resume_game" && (this.budget(g).turn_limit_reached ||
         (name === "end-turn" && g.action_turn_limit !== undefined && turn >= g.action_turn_limit)))
@@ -467,7 +542,7 @@ export class PlayerLifecycle {
     if (refused) return refused;
     if (name === "read_game") return { ...await authorize(run), ...this.budget(g) };
     const checkpoint = g.checkpoint;
-    const exclusive = writes.has(name) || ["claim", "release", "recover_game"].includes(name) || !!checkpoint;
+    const exclusive = writes.has(name) || ["claim", "release", "recover_game", "dialog"].includes(name) || !!checkpoint;
     if (this.exclusive || (exclusive && this.busy)) return denied("busy");
     const task = g.task;
     if (task.pending && name !== "release") return denied("recovery_required");
@@ -475,8 +550,10 @@ export class PlayerLifecycle {
     this.exclusive = exclusive;
     try {
       // Only a fresh, successful player dialog read can establish a target.
-      if (checkpoint && ["dialog", "state", "status", "recover_game", "release"].includes(name))
-        delete checkpoint.observed;
+      if (["dialog", "state", "status", "recover_game", "release", "claim"].includes(name)) {
+        if (checkpoint) delete checkpoint.observed;
+        if (name !== "state" || !g.observation?.clear) delete g.observation;
+      }
       // Giving up the lease cannot settle (or erase) an uncertain operation.
       if (name === "release") return await authorize(run);
       let intent: SwitchRequest | undefined;
@@ -489,6 +566,21 @@ export class PlayerLifecycle {
           if (!validRequestId(request_id)) return denied("usage");
           const prior = this.deps.gate.writeStatus(request_id).requested_write;
           const registration = task.registrations?.find(r => r.request_id === request_id);
+          if (name === "settle_checkpoint") {
+            const match = task.memory.match;
+            if (prior || !checkpoint || !match || args.id !== match.id || args.instance_id !== match.instance_id ||
+                args.turn !== match.turn || !g.observation?.clear || !this.observationLive(g) ||
+                g.claimedVia !== transportLive || this.db.controls.includes(request_id) ||
+                task.registrations?.some(r => !r.consumed && r.generation === task.generation) ||
+                this.checkpointError(g)) return denied("recovery_required");
+          }
+          if (actions.has(name) && (args.dialog_id || g.observation?.clear === false || checkpoint ||
+              name === "respond" || name === "close-city")) {
+            if (!this.observationLive(g) || g.claimedVia !== transportLive ||
+                !this.observedAction(g, name, args) || !this.windowActions(g).includes(name))
+              return denied("recovery_required");
+            if (g.unchanged?.has(fingerprint("mcp", name, args))) return denied("duplicate_action");
+          }
           if (task.record_mode === "managed" && actions.has(name)) {
             if (!registration || registration.generation !== task.generation ||
                 registration.lease_revision !== this.deps.gate.view().revision || !scope.ownsLease())
@@ -498,9 +590,6 @@ export class PlayerLifecycle {
             if (registration.consumed || prior) return { ...denied("duplicate_request"), request_id };
             // Registration has already succeeded. A later refusal must never
             // look like a safe, pre-registration stale_dialog response.
-            if (checkpoint && (!this.checkpointLive(g, checkpoint) || g.claimedVia !== transportLive ||
-                checkpoint.observed?.action !== name || checkpoint.observed.id !== args.dialog_id))
-              return { ...denied("recovery_required"), request_id };
             registration.consumed = true;
           } else if (registration) return { ...denied("registration_mismatch"), request_id };
           if (!prior) {
@@ -528,9 +617,25 @@ export class PlayerLifecycle {
       }
       const memory = scope.snapshot();
       const match = memory.match;
-      if (name === "dialog" && checkpoint && match?.turn === checkpoint.turn &&
-          g.claimedVia === transportLive && this.checkpointLive(g, checkpoint))
-        checkpoint.observed = dialogTarget(result, match, checkpoint);
+      if (name === "dialog" && result.ok) {
+        result.window_actions = [];
+        result.checkpoint_pending = !!checkpoint;
+        if (match && match.turn === result.turn && g.claimedVia === transportLive &&
+            (!transportLive || transportLive()) && scope.ownsLease()) {
+          if (g.cursor?.instance !== match.instance_id)
+            g.cursor = { instance: match.instance_id, latestWindow: 0 };
+          const clear = clearMenu(result, match);
+          // A journal conflict must not consume a new generation which may
+          // belong to a different, as yet unverified interaction.
+          const cursor = checkpoint ?? (this.deps.gate.writeStatus().recovery_required ? {latestWindow: 0} : g.cursor);
+          const target = dialogTarget(result, match, cursor);
+          if (checkpoint && this.checkpointLive(g, checkpoint)) checkpoint.observed = target;
+          g.observation = { epoch: this.deps.gate.epoch(), turn: match.turn, target, clear, via: transportLive };
+          result.window_actions = this.windowActions(g);
+        }
+      }
+      if (name === "state" && g.observation?.clear && (!match || !clearMenu(result, match)))
+        delete g.observation;
       if (match && !task.memory.match) {
         const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
         if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(path.join(this.deps.gamesDir, match.id), row, task.record_mode) ||
@@ -540,6 +645,17 @@ export class PlayerLifecycle {
       }
       if (task.pending || JSON.stringify(memory) !== JSON.stringify(task.memory)) {
         const proof = this.deps.gate.writeStatus(String(args.request_id)).requested_write;
+        if (name === "settle_checkpoint" && result.ok && task.pending) {
+          // The CLI receipt, disk state and journal must all cover the same
+          // prefix. On conflict preserve the reservation and refuse more writes.
+          const row = match && read(path.join(this.deps.gamesDir, match.id, "session.json"));
+          if (!checkpoint || !match || row?.turn !== checkpoint.turn || row.saved_turn !== checkpoint.turn ||
+              row.latest_save !== result.latest_save || row.saved_seq !== checkpoint.sequence ||
+              row.saved_hash !== checkpoint.hash || !proof?.ok || proof.command !== name ||
+              !this.deps.gate.durableReceipt(task.pending.request_id))
+            return { ok: false, error: "recovery_required", request_id: task.pending.request_id,
+              dispatched: true, recovery_required: true };
+        }
         if (task.pending && proof && !result.ok && proof.dispatched !== false &&
             (name === "start_game" || name === "resume_game" || (name === "close_game" && proof.ok)))
           return { ...result, recovery_required: true };
@@ -548,11 +664,19 @@ export class PlayerLifecycle {
           if (g.claimedVia === transportLive && scope.ownsLease())
             g.lastSwitch = { request: intent, epoch: this.deps.gate.epoch() };
         }
-        if (task.pending && task.record_mode === "managed") {
+        if (task.pending) {
+          delete g.observation;
+          if (args.dialog_id && actions.has(name) && result.dispatched === true && result.effect === "unchanged")
+            (g.unchanged ??= new Set()).add(fingerprint("mcp", name, args));
           const pending = actions.has(name) && g.claimedVia === transportLive && scope.ownsLease()
             ? checkpointDialog(this.deps.gate, memory, name, task.pending.request_id, result, checkpoint)
             : undefined;
-          g.checkpoint = pending && { ...pending, via: transportLive };
+          g.checkpoint = undefined;
+          if (pending && match) {
+            const head = read(path.join(this.deps.gamesDir, match.id, "executions", "head.json"));
+            if (head.seq === pending.sequence && sha.test(head.hash))
+              g.checkpoint = { ...pending, via: transportLive, hash: head.hash };
+          }
         }
         task.memory = memory;
         delete task.pending;

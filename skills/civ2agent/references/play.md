@@ -42,6 +42,7 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 1. 在 managed 模式下先在 Mac 记录决定。可信端登记唯一编号、操作名、参数、局号、实例和回合。每一页弹窗、每次补确认都必须新登记。只用本次确认的编号和原样参数直接调用游戏工具。generic 模式由可信端明确授予，独立生成唯一编号。
 2. 必须应答的窗口用 dialog 读取最新编号和可见选项。根据最新回合处理。核对新回合的 checkpoint.verified、turn 和回合档。pending 时先核实窗口，不能为补存盘重发原操作。每回合读取完整 state。
 3. record_seq 是主机执行进度。遇到 record_error 立即停写并核对原请求。acknowledgement 仅作回执，不能多算一次推进。
+4. 新回合还在等存盘时，首次回执中的窗口可能已经换页。先读 dialog，按当前最上层窗口决定动作。若可信端核验登记明确返回 stale_dialog、registered=false 和 dispatched=false，停止旧计划，重新观察并独立决策。禁止沿用旧编号、旧选项或重发 end-turn。回执缺失、权限变化或登记后结果不明时停写查证。
 
 ## 跨进程接续
 

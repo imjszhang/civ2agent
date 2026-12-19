@@ -451,6 +451,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         if (file==='events') { eventsHash.update(line); eventCount++; }
         if (file==='archive') archiveHash.update(line);
         progress(row);
+        return line;
       }
       let error, granted, stopPromise, softTimer, hardTimer, timed, final, interruption, syncedHead;
       let queue = Promise.resolve();
@@ -601,19 +602,49 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             'registration_unavailable');
           registering = true;
           const request = {id,instance_id,turn,action_request_id,action,parameters};
+          const request_id = randomUUID();
+          let failure = 'registration_unknown';
           try {
             checked(audit.mayRegister(request),'unsafe_shutdown');
             const action_digest = actionDigest(request);
-            const ack = await command(control,task,'register',{...request,generation:grant.generation});
-            checked(ack.registered===true && ack.action_request_id===action_request_id &&
-              ack.action_digest===action_digest && ack.record_mode===recordMode &&
-              ack.generation===grant.generation && ack.granted && !aborter.signal.aborted &&
+            const ack = await control({op:'register',task_id:task.task_id,request_id,...request,generation:grant.generation});
+            authorized();
+            const matched = ack?.request_id===request_id && ack.task_id===task.task_id &&
+              ack.action_request_id===action_request_id && ack.action_digest===action_digest &&
+              ack.record_mode===recordMode && ack.generation===grant.generation &&
+              ack.grant_request_id===grant.grant_request_id && ack.id===id && ack.instance_id===instance_id &&
+              ack.turn===turn && ack.game_pid===audit.progress().game_pid && ack.granted===true &&
+              ack.busy===false && ack.held===true && ack.held_by_task===true && typeof ack.recovery_required==='boolean';
+            const result={id,instance_id,turn,action_request_id,action,action_digest,generation:grant.generation};
+            if (ack?.ok===false) {
+              if (ack.error==='stale_dialog') {
+                // This is a refusal of this specific control request, not a
+                // completed action. A missing response never enters this path.
+                checked(matched && ack.admitted===false && ack.registered===false && ack.dispatched===false &&
+                  ack.status==='recovery_required' && ack.recovery_required && !interruption &&
+                  !ack.pending_request_id && !ack.pending_command &&
+                  syncedHead?.pending===0 && syncedHead.seq===audit.progress().sequence &&
+                  audit.refusedWindow(request),'unconfirmed_refusal');
+                const receipt=log('registration-refusals',{...result,grant_request_id:grant.grant_request_id,
+                  request_id,error:'stale_dialog',registered:false,dispatched:false});
+                return {ok:false,action_request_id,action_digest,error:'stale_dialog',
+                  registered:false,dispatched:false,receiptHash:digest(receipt.slice(0,-1))};
+              }
+              if (['forbidden','wrong_generation','wrong_game','desktop_paused'].includes(ack.error))
+                failure='registration_authority_lost';
+              else if (ack.admitted===false && ack.dispatched===false &&
+                ['busy','recovery_required','verification_required','usage','protected','registration_pending',
+                  'segment_stopped','turn_limit_reached'].includes(ack.error)) failure='registration_denied';
+              checked(false,failure);
+            }
+            checked(matched && ack.ok===true && ack.registered===true && !ack.error &&
               audit.registered(request),'registration_unconfirmed');
-            log('registrations',{id,instance_id,turn,action_request_id,action,action_digest,generation:grant.generation});
+            log('registrations',result);
             return {ok:true,action_request_id,action_digest};
-          } catch (e) {
+          } catch {
+            segment.registrationFailure={code:failure,request_id,action_request_id};
             fail('registration_failed');
-            throw e;
+            checked(false,failure);
           } finally { registering = false; }
         };
         const switches = createSwitches({folder:files.root,task,segment,control,signal:aborter.signal});

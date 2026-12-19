@@ -194,6 +194,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
   let pending, fence;
+  let arriving, observedWindow, observedAction, confirmedWindow, discardedWindow, cityLock;
   let windowKey, freshBoard, owned;
   const mayCloseCity = () => fence?.windowKey && !fence.attempted &&
     fence.windowKey === windowKey && owned;
@@ -206,10 +207,23 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     freshBoard = owned = false;
     return {turn,sequence,city_window:Boolean(fence.windowKey)};
   }
-  function mayRegister({action,parameters,turn:expected}) {
+  function mayRegister({action,parameters,turn:expected,action_request_id:key}) {
+    if (discardedWindow || cityLock || registrations.has(key)) return false;
     if (segment.continuedFrom && !ready()) return false;
     return !fence || Boolean(!pending && !inflight && !released && action==='close-city' && mayCloseCity() && expected===fence.turn &&
       parameters?.dialog_id===JSON.parse(fence.windowKey)[0]);
+  }
+  // The old window may expire before registration. Never synthesize a game
+  // action or attach its ID to an unrelated, subsequently observed window.
+  function refusedWindow({action_request_id:key,action,id:gid,instance_id:game,turn:expected,parameters}) {
+    if (task.recordMode!=='managed' || segment.protect || !ready() || fence || released || closed ||
+        pending || inflight || !key || registrations.has(key) || gid!==id || game!==instance ||
+        expected!==turn+1 || expected>limit || arriving!==expected || !confirmedWindow ||
+        parameters.dialog_id!==observedWindow || action!==observedAction) return false;
+    registrations.add(key);
+    discardedWindow={id:observedWindow,key};
+    confirmedWindow=false;
+    return true;
   }
   function registered({action_request_id:key, action, id:gid, instance_id:game, turn:expected}) {
     if (!lease || !bound || released || closed || task.recordMode!=='managed' ||
@@ -256,6 +270,9 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       fail('unexpected_private_tool');
     if (writes.has(name)) {
       if (phase==='started') {
+        if (discardedWindow) fail('unverified_window_change');
+        confirmedWindow=false;
+        observedWindow=undefined;
         windowKey = undefined;
         freshBoard = owned = false;
         if (inflight) fail('overlapping_writes');
@@ -305,11 +322,32 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     Object.assign(row,summary(name,value));
     if (name==='dialog') {
+      confirmedWindow=false;
+      // A bare city lock can precede the actual window. A dialog covering
+      // that lock is still a valid target for respond.
+      const city=value.city_window;
+      cityLock=Boolean(!value.dialog && city && !(typeof city.name==='string' && city.name.trim()));
+      observedAction=value.dialog ? 'respond' :
+        city && !cityLock && city.modal===true && !value.tax_window ? 'close-city' :
+        !city && value.tax_window ? 'rates' : undefined;
+      observedWindow=arriving && row.turn===arriving && row.game_pid===pid && row.ok && row.in_game &&
+        !value.unidentified_modal && !value.desktop_paused && observedAction &&
+        typeof value.dialog_id==='string' ? value.dialog_id : undefined;
       windowKey = row.turn===turn && row.game_pid===pid ? visibleWindow(value) : undefined;
       freshBoard = owned = false;
       if (fence && windowKey!==(fence.applied ? null : fence.windowKey)) fail('shutdown_window_changed');
     }
     if (name==='read_game' && !closed && !released) {
+      confirmedWindow=Boolean(observedWindow && row.ok && row.busy===false && row.recovery_required===false &&
+        value.pending_dialog===false && row.connected===true && row.inGame===true && !value.desktop_paused &&
+        value.holder===runId && value.source==='mcp' && row.id===id && row.instance_id===instance &&
+        (row.turn==null || row.turn===arriving));
+      if (discardedWindow && confirmedWindow && observedWindow!==discardedWindow.id &&
+          !row.stopping && !value.rotating) {
+        row.reobserved_action_request_id=discardedWindow.key;
+        row.reobserved_dialog_sha256=digest(observedWindow);
+        discardedWindow=undefined;
+      }
       owned = row.ok && row.busy===false && row.recovery_required===false && !value.pending_dialog &&
         row.connected===true && row.inGame===true && !value.desktop_paused && value.holder===runId && value.source==='mcp' &&
         row.id===id && row.instance_id===instance && (row.turn==null || row.turn===turn);
@@ -386,6 +424,16 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       sequence = Math.max(sequence,row.record_seq);
     }
     const cp = value.checkpoint;
+    if (actions.has(name)) {
+      const advanced=row.turn_before===turn && row.turn_advanced===true;
+      const follow=arriving===turn+1 && row.turn_before===arriving && row.turn_advanced===false;
+      arriving=(advanced || follow) && row.turn_after===turn+1 && row.ok===true && row.dispatched===true &&
+        row.action_applied===true && row.requires_response===true && row.recovery_required===false &&
+        (row.effect==='applied' || (follow && name==='respond' && row.effect==='partial')) &&
+        row.game_pid===pid && !row.acknowledgement && !value.record_error && !value.unidentified_modal &&
+        cp?.ok===false && cp.verified===false && cp.pending===true && cp.turn===turn+1 &&
+        cp.error==='modal_open' ? turn+1 : undefined;
+    }
     let phaseToSync;
     if (cp?.verified === true && (actions.has(name) || ['start_game','recover_game'].includes(name))) {
       if (!cp.ok || cp.id !== id || cp.instance_id !== instance || cp.turn !== turn+1 ||
@@ -445,6 +493,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record');
   }
   function finish() {
+    if (discardedWindow) fail('unverified_window_change');
     if (inflight) fail('missing_completion');
     if (pending) fail('unmatched_registration');
     if (!ready() || !baseline || !board) fail('incomplete_evidence');
@@ -453,5 +502,5 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (!fence && segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');
     return {...progress(),stopping:Boolean(stopping)};
   }
-  return {onSession,onTool,finish,progress,registered,interrupt,mayRegister};
+  return {onSession,onTool,finish,progress,registered,refusedWindow,interrupt,mayRegister};
 }

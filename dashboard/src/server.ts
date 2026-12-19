@@ -12,7 +12,7 @@ import { createSessionFollower } from "./follow-session.js";
 import { Desktop } from "./desktop.js";
 import { desktopHost, type DesktopHost } from "./desktop-host.js";
 import { Gate } from "./gate.js";
-import { DEFAULT_PIPE } from "./pipe.js";
+import { DEFAULT_PIPE, pipeRequest } from "./pipe.js";
 import { listenLines } from "./lan.js";
 import { createLeaseSync } from "./lease-sync.js";
 import { bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
@@ -126,6 +126,10 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     gate,
     playTools,
     readSnapshot: () => snapshot.game,
+    readMenu: async () => {
+      const result = await pipeRequest({ op: "menu" }, { path: pipePath });
+      return result.ok ? result.response : { ok: false };
+    },
     onActivity: markWrite,
   };
   const mcp = createMcpHandler(deps, options.token);

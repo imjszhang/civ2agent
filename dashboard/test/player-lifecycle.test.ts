@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import type { CliResult } from "../src/cli.js";
 import { EMPTY } from "../src/game.js";
 import { Gate, runMutation } from "../src/gate.js";
+import { fingerprint } from "../src/journal.js";
 import { PlayerLifecycle } from "../src/player-lifecycle.js";
 import type { PlayerScope } from "../src/player.js";
 
@@ -35,8 +36,9 @@ function fixture(t: TestContext) {
   const clock = () => now;
   function gateway(confirm?: (lease: string) => Promise<boolean>, onHolder?: () => void) {
     const gate = new Gate(60000, clock, onHolder, confirm, gamesDir);
+    let menu = raw({ ok: false });
     const lifecycle = new PlayerLifecycle({ gamesDir, gate, playTools: [], session: "", python: "",
-      ctl: "", readSnapshot: () => EMPTY, onActivity() {} }, "admin", clock);
+      ctl: "", readSnapshot: () => EMPTY, readMenu: () => menu(), onActivity() {} }, "admin", clock);
     const control = (op: string, args: CliResult = {}) =>
       lifecycle.control({ op, task_id: "a", request_id: randomUUID(), ...args });
     const grant = (token: string, args?: CliResult) => control("grant", { token_sha256: sha(token), record_mode: "generic", ...args });
@@ -67,7 +69,8 @@ function fixture(t: TestContext) {
       });
       return { p, lease };
     }
-    return { lifecycle, control, grant, player, claim, mutate, start, gate };
+    return { lifecycle, control, grant, player, claim, mutate, start, gate,
+      setMenu(read: typeof menu) { menu = read; } };
   }
   return { gateway, file, session, lock, dir, advance(ms: number) { now += ms; } };
 }
@@ -384,55 +387,208 @@ test("protect is restricted to a live owned match and stale management operation
   assert.equal(b.control("revoke", { generation: second.generation }).held, false);
 });
 
-test("managed v2 can answer each confirmed dialog while the new turn checkpoint is pending", async t => {
+const menu = (n: number, changes: CliResult = {}) => ({
+  ok: true, game_pid: 42, turn: 4, in_game: true, dialog_id: "42-" + n,
+  dialog: { title: "advisor " + n, buttons: ["确定"] },
+  city_window: { modal: true, city: null, name: null }, tax_window: null, lease: { client: "client" }, ...changes,
+});
+const modal = (n: number, turn_after = 4) => ({
+  ok: true, action_applied: true, effect: "applied", turn_after, dialog_id: "42-" + n, requires_response: true,
+  checkpoint: { ok: false, pending: true, verified: false, turn: turn_after, error: "modal_open" },
+});
+const answered = (turn_after: number) => ({
+  ok: true, turn_after, requires_response: false, action_applied: true, effect: "applied", window_resolved: true,
+  checkpoint: { ok: true, verified: true, turn: turn_after },
+});
+
+async function managed(t: TestContext, arrival: CliResult = modal(1)) {
   const f = fixture(t), a = f.gateway();
-  const g = a.grant("seg", {record_mode:"managed"});
+  const g = a.grant("seg", { record_mode: "managed" });
   const p = a.player("seg"), lease = await a.claim(p);
-  const active = {...base, turn_records:2, record_mode:"managed"};
-  const result = await a.mutate(p, "start_game", lease, {request_id:"start"}, async () => {
+  const active = { ...base, saved_turn: turn, record_mode: "managed" };
+  const result = await a.mutate(p, "start_game", lease, { request_id: "start" }, async () => {
     createGame(f.dir);
-    write(f.session,active);
-    write(f.lock,{id,instance_id,dir:f.dir});
-    return {ok:true,...active};
+    write(f.session, active);
+    write(f.lock, { id, instance_id, dir: f.dir });
+    return { ok: true, ...active };
   });
   assert.ok(result.ok);
-  await p.call("state",{},raw(board));
-  async function act(action:string, expected:number, parameters:CliResult, outcome:CliResult) {
-    const request_id = randomUUID();
-    const reg = a.control("register",{generation:g.generation, action_request_id:request_id, action,
-      id,instance_id,turn:expected,parameters});
-    assert.ok(reg.registered,JSON.stringify(reg));
-    const r = await a.mutate(p,action,lease,{...parameters,request_id,turn:expected}, async ()=>{
-      if(outcome.checkpoint)write(f.session,{...active,turn:outcome.turn_after});
-      return {dispatched:true,turn_before:expected,game_pid:base.game_pid,...outcome};
+  await p.call("state", {}, raw(board));
+  const head = path.join(f.dir, "executions", "head.json");
+  let seq = 140;
+  const register = (n: number, action_request_id: string = randomUUID(), args: CliResult = {}) =>
+    a.lifecycle.controlLive({ op: "register", task_id: "a", request_id: randomUUID(), generation: g.generation,
+      id, instance_id, turn: 4, action_request_id, action: "respond", parameters: { dialog_id: "42-" + n, option: 1 }, ...args });
+  async function act(action: string, expected: number, parameters: CliResult, outcome: CliResult,
+      request_id: string = randomUUID()) {
+    const reg = await register(0, request_id, { action, turn: expected, parameters });
+    assert.ok(reg.registered, JSON.stringify(reg));
+    const r = await a.mutate(p, action, lease, { ...parameters, request_id, turn: expected }, async () => {
+      if ((outcome.checkpoint as CliResult)?.verified)
+        write(f.session, { ...active, turn: outcome.turn_after, saved_turn: outcome.turn_after,
+          latest_save: "T000" + outcome.turn_after + ".SAV" });
+      write(head, { seq: seq += 2, hash: sha(request_id) });
+      return { dispatched: true, turn_before: expected, game_pid: base.game_pid, acknowledgement: false,
+        turn_advanced: expected !== outcome.turn_after, record_seq: seq, ...outcome };
     });
-    assert.ok(r.dispatched,JSON.stringify(r));
+    assert.ok(r.dispatched, JSON.stringify(r));
   }
-  const modal = (dialog_id:string,turn_after:number) => ({
-    ok:true,action_applied:true,turn_after,dialog_id,requires_response:true,
+  const observe = (n: number, changes: CliResult = {}) => {
+    const read = raw(menu(n, changes));
+    a.setMenu(read);
+    return p.call("dialog", {}, read);
+  };
+  const page = (n: number, outcome: CliResult) => act("respond", 4, { dialog_id: "42-" + n, option: 1 }, outcome);
+  await act("end-turn", 3, {}, arrival, "advance");
+  return { ...a, ...f, p, lease, register, head, observe, act, page, active, g };
+}
+
+test("managed v2 can answer each confirmed dialog while the new turn checkpoint is pending", async t => {
+  const a = await managed(t);
+  await a.observe(1);
+  await a.page(1, modal(2));
+  await a.observe(2);
+  await a.page(2, answered(4));
+  assert.equal(a.control("status").status, "active");
+  await a.act("end-turn", 4, {}, { ...modal(3), ok: false, effect: "unknown", error: "modal_open", action_applied: null });
+  assert.equal(a.control("status").recovery_required, true);
+  await a.observe(4);
+  assert.equal((await a.register(4)).error, "recovery_required");
+  await a.observe(3);
+  await a.page(3, modal(4));
+  await a.observe(4);
+  await a.page(4, modal(5));
+  await a.observe(5);
+  await a.page(5, answered(5));
+  assert.equal(a.control("status").recovery_required, false);
+  assert.equal(a.control("status").turn, 5);
+});
+
+test("only direct, bound observations can replace an arrival dialog, even after an intermediate answer", async t => {
+  const a = await managed(t);
+  const original = structuredClone(a.gate.writeStatus("advance").requested_write);
+  a.setMenu(raw(menu(2)));
+  await a.p.call("read_game", {}, raw(menu(2)));
+  assert.equal((await a.register(2)).error, "recovery_required");
+  await a.observe(2);
+  assert.equal((await a.register(1)).error, "recovery_required");
+  assert.equal((await a.register(2, "underlying", { action: "close-city" })).ok, false);
+  assert.equal((await a.register(2, "skip", { action: "end-turn", parameters: {} })).ok, false);
+  assert.equal((await a.register(2, "repeat", { action: "produce" })).ok, false);
+  assert.equal(a.control("register", { ...a.control("status"), action: "respond", parameters: { dialog_id: "42-2" },
+    action_request_id: "fake", menu: menu(2), request_id: randomUUID() }).ok, false);
+  await a.page(2, { ...modal(3), effect: "partial" });
+  await a.observe(4);
+  await a.page(4, modal(5));
+  await a.observe(6, { dialog: null });
+  assert.equal((await a.register(6, "hidden", { action: "close-city" })).ok, false);
+  await a.observe(7, { dialog: null, city_window: { modal: true, city: 0, name: "北京" } });
+  await a.act("close-city", 4, { dialog_id: "42-7" }, answered(4));
+  assert.equal(a.control("status").status, "active");
+  assert.deepEqual(a.gate.writeStatus("advance").requested_write, original);
+  assert.equal(a.gate.writeStatus().unresolved.length, 0);
+});
+
+test("only a newer window at registration yields a correlated, unregistered stale_dialog response", async t => {
+  const a = await managed(t);
+  await a.observe(2);
+  a.setMenu(raw(menu(3)));
+  const before = structuredClone(a.gate.writeStatus());
+  const r = await a.register(2, "stale", { request_id: "reg-stale" });
+  assert.equal(r.held_by_task, true);
+  assert.equal(r.status, "recovery_required");
+  assert.deepEqual(r, { ...a.control("status"), ok: false, error: "stale_dialog", admitted: false,
+    dispatched: false, registered: false, request_id: "reg-stale", action_request_id: "stale",
+    action_digest: fingerprint("mcp", "respond", { id, instance_id, turn: 4, dialog_id: "42-2", option: 1 }) });
+  assert.deepEqual(a.gate.writeStatus(), before);
+  assert.equal(a.control("status", { action_request_id: "stale" }).registered, undefined);
+  assert.equal((await a.register(3)).error, "recovery_required");
+  await a.observe(2);
+  assert.equal((await a.register(2)).error, "recovery_required");
+  await a.observe(3);
+  assert.equal((await a.register(3, "stale")).error, "duplicate_request");
+  assert.equal((await a.register(3, "new", { request_id: "reg-stale" })).error, "duplicate_request");
+  await a.page(3, answered(4));
+  assert.equal(a.control("status").status, "active");
+});
+
+test("malformed reads, mismatched sessions and changed ownership are not stale-dialog receipts", async t => {
+  const a = await managed(t);
+  await a.observe(2);
+  for (const changes of [{ ok: false }, { in_game: false }, { turn: 5 }, { game_pid: 111 },
+    { desktop_paused: true }, { unidentified_modal: true }, { dialog_id: "111-3" }, { lease: null },
+    { lease: { client: "another" } }, { dialog_id: "42-1" }, { dialog: null }, { instance_id: "other" }]) {
+    a.setMenu(raw(menu(3, changes)));
+    assert.equal((await a.register(2)).error, "recovery_required", JSON.stringify(changes));
+  }
+  a.setMenu(async () => { throw Error("pipe timeout"); });
+  assert.equal((await a.register(2)).error, "recovery_required");
+  a.setMenu(raw(menu(3)));
+  for (const changes of [{ saved_turn: 2 }, { progress_gap: true }, { game_pid: 101 },
+    { title: "another" }, { created: "new" }, { record_mode: "generic" }, { turn: 4 }]) {
+    write(a.session, { ...a.active, ...changes });
+    assert.equal((await a.register(2)).ok, false);
+  }
+  write(a.session, a.active);
+  write(a.head, { seq: 144, hash: sha("invalid") });
+  assert.equal((await a.register(2)).error, "wrong_game");
+  write(a.head, { seq: 142, hash: sha("advance") });
+  assert.equal((await a.register(2, "foreign", { generation: 2 })).error, "wrong_generation");
+  assert.equal((await a.register(2, "foreign", { grant_request_id: "other" })).error, "wrong_generation");
+  a.setMenu(async () => {
+    assert.equal((await a.register(2)).error, "busy");
+    assert.equal(a.gate.takeover(a.gate.view().revision).ok, true);
+    return menu(3);
   });
-  const answered=(turn_after:number)=>({
-    ok:true,turn_after,requires_response:false,action_applied:true,window_resolved:true,
-    checkpoint:{verified:true,turn:turn_after},
-  });
-  const dialog = (turn:number)=>p.call("dialog",{},raw({...base,turn,ok:true}));
-  const page=(turn:number,dialog_id:string,outcome:CliResult)=>act("respond",turn,{dialog_id,option:1},outcome);
-  await act("end-turn",3,{},modal("first",4));
-  await dialog(4);
-  await page(4,"first",modal("second",4));
-  await dialog(4);
-  await page(4,"second",answered(4));
-  assert.equal(a.control("status").status,"active");
-  await act("end-turn",4,{}, {...modal("third",4),ok:false,effect:"unknown",error:"modal_open",action_applied:null});
-  assert.equal(a.control("status").recovery_required,true);
-  await dialog(4);
-  await page(4,"third",modal("fourth",4));
-  await dialog(4);
-  await page(4,"fourth",modal("last",4));
-  await dialog(4);
-  await page(4,"last",answered(5));
-  assert.equal(a.control("status").recovery_required,false);
-  assert.equal(a.control("status").turn,5);
+  assert.equal((await a.register(2)).error, "forbidden");
+  assert.equal(a.gate.writeStatus().last_write?.request_id, "advance");
+});
+
+test("unconfirmed checkpoints and foreign journal writes never authorize replacement windows", async t => {
+  for (const changes of [{ checkpoint: undefined }, { checkpoint: { ...modal(1).checkpoint, error: "wrong_game" } },
+    { effect: "unknown", action_applied: null }, { turn_advanced: false }, { record_error: "result_unverified" },
+    { acknowledgement: true }, { dialog_id: "33-1" }]) {
+    const a = await managed(t, { ...modal(1), ...changes });
+    await a.observe(2);
+    assert.equal((await a.register(2)).error, "recovery_required", JSON.stringify(changes));
+  }
+  const a = await managed(t);
+  await a.observe(2);
+  const foreign = await runMutation(a.gate, "respond", a.lease, "mcp", raw(modal(3)), undefined, "other",
+    { id, instance_id, turn: 4, dialog_id: "42-2" });
+  assert.equal(foreign.ok, true);
+  await a.observe(4);
+  assert.equal((await a.register(4)).error, "recovery_required");
+});
+
+test("a damaged proof of arrival or a replaced lease cannot authorize the next prompt", async t => {
+  const a = await managed(t);
+  await a.observe(2);
+  await a.page(2, modal(3));
+  await a.observe(4);
+  write(path.join(path.dirname(a.file), ".operations", sha("advance") + ".json"), {});
+  assert.equal((await a.register(4)).error, "recovery_required");
+  const b = await managed(t);
+  await b.observe(2);
+  assert.ok(b.gate.release(b.lease, "mcp").ok);
+  await b.claim(b.p);
+  await b.observe(3);
+  assert.equal((await b.register(3)).ok, false);
+});
+
+test("a new observation after registration invalidates the answer without suggesting automatic retry", async t => {
+  const a = await managed(t);
+  await a.observe(2);
+  assert.equal((await a.register(2, "answer")).registered, true);
+  await a.observe(3);
+  assert.equal((await a.register(3)).error, "registration_pending");
+  const refused = await a.mutate(a.p, "respond", a.lease,
+    { turn: 4, request_id: "answer", dialog_id: "42-2", option: 1 }, async () => assert.fail("wrong window"));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.dispatched, false);
+  assert.equal(refused.registered, undefined);
+  assert.equal(a.gate.writeStatus("answer").requested_write, null);
+  assert.equal(a.control("status", { action_request_id: "answer" }).registered, true);
 });
 
 test("registration cannot survive a restart or new grant and cannot be reassigned",async t=>{

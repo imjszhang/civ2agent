@@ -11,6 +11,7 @@ import { PlayerLifecycle } from "../src/player-lifecycle.js";
 import { Gate, runMutation } from "../src/gate.js";
 import { EMPTY } from "../src/game.js";
 import type { CliResult } from "../src/cli.js";
+import { fakePipe } from "./fake-pipe.js";
 
 const access = "test-player";
 const admin = "test-admin";
@@ -502,6 +503,93 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
   } finally {
     await owner.client.close();
     await player.client.close();
+  }
+});
+
+test("MCP registration rechecks the actual game pipe and keeps the original turn receipt", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ-window-"));
+  const session = { ...base, record_mode: "managed", saved_turn: 3, latest_save: "T0003.SAV" };
+  const current = { ok: true, in_game: true, game_pid: base.game_pid, turn: 4, dialog_id: "555-3",
+    dialog: { title: "technology", buttons: ["确定"] }, city_window: null, tax_window: null,
+    lease: { client: "segment" } };
+  const dll = await fakePipe(req => req.op === "menu" ? current : { ok: req.op === "lease" });
+  const options = { ...opts(dir), pipe: dll.name, skipLeaseSync: false };
+  const observed = path.join(dir, "observed.json");
+  await writeFile(options.ctl, `
+    const fs = require("node:fs"), path = require("node:path");
+    const args = process.argv.slice(2), root = process.env.CIV2AGENT_GAMES_DIR;
+    const session = ${JSON.stringify(session)}, {id, instance_id, game_pid} = session;
+    const dir = path.join(root, id), head = path.join(dir, "executions", "head.json");
+    const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
+    const out = v => console.log(JSON.stringify({ok:true,...v}));
+    if(args[0] === "tools") out({tools:[
+      {name:"state",kind:"observe",description:"state",input_schema:{}},
+      {name:"dialog",kind:"observe",description:"dialog",input_schema:{}},
+      {name:"end-turn",kind:"act",description:"end",input_schema:{}},
+      {name:"respond",kind:"act",description:"answer",input_schema:{properties:{text:{type:"string"}}}}
+    ]});
+    else if(args[0] === "new") {
+      fs.mkdirSync(path.dirname(head),{recursive:true});
+      write(head,{seq:0,hash:""});
+      write(path.join(dir,"session.json"),session);
+      write(path.join(root,".active"),{id,instance_id,dir});
+      out(session);
+    } else if(args.includes("state")) out({...session,in_game:true,civ:{name:"test"},cities:[],units:[],tiles:[]});
+    else if(args.includes("dialog")) out(JSON.parse(fs.readFileSync(path.join(root,"observed.json"))));
+    else if(args.includes("end-turn")) {
+      write(head,{seq:142,hash:"1".repeat(64)});
+      out({game_pid,turn_before:3,turn_after:4,turn_advanced:true,action_applied:true,effect:"applied",
+        dispatched:true,acknowledgement:false,requires_response:true,dialog_id:"555-1",record_seq:142,
+        checkpoint:{ok:false,pending:true,verified:false,turn:4,error:"modal_open"}});
+    } else if(args.includes("respond")) {
+      if(JSON.parse(args.at(-1)).dialog_id !== "555-3") throw Error("wrong window sent");
+      write(head,{seq:144,hash:"2".repeat(64)});
+      write(path.join(dir,"session.json"),{...session,turn:4,saved_turn:4,latest_save:"T0004.SAV"});
+      out({game_pid,turn_before:4,turn_after:4,dispatched:true,action_applied:true,requires_response:false,
+        checkpoint:{ok:true,verified:true,turn:4},record_seq:144});
+    }
+  `);
+  const host = await startDashboard(options);
+  t.after(async () => { await host.close(); await dll.close(); await rm(dir, { recursive: true, force: true }); });
+  const owner = await connect(host.url, admin);
+  const control = (op: string, args: CliResult = {}) => owner.call("lifecycle_control",
+    { op, task_id: "task", request_id: randomUUID(), ...args });
+  const grant = await control("grant", { token_sha256: createHash("sha256").update(access).digest("hex"),
+    record_mode: "managed" });
+  const player = await connect(host.url, access);
+  try {
+    const { lease } = await player.call("claim", { client: "segment" });
+    await player.call("start_game", { request_id: "start", lease, title: "test", spec: {} });
+    assert.equal((await player.call("state")).ok, true);
+    const binding = { id, instance_id, generation: grant.generation };
+    assert.equal((await control("register", { ...binding, turn: 3, action: "end-turn",
+      action_request_id: "advance", parameters: {} })).registered, true);
+    const first = await player.call("end-turn", { id, instance_id, turn: 3, request_id: "advance", lease });
+    assert.equal(first.dialog_id, "555-1");
+    const register = (action_request_id: string, dialog_id: string) =>
+      control("register", { ...binding, turn: 4, action: "respond", action_request_id,
+        parameters: { dialog_id, text: "确定" } });
+    await writeFile(observed, JSON.stringify({ ...current, dialog_id: "555-2" }));
+    const stale = await register("old", (await player.call("dialog")).dialog_id);
+    assert.equal(stale.error, "stale_dialog", JSON.stringify(stale));
+    assert.equal(stale.registered, false);
+    assert.equal(stale.dispatched, false);
+    assert.equal(stale.action_request_id, "old");
+    assert.equal(stale.grant_request_id, grant.grant_request_id);
+    assert.equal(stale.game_pid, base.game_pid);
+    assert.equal(stale.held_by_task, true);
+    await writeFile(observed, JSON.stringify(current));
+    const dialog = await player.call("dialog");
+    assert.equal((await register("new", dialog.dialog_id)).registered, true);
+    assert.equal(dll.seen.filter(req => req.op === "menu").length, 2);
+    const result = await player.call("respond", { id, instance_id, turn: 4, request_id: "new",
+      dialog_id: dialog.dialog_id, lease, text: "确定" });
+    assert.equal(result.checkpoint.verified, true);
+    assert.equal((await control("status")).status, "active");
+    assert.equal((await player.call("read_game", { request_id: "advance" })).requested_write.dialog_id, "555-1");
+  } finally {
+    await player.client.close();
+    await owner.client.close();
   }
 });
 

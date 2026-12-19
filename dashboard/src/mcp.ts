@@ -30,6 +30,8 @@ export type McpDeps = {
   gate: Gate;
   playTools: CtlTool[];
   readSnapshot: () => GameView;
+  /** Query the DLL directly. A cached dashboard snapshot cannot authorize a response. */
+  readMenu?: () => Promise<CliResult>;
   onActivity: (command?: string, result?: CliResult) => void;
 };
 
@@ -321,7 +323,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 1,
     tools: [...documented.keys()],
     ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
-  on("lifecycle_control", async args => lifecycle?.control(args) ?? { ok: false, error: "forbidden" });
+  on("lifecycle_control", async args => lifecycle?.controlLive(args) ?? { ok: false, error: "forbidden" });
   on("list_presets", async () => library(deps, "list", {kind:"presets"}));
   on("read_preset", async args => library(deps, "read", {kind:"presets",name:args.name}));
   on("list_saves", async args => library(deps, "saves", { id: args.id }));

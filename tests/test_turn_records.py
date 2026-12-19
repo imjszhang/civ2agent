@@ -260,6 +260,52 @@ class TurnRecords(unittest.TestCase):
         self.assertEqual(self.rows()[0]["snapshot"]["dialog"]["title"], "科技")
         self.assertTrue(self.rows()[0]["snapshot"]["tiles"])
 
+    def test_explicit_page_recovery_saves_only_after_the_underlying_city_is_clear(self):
+        # The operator takes a new lease after the managed agent has stopped.
+        # Replaying a player intent here would misattribute the recovery.
+        self.session["record_mode"] = "managed"
+        fixture.session.save(self.path, self.session)
+        city = dict(city=0, name="罗马", modal=True)
+        def show_advisor():
+            before = self.board
+            self.board = dict(fixture.recording_board(2), dialog=fixture.dialog("内政顾问"),
+                              city_window=city, dialog_id="4242-1")
+            return receipts.receipt("end-turn", {"ok": True}, before, self.board, "applied", True)
+
+        with patch.dict(os.environ, CIV2_ACTION_DIGEST="a"*64):
+            advance = self.act("next", show_advisor)
+        self.assertTrue(advance["turn_advanced"])
+        self.assertEqual(advance["checkpoint"]["error"], "modal_open")
+        self.board.update(dialog=fixture.dialog("科技进展"), dialog_id="4242-2")
+        def page(name, window, after):
+            def dispatch():
+                before = self.board
+                self.board = after
+                return receipts.receipt(name, {"ok":True}, before, self.board, "applied", True)
+            with patch.dict(os.environ, CIV2_REQUEST_ID=name+"-"+window, CIV2_ACTION_SOURCE="page"):
+                return turn_records.act(name, dict(expected_turn=2, expected_pid=4242, dialog_id=window),
+                                        dispatch, lambda *a, **kw: self.board.copy())
+        stale = page("respond", "4242-1", None)
+        self.assertEqual(stale["error"], "stale_dialog")
+        self.assertFalse(stale["dispatched"])
+        city_only = dict(self.board, dialog=None, dialog_id="4242-3")
+        reply = page("respond", "4242-2", city_only)
+        self.assertTrue(reply["dispatched"])
+        self.assertEqual(reply["checkpoint"]["error"], "modal_open")
+        self.assertFalse((self.path/"saves/T0002.SAV").exists())
+        clear = fixture.recording_board(2)
+        with self.host.game({"ok":True, "in_game":True}, clear):
+            closed = page("close-city", "4242-3", clear)
+        self.assertTrue(closed["checkpoint"]["verified"])
+        self.assertEqual(closed["checkpoint"]["latest_save"], "T0002.SAV")
+        files = {p.relative_to(self.path).as_posix():p.read_bytes() for p in (self.path/"executions").iterdir()}
+        rows = record_check.ordered_rows(files, self.path.name, mode="managed")
+        self.assertEqual([r["turn"] for r in rows if r["kind"]=="arrival"], [2])
+        self.assertEqual([(r["source"],r["command"],"action_digest" in r) for r in rows if r["kind"]=="intent"],
+                         [("mcp","end-turn",True), ("page","respond",False), ("page","close-city",False)])
+        self.assertEqual(record_check.unresolved(rows), [])
+        self.assertEqual(self.pause()["seq"], len(rows))
+
     def test_lost_reply_cannot_be_reported_as_a_refusal_or_retried(self):
         send = Mock(side_effect=OSError("lost reply"))
         out = self.act("once", send)

@@ -5,6 +5,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
+import { checkpointDialog, dialogTarget, type CheckpointDialog } from "./checkpoint-dialog.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
@@ -33,6 +34,7 @@ type Grant = {
   turn_limit?: number; action_turn_limit?: number;
   claimedVia?: () => boolean;
   lastSwitch?: { request: SwitchRequest; epoch: string };
+  checkpoint?: CheckpointDialog & { via?: () => boolean };
 };
 
 const denied = (error: string): CliResult => ({ ok: false, error, admitted: false, dispatched: false });
@@ -250,7 +252,34 @@ export class PlayerLifecycle {
     } catch { return denied("registry_error"); }
   }
 
-  control(args: CliResult): CliResult {
+  /** A second, uncached DLL sample closes the gap between observing a window
+   * and registering its answer. Recheck all ownership and identity conditions
+   * synchronously after the read. No client-supplied sample is accepted. */
+  async controlLive(args: CliResult): Promise<CliResult> {
+    const g = this.current;
+    if (args.op !== "register" || !g?.checkpoint?.observed || !this.deps.readMenu ||
+        args.id !== g.task.memory.match?.id || args.instance_id !== g.task.memory.match?.instance_id ||
+        args.turn !== g.checkpoint.turn || args.action !== g.checkpoint.observed.action ||
+        args.task_id !== g.task.task_id || args.generation !== g.task.generation ||
+        this.busy || this.exclusive || !this.checkpointLive(g, g.checkpoint)) return this.control(args);
+    let menu: CliResult;
+    this.busy++;
+    this.exclusive = true;
+    try { menu = await this.deps.readMenu(); }
+    catch { return denied("recovery_required"); }
+    finally { this.busy--; this.exclusive = false; }
+    if (this.current !== g) return denied("wrong_generation");
+    return this.applyControl(args, menu);
+  }
+
+  private checkpointLive(g: Grant, p: NonNullable<Grant["checkpoint"]>) {
+    return !this.broken && !g.stopping && this.now() < g.expires && g.scope.ownsLease() &&
+      g.claimedVia === p.via && (!p.via || p.via()) && this.deps.gate.receiptLive(p.epoch, p.request);
+  }
+
+  control(args: CliResult): CliResult { return this.applyControl(args); }
+
+  private applyControl(args: CliResult, menu?: CliResult): CliResult {
     const { task_id, op, request_id, token_sha256, turn_limit, action_turn_limit, ttl_seconds = 2700 } = args;
     if (!this.admin.trim()) return denied("forbidden");
     if (this.broken) return denied("registry_error");
@@ -307,8 +336,11 @@ export class PlayerLifecycle {
       } else {
         if (!task || this.current?.task !== task) return denied("wrong_game");
         if (op === "register") {
-          const result = this.register(this.current, status, args);
-          if (!result.ok) return result;
+          const result = this.register(this.current, status, args, menu);
+          // Retire both ids for a conclusive refusal, without reserving a
+          // game action. A new observation must use a new pair of ids.
+          if (result.error === "stale_dialog") this.db.controls.push(String(result.action_request_id));
+          else if (!result.ok) return result;
           this.db.controls.push(request_id);
           this.persist();
           return { ...status, ...result, request_id };
@@ -330,10 +362,12 @@ export class PlayerLifecycle {
 
   /** Register one player-facing request. A registration never grants game control.
    * Persist only a digest of the approved parameters, before translating object refs. */
-  private register(g: Grant, status: CliResult, args: CliResult): CliResult {
+  private register(g: Grant, status: CliResult, args: CliResult, menu?: CliResult): CliResult {
     const task = g.task;
     const { action, action_request_id: request, parameters, id, instance_id, turn } = args;
     const match = task.memory.match;
+    if (args.grant_request_id !== undefined && args.grant_request_id !== task.grant_request_id)
+      return denied("wrong_generation");
     if (task.record_mode !== "managed" || !status.granted || !status.held_by_task || this.deps.gate.desktopPaused)
       return denied("forbidden");
     if (this.busy || status.busy || this.exclusive || task.pending) return denied("busy");
@@ -354,28 +388,40 @@ export class PlayerLifecycle {
     if (journal.journal_error || (journal.recovery_required && !(answer && journal.unresolved.every(w =>
       w.id === id && w.instance_id === instance_id && w.requires_response === true &&
       (!w.dialog_id || w.dialog_id === payload.dialog_id))))) return denied("recovery_required");
-    if (status.status !== "active") {
-      // A dialog can already show the next turn while its checkpoint is pending.
-      // Only an answer to that live dialog may precede the checkpoint.
-      const last = journal.last_write;
-      if (!answer || !last?.requires_response || last.id !== id || last.instance_id !== instance_id ||
-          last.turn_after !== turn || (last.dialog_id && last.dialog_id !== payload.dialog_id))
-        return denied("recovery_required");
-      const dir = path.join(this.deps.gamesDir, match.id);
-      const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
-      if (lock.id !== id || lock.instance_id !== instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
-          s.id !== id || s.instance_id !== instance_id || s.game_pid !== match.game_pid ||
-          s.created !== task.created || s.title !== match.title || !matchesFormat(dir, s, task.record_mode) ||
-          s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1)
-        return denied("wrong_game");
-    }
     if (journal.requested_write || this.db.controls.includes(request) ||
         this.db.tasks.some(t => t.registrations?.some(r => r.request_id === request))) return denied("duplicate_request");
     const lease_revision = gate.view().revision;
-    const registrations = task.registrations ??= [];
+    const registrations = task.registrations ?? [];
     if (registrations.some(r => r.generation === task.generation && !r.consumed && r.lease_revision === lease_revision))
       return denied("registration_pending");
     const action_digest = fingerprint("mcp", action, payload);
+    if (status.status !== "active" || g.checkpoint) {
+      const p = g.checkpoint;
+      const last = journal.last_write;
+      if (status.status !== "recovery_required" || !answer || !p || p.turn !== turn ||
+          !p.observed || p.observed.id !== payload.dialog_id || p.observed.action !== action ||
+          !last?.dialog_id || last.request_id !== p.request || last.turn_after !== turn ||
+          last.id !== id || last.instance_id !== instance_id || !this.checkpointLive(g, p) ||
+          !menu || !gate.durableReceipt(p.request) || (p.arrival !== p.request && !gate.durableReceipt(p.arrival)))
+        return denied("recovery_required");
+      const dir = path.join(this.deps.gamesDir, match.id);
+      const lock = read(path.join(this.deps.gamesDir, ".active")), s = read(path.join(dir, "session.json"));
+      const head = read(path.join(dir, "executions", "head.json"));
+      if (lock.id !== id || lock.instance_id !== instance_id || path.resolve(lock.dir) !== path.resolve(dir) ||
+          s.id !== id || s.instance_id !== instance_id || s.game_pid !== match.game_pid ||
+          s.created !== task.created || s.title !== match.title || !matchesFormat(dir, s, task.record_mode) ||
+          s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1 ||
+          s.saved_turn !== s.turn || !save(s.latest_save, s.turn) || head.seq !== p.sequence || !sha.test(head.hash))
+        return denied("wrong_game");
+      const target = dialogTarget(menu, match, p, gate);
+      if (!target) return denied("recovery_required");
+      if (target.id !== p.observed.id) {
+        delete p.observed;
+        return { ...denied("stale_dialog"), registered: false, action_request_id: request, action_digest };
+      }
+      if (target.action !== action) return denied("recovery_required");
+    }
+    task.registrations = registrations;
     registrations.push({ generation: task.generation, request_id: request, action_digest, lease_revision, consumed: false });
     return { ok: true, registered: true, action_request_id: request, action_digest };
   }
@@ -420,13 +466,17 @@ export class PlayerLifecycle {
     const refused = this.blocked(g, name, args);
     if (refused) return refused;
     if (name === "read_game") return { ...await authorize(run), ...this.budget(g) };
-    const exclusive = writes.has(name) || ["claim", "release", "recover_game"].includes(name);
+    const checkpoint = g.checkpoint;
+    const exclusive = writes.has(name) || ["claim", "release", "recover_game"].includes(name) || !!checkpoint;
     if (this.exclusive || (exclusive && this.busy)) return denied("busy");
     const task = g.task;
     if (task.pending && name !== "release") return denied("recovery_required");
     this.busy++;
     this.exclusive = exclusive;
     try {
+      // Only a fresh, successful player dialog read can establish a target.
+      if (checkpoint && ["dialog", "state", "status", "recover_game", "release"].includes(name))
+        delete checkpoint.observed;
       // Giving up the lease cannot settle (or erase) an uncertain operation.
       if (name === "release") return await authorize(run);
       let intent: SwitchRequest | undefined;
@@ -446,6 +496,11 @@ export class PlayerLifecycle {
             if (registration.action_digest !== fingerprint("mcp", name, args))
               return { ...denied("registration_mismatch"), request_id };
             if (registration.consumed || prior) return { ...denied("duplicate_request"), request_id };
+            // Registration has already succeeded. A later refusal must never
+            // look like a safe, pre-registration stale_dialog response.
+            if (checkpoint && (!this.checkpointLive(g, checkpoint) || g.claimedVia !== transportLive ||
+                checkpoint.observed?.action !== name || checkpoint.observed.id !== args.dialog_id))
+              return { ...denied("recovery_required"), request_id };
             registration.consumed = true;
           } else if (registration) return { ...denied("registration_mismatch"), request_id };
           if (!prior) {
@@ -468,10 +523,14 @@ export class PlayerLifecycle {
         // Renewing the same lease from another transport must not transfer
         // the old transport's right to complete a lost lifecycle call.
         g.lastSwitch = undefined;
+        if (checkpoint && g.claimedVia !== transportLive) delete checkpoint.observed;
         g.claimedVia = transportLive;
       }
       const memory = scope.snapshot();
       const match = memory.match;
+      if (name === "dialog" && checkpoint && match?.turn === checkpoint.turn &&
+          g.claimedVia === transportLive && this.checkpointLive(g, checkpoint))
+        checkpoint.observed = dialogTarget(result, match, checkpoint);
       if (match && !task.memory.match) {
         const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
         if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(path.join(this.deps.gamesDir, match.id), row, task.record_mode) ||
@@ -488,6 +547,12 @@ export class PlayerLifecycle {
           sealSwitch(intent, result);
           if (g.claimedVia === transportLive && scope.ownsLease())
             g.lastSwitch = { request: intent, epoch: this.deps.gate.epoch() };
+        }
+        if (task.pending && task.record_mode === "managed") {
+          const pending = actions.has(name) && g.claimedVia === transportLive && scope.ownsLease()
+            ? checkpointDialog(this.deps.gate, memory, name, task.pending.request_id, result, checkpoint)
+            : undefined;
+          g.checkpoint = pending && { ...pending, via: transportLive };
         }
         task.memory = memory;
         delete task.pending;

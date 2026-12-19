@@ -47,8 +47,10 @@ function simulated(t) {
       }
       if (op==='register') {
         const {id,instance_id,turn,action,action_request_id} = args;
-        const action_digest = digest(JSON.stringify(['mcp',action,{...args.parameters,id,instance_id,turn}]));
-        return {...r,registered:true,action_request_id,action_digest};
+        const action_digest = digest(JSON.stringify(['mcp',action,{...args.parameters,id,instance_id,turn}],
+          (_,v)=>v && typeof v==='object' && !Array.isArray(v)
+            ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v));
+        return {...r,registered:true,action_request_id,action_digest,request_id:args.request_id,held_by_task:r.held};
       }
       if (op==='stop' || op==='revoke') assert.equal(args.generation,r.generation);
       if (op==='stop') { r.stopping = true; r.rotating = args.rotate===true; }
@@ -632,6 +634,7 @@ test('a lost managed registration reply cannot be accepted as a resumable handof
   }});
   const failed=await runTask(config);
   assert.equal(failed.reason,'registration_failed');
+  assert.equal(failed.segments[0].registrationFailure.code,'registration_unknown');
   assert.equal(failed.status,'recovery_required');
   await assert.rejects(runTask({...config,op:'reconcile'}),/private_verification_failed/);
   const protectedTask=await runTask({...config,op:'protect',verifyPrivate:undefined});
@@ -640,6 +643,100 @@ test('a lost managed registration reply cannot be accepted as a resumable handof
   assert.equal(protectedTask.turn,1);
   assert.equal(protectedTask.sequence,0);
   assert.equal(calls.filter(c=>c==='register').length,1);
+});
+
+function staleWindow(t,{override={},applied=true,observe=true,intermediate=false}={}){
+  const {config,calls}=simulated(t);
+  const control=config.control;
+  let receipt;
+  Object.assign(config,{recordMode:'managed',target:2,changeAt:undefined,
+    async control(args){
+      const ack=await control(args);
+      if(args.op!=='register' || args.parameters.dialog_id!=='B')return ack;
+      return {...ack,ok:false,error:'stale_dialog',admitted:false,registered:false,
+        dispatched:false,status:'recovery_required',recovery_required:true,...override};
+    },
+    async interrupt({input,emit,r,state,identity,rid}){
+      const advance=rid();
+      await input.register({...identity(),action:'end-turn',parameters:{},action_request_id:advance});
+      r.turn++;
+      await emit('end-turn',{request_id:advance,turn_before:1,turn_after:2,turn_advanced:true,
+        dispatched:true,action_applied:applied,requires_response:true,record_seq:++r.seq,
+        game_pid:r.game_pid,recovery_required:false,effect:'applied',
+        checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
+      const dialog=async (dialog_id,placeholder=false)=>{
+        await emit('dialog',{...identity(),dialog_id,in_game:true,dialog:placeholder?null:{title:'private dialog'},
+          city_window:{name:null,city:null,modal:true},tax_window:null});
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+      };
+      const register=(dialog_id,action_request_id)=>input.register({...identity(),action:'respond',
+        parameters:{dialog_id,option:0},action_request_id});
+      if(intermediate){
+        const first=rid();
+        await dialog('A');
+        await register('A',first);
+        await emit('respond',{request_id:first,turn_before:2,turn_after:2,turn_advanced:false,
+          dispatched:true,action_applied:true,requires_response:true,record_seq:++r.seq,
+          game_pid:r.game_pid,recovery_required:false,effect:'partial',
+          checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
+      }
+      await dialog('B');
+      receipt=await register('B',rid());
+      if(intermediate || observe==='lock')await dialog('placeholder',true);
+      if(observe==='lock')await input.register({...identity(),action:'close-city',
+        parameters:{dialog_id:'placeholder'},action_request_id:rid()});
+      if(observe)await dialog('C');
+      const response=rid();
+      await register('C',response);
+      r.latest_save='T0002.SAV';
+      await emit('respond',{request_id:response,turn_before:2,turn_after:2,turn_advanced:false,
+        dispatched:true,action_applied:true,requires_response:false,record_seq:++r.seq,
+        checkpoint:{ok:true,verified:true,...identity(),latest_save:r.latest_save}});
+      await state();
+    }});
+  return {config,calls,receipt:()=>receipt,path:join(config.dir,'A','registration-refusals.jsonl')};
+}
+
+test('a bound stale refusal before registration consumes no action and requires a fresh observation',async t=>{
+  const {config,calls,receipt,path}=staleWindow(t,{intermediate:true});
+  const done=await runTask(config);
+  assert.equal(done.status,'paused',done.reason);
+  assert.equal(done.sequence,3);
+  assert.equal(calls.filter(c=>c==='register').length,4);
+  const proof=JSON.parse(readFileSync(path));
+  assert.deepEqual(receipt(),{ok:false,error:'stale_dialog',registered:false,dispatched:false,
+    action_request_id:proof.action_request_id,action_digest:proof.action_digest,receiptHash:digest(JSON.stringify(proof))});
+  assert.equal(proof.grant_request_id,done.segments[0].grant_request_id);
+  assert.doesNotMatch(JSON.stringify(proof),/private dialog|dialog_id|parameters/);
+  const successes=readFileSync(join(config.dir,'A','registrations.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(successes.length,3);
+  assert(!successes.some(r=>r.action_request_id===proof.action_request_id));
+  const events=readFileSync(join(config.dir,'A','events.jsonl'),'utf8');
+  assert.doesNotMatch(events,/private dialog|dialog_id|placeholder/);
+  const rechecks=events.trim().split('\n').map(JSON.parse).filter(r=>r.reobserved_action_request_id);
+  assert.equal(rechecks.length,1);
+  assert.equal(rechecks[0].name,'read_game');
+  assert.equal(rechecks[0].phase,'completed');
+  assert.equal(rechecks[0].reobserved_action_request_id,proof.action_request_id);
+  assert.equal(rechecks[0].reobserved_dialog_sha256,digest('C'));
+  assert.ok(rechecks[0].time>=proof.time);
+});
+
+test('ambiguous, unowned or unproven registration stops without repeating the action',async t=>{
+  for(const [opts,code='registration_unknown'] of [
+    [{override:{registered:true}}],[{override:{request_id:'different'}}],[{override:{held_by_task:false}}],
+    [{applied:false}],[{observe:false}],[{observe:'lock'}],[{override:{error:'forbidden'}},'registration_authority_lost'],
+    [{override:{error:'busy'}},'registration_denied']]){
+    const {config,calls,path}=staleWindow(t,opts);
+    const failed=await runTask(config);
+    assert.equal(failed.status,'recovery_required');
+    assert.equal(failed.reason,'registration_failed');
+    assert.equal(failed.segments[0].registrationFailure.code,code);
+    assert.equal(existsSync(path),opts.observe===false || opts.observe==='lock');
+    assert.doesNotMatch(readFileSync(join(config.dir,'A','events.jsonl'),'utf8'),/reobserved_/);
+    assert.equal(calls.filter(c=>c==='register').length,2);
+  }
 });
 
 test('a final pause with bad private evidence stays unverified, generic requires no verifier',async t=>{

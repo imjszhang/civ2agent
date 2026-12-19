@@ -1,0 +1,69 @@
+/** A confirmed advance can precede its save while the game opens a series of
+ * windows. Keep this evidence only for the lifetime of the originating grant.
+ * Never change the journal's historical dialog_id to describe a later window. */
+import type { CliResult } from "./cli.js";
+import type { Gate } from "./gate.js";
+import type { Match, PlayerMemory } from "./player.js";
+
+export type CheckpointDialog = {
+  arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
+  observed?: { id: string; action: string };
+};
+
+const object = (v: unknown): v is CliResult => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** The DLL increments this process-local generation for the entire window
+ * stack. A city underneath an advisor is not the target of the response. */
+export function dialogTarget(menu: CliResult, match: Match, pending: CheckpointDialog, gate?: Gate) {
+  if (menu.ok !== true || menu.in_game !== true || menu.game_pid !== match.game_pid ||
+      menu.turn !== match.turn || menu.desktop_paused || menu.unidentified_modal ||
+      (menu.instance_id !== undefined && menu.instance_id !== match.instance_id)) return;
+  if (gate && (!object(menu.lease) || typeof menu.lease.client !== "string" ||
+      menu.lease.client !== gate.holderName())) return;
+  const { dialog_id: id, dialog, city_window: city, tax_window: tax } = menu;
+  if (typeof id !== "string" || !validWindow(id, match) || windowGeneration(id) < pending.latestWindow) return;
+  pending.latestWindow = windowGeneration(id);
+  if (object(dialog)) return { id, action: "respond" };
+  if (dialog !== null) return;
+  // During a transition the lock alone can be present with null city/name.
+  // A player's opaque city reference can be null, but the raw DLL slot cannot.
+  if (object(city) && city.modal === true && typeof city.name === "string" && city.name.trim() &&
+      tax === null && (!gate || (Number.isSafeInteger(city.city) && Number(city.city) >= 0)))
+    return { id, action: "close-city" };
+  if (object(tax) && city === null) return { id, action: "rates" };
+}
+
+function validWindow(id: string, match: Match) {
+  return id.startsWith(match.game_pid + "-") && /^\d+-[1-9]\d*$/.test(id) &&
+    Number.isSafeInteger(windowGeneration(id));
+}
+
+const windowGeneration = (id: string) => Number(id.split("-")[1]);
+
+export function checkpointDialog(gate: Gate, memory: PlayerMemory, command: string, request: string,
+    result: CliResult, previous?: CheckpointDialog): CheckpointDialog | undefined {
+  const { match } = memory;
+  const cp = result.checkpoint, sequence = result.record_seq;
+  if (!match || result.ok !== true || result.game_pid !== match.game_pid ||
+      result.request_id !== request || !memory.requests.includes(request) ||
+      result.record_error || result.unidentified_modal || result.recovery_required !== false ||
+      typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence <= 0 ||
+      !object(cp) || cp.ok !== false || cp.verified !== false || cp.pending !== true ||
+      cp.error !== "modal_open" || cp.turn !== match.turn) return;
+  const last = gate.writeStatus().last_write;
+  if (!last || last.request_id !== request || last.command !== command || last.source !== "mcp" ||
+      last.id !== match.id || last.instance_id !== match.instance_id || last.turn_after !== match.turn ||
+      last.status !== "completed" || last.phase !== "returned" || last.ok !== true ||
+      last.dispatched !== true || last.acknowledgement !== false || last.action_applied !== true ||
+      (last.effect !== "applied" && !(previous && command === "respond" && last.effect === "partial")) ||
+      last.requires_response !== true ||
+      !last.dialog_id || !validWindow(last.dialog_id, match) || last.turn !== last.turn_before) return;
+  const epoch = gate.epoch();
+  if (!gate.receiptLive(epoch, request)) return;
+  const latestWindow = windowGeneration(last.dialog_id);
+  if (last.turn_advanced === true && last.turn_before === match.turn - 1 && !previous)
+    return { arrival: request, request, epoch, turn: match.turn, sequence, latestWindow };
+  if (previous?.turn === match.turn && previous.sequence < sequence && latestWindow >= previous.latestWindow &&
+      previous.observed?.action === command && last.turn_before === match.turn && last.turn_advanced === false)
+    return { arrival: previous.arrival, request, epoch, turn: match.turn, sequence, latestWindow };
+}

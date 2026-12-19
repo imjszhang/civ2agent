@@ -202,6 +202,7 @@ export class PlayerScope {
     const current = match && !match.pausedSave && match.id === snapshot.id &&
       match.instance_id === snapshot.instance_id && match.game_pid === snapshot.process_id;
     const own = this.lease && gate.owns(this.lease, "mcp");
+    const remaining = own && this.lease ? gate.remainingLeaseMs(this.lease, "mcp") : undefined;
     const requested = typeof request === "string" && this.requests.has(request)
       ? gate.writeStatus(request).requested_write : null;
     // Never return the cached board. Only a request issued by this credential
@@ -211,6 +212,7 @@ export class PlayerScope {
         "turn_advanced effect action_applied raw_ok error raw_error dispatched acknowledgement resolved requires_response dialog_id") : null;
     return { ok: true, busy: !!gate.activity() || snapshot.busy || (!current && (snapshot.inGame || !!snapshot.id)),
       holder: own ? view.holder : view.holder ? "occupied" : null, source: view.source,
+      ...(remaining !== undefined && { lease_remaining_ms: remaining }),
       connected: snapshot.connected, inGame: snapshot.inGame, running: snapshot.running,
       recovery_required: view.recovery_required, pending_dialog: view.pending_dialog,
       ...(current && { id: match.id, instance_id: match.instance_id, fresh: snapshot.fresh,

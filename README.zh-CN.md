@@ -197,9 +197,9 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.9.1.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.10.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
-客户端 2.9.1 在领取租约前核对受限玩家能力。改产后可能留下 `modal: false` 的城市窗口。先确认本方城市身份及当前关闭权限。同回合和跨回合的窗口应答均按 `dialog.window_actions` 核验。只有明确未登记且未派发的旧窗口意图才可废弃并重读。已推进回合的窗口自行消失时，原授权玩家可用 `settle_checkpoint` 核实并补齐这一回合缺少的存档。读取不会触发存盘。
+客户端 2.10.0 要求 `lease_timing=1`。持有人可只读查询剩余租期和授权时间，查询不会续租。客户端在领取租约前核对受限玩家能力。改产后可能留下 `modal: false` 的城市窗口。先确认本方城市身份及当前关闭权限。同回合和跨回合的窗口应答均按 `dialog.window_actions` 核验。只有明确未登记且未派发的旧窗口意图才可废弃并重读。已推进回合的窗口自行消失时，原授权玩家可用 `settle_checkpoint` 核实并补齐这一回合缺少的存档。读取不会触发存盘。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 

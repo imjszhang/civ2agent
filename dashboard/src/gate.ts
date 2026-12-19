@@ -219,6 +219,16 @@ export class Gate {
     return this.holder?.source === source && this.holder.lease === lease;
   }
 
+  /** Read-only, relative to the gateway clock. A write in flight has no
+   * idle deadline until it settles. Never reveal another caller's window. */
+  remainingLeaseMs(lease: string, source: GateSource): number | undefined {
+    const current = this.holder;
+    if (this.current || !current || current.lease !== lease || current.source !== source) return;
+    const elapsed = this.now() - current.touched;
+    if (elapsed < 0 || elapsed >= this.idleMs || !Number.isSafeInteger(this.idleMs)) return;
+    return this.idleMs - elapsed;
+  }
+
   /** Receipt inspection must never expire, renew, or transfer a lease. */
   receiptLive(epoch: string, requestId: string): boolean {
     return !this.current && !this.sideWrites && !this.recoveryRequired &&

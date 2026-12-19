@@ -2,7 +2,7 @@
 
 下文均为玩家程序的职责。每段打开一个真实 MCP 会话，本段内的各次模型调用仅用于决策。可信程序为本段单独签发短期凭据，向实际网关发送带 Bearer 的 HEAD /mcp，必须返回 204 和 X-Civ2-Access 为 player。不要将凭据放入报告、提示词、网址或任务记录。
 
-通过同一玩家连接读取 server_info。核实 access=player、protocol=6、player_view=1、execution_records=2、lifecycle_receipts=1、game_reports=1、record_mode 与本段授权一致，并核对工具列表。检查 read_game、list_games 和 game_status。不可跨局接管。
+通过同一玩家连接读取 server_info。核实 access=player、protocol=6、player_view=1、execution_records=2、lifecycle_receipts=1、game_reports=1、lease_timing=1、record_mode 与本段授权一致，并核对工具列表。检查 read_game、list_games 和 game_status。不可跨局接管。持有写租约时，read_game 提供 lease_remaining_ms 及 grant_remaining_ms。按较短者预留收尾时间，只读查询不会续租。
 
 ## 局面与可见性
 

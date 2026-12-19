@@ -89,7 +89,7 @@ function simulated(t) {
         }
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,game_reports:1,record_mode:s.recordMode});
+      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,game_reports:1,lease_timing:1,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});

@@ -398,6 +398,8 @@ npm start
 
 继续当前段还要求请求摘要一致，原进程持有的原会话、租约与授权仍然有效，`live=true`，且游戏及存档状态符合预期。退出后仍要核实释放和撤权。重启后查询结果不授予控制权。不得使用 `status` 的未决字段消失或最后一条写入来推定本次操作成功。
 
+网关声明 `server_info.lease_timing=1`。受限玩家的 `read_game` 返回服务时钟下的 `grant_remaining_ms`。写租约有效且没有正在执行的写操作时，仅向当前持有人提供 `lease_remaining_ms`。两者是采样时的剩余毫秒数，读取不会刷新租期。调用方应扣除往返耗时和清理所需时间，持有权、授权、现场和任务预算仍须在执行前复核。该信息属于可信客户端，禁止透传给游戏模型。
+
 全网关同一时刻只签发一段有效授权。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
 
 #### 独立执行记录 v2

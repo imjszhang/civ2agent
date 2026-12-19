@@ -514,6 +514,7 @@ export class PlayerLifecycle {
   private budget(g: Grant) {
     const turn = g.task.memory.match?.turn ?? 0;
     return { turn_limit: g.turn_limit, action_turn_limit: g.action_turn_limit, protect: g.protect,
+      grant_remaining_ms: Math.max(0, g.expires - this.now()),
       expires_at: new Date(g.expires).toISOString(), stopping: g.stopping, rotating: g.rotating,
       turn_limit_reached: g.turn_limit !== undefined && turn >= g.turn_limit };
   }

@@ -94,11 +94,18 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
     assert.equal((await fetch(server.url + "/tools", { headers: { authorization: "Bearer " + admin } })).status, 200);
     assert.equal((await player.call("list_games")).games.length, 0);
     assert.equal((await player.call("game_status")).error, "illegal");
+    assert.equal(info.lease_timing, 1);
+    assert.equal((await player.call("read_game")).lease_remaining_ms, undefined);
     const lease = (await player.call("claim", { client: "first" })).lease;
+    const timing = await player.call("read_game");
+    assert.ok(timing.lease_remaining_ms > 0 && timing.lease_remaining_ms <= options.idleMs);
+    assert.ok(Number.isSafeInteger(timing.grant_remaining_ms) && timing.grant_remaining_ms > 0);
+    assert.equal(timing.lease, undefined);
     assert.equal((await player.call("resume_game", { id, lease, request_id: "r1" })).error, "forbidden");
     assert.equal((await player.call("list_saves", { id })).error, "forbidden");
     await player.call("release", { lease });
     const adminLease = (await owner.call("claim", { client: "owner" })).lease;
+    assert.equal((await player.call("read_game")).lease_remaining_ms, undefined);
     assert.equal((await player.call("release", { lease: adminLease })).error, "forbidden");
     assert.equal((await owner.call("release", { lease: adminLease })).ok, true);
   } finally {
@@ -304,8 +311,9 @@ test("manual desktop hides same-process boards until the trusted recheck complet
       assert.equal(result.error, "desktop_paused");
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_SAMPLE/);
     }
-    const {expires_at, stopping, protect, rotating, turn_limit, action_turn_limit, turn_limit_reached, ...info} =
+    const {grant_remaining_ms, expires_at, stopping, protect, rotating, turn_limit, action_turn_limit, turn_limit_reached, ...info} =
       await invoke("read_game", { request_id: "other" }, run);
+    assert.ok(typeof grant_remaining_ms === "number" && Number.isSafeInteger(grant_remaining_ms) && grant_remaining_ms > 0);
     assert.deepEqual(info,
       { ok: true, busy: true, desktop_paused: true, desktop: { phase }, recovery_required: true });
   }
@@ -797,4 +805,21 @@ test("admin can corroborate scoped start, close and resume over MCP, only on the
   const renewed = await other.call("claim", { client:"test", lease:b.lease });
   assert.equal(renewed.lease,b.lease);
   assert.deepEqual(await b.query("reload-1"),{...verified,live:false});
+});
+
+test("remaining lease is owner-only, read-only and never refreshes the idle timer", () => {
+  let now = 1000;
+  const gate = new Gate(5000, () => now);
+  const { lease } = gate.claim("holder", "mcp");
+  assert.equal(typeof lease, "string");
+  assert.equal(gate.remainingLeaseMs(lease as string, "mcp"), 5000);
+  now += 2000;
+  assert.equal(gate.remainingLeaseMs("another", "mcp"), undefined);
+  assert.equal(gate.remainingLeaseMs(lease as string, "mcp"), 3000);
+  now += 2999;
+  assert.equal(gate.remainingLeaseMs(lease as string, "mcp"), 1);
+  now++;
+  assert.equal(gate.remainingLeaseMs(lease as string, "mcp"), undefined);
+  assert.equal(gate.owns(lease as string, "mcp"), false);
+  assert.equal(gate.claim("holder", "mcp", lease as string).ok, false);
 });

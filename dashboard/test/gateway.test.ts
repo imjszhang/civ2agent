@@ -98,12 +98,17 @@ test("ongoing writes prevent expiry, and an expired lease cannot be taken over",
   assert.equal(gate.begin("start_game", "", "mcp").error, "illegal");
   const first = gate.claim("甲", "mcp");
   const revision = gate.view().revision;
+  assert.equal(gate.remainingLeaseMs(String(first.lease), "page"), undefined);
   assert.equal(gate.begin("start_game", String(first.lease), "mcp").ok, true);
+  assert.equal(gate.remainingLeaseMs(String(first.lease), "mcp"), undefined);
   now = 10_000;
+  assert.equal(gate.remainingLeaseMs(String(first.lease), "mcp"), undefined);
   assert.equal(gate.claim("乙", "mcp").error, "busy");
   assert.equal(gate.takeover(revision).error, "busy");
   gate.end("start_game", { ok: true });
+  assert.equal(gate.remainingLeaseMs(String(first.lease), "mcp"), 500);
   now += 499;
+  assert.equal(gate.remainingLeaseMs(String(first.lease), "mcp"), 1);
   assert.equal(gate.view().revision, revision);
   now++;
   assert.equal(gate.takeover(revision).error, "changed");

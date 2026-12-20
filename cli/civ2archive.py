@@ -429,7 +429,7 @@ def _visible_execution(row, verified):
         out["snapshot"] = _visible_board(row["snapshot"])
         verified = out["snapshot"].get("player_view") == 1
     if verified:
-        out.update(_pick(row, "dialog_id"))
+        out.update(_pick(row, "dialog_id expired_dialog_id"))
         out.update(_visible_windows(row))
         if isinstance(row.get("context"), dict):
             out["context"] = _visible_windows(row["context"])

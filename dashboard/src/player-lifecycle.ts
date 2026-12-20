@@ -5,13 +5,15 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
-import { checkpointDialog, clearMenu, dialogTarget, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
+import { checkpointDialog, clearMenu, dialogTarget, retiredWindow, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
+import { windowRefusalHead } from "./arrival-proof.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
 import { inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
 import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
+type WindowGuard = { target: WindowTarget; prefix: CliResult; native: CliResult; revision: number };
 type Registration = {
   generation: number; request_id: string; action_digest: string; lease_revision: number;
   consumed: boolean;
@@ -308,7 +310,8 @@ export class PlayerLifecycle {
     const match = task.memory.match;
     const gate = this.deps.gate;
     const last = gate.writeStatus().last_write;
-    if (!match || !p || p.turn !== match.turn || !last?.dialog_id || last.request_id !== p.request ||
+    if (!match || !p || p.turn !== match.turn || !last || last.request_id !== p.request ||
+        (p.expired ? last.error !== "stale_dialog" || last.dispatched !== false : !last.dialog_id) ||
         last.turn_after !== match.turn || last.id !== match.id || last.instance_id !== match.instance_id ||
         !this.checkpointLive(g, p) || !gate.durableReceipt(p.request) ||
         (p.arrival !== p.request && !gate.durableReceipt(p.arrival))) return "recovery_required";
@@ -321,6 +324,31 @@ export class PlayerLifecycle {
         s.review_only || s.progress_gap || s.status !== "active" || s.turn !== match.turn - 1 ||
         s.saved_turn !== s.turn || !save(s.latest_save, s.turn) || head.seq !== p.sequence || head.hash !== p.hash)
       return "wrong_game";
+  }
+
+  /** Retain only the original authorization and proven arrival. A guard
+   * refusal is never itself an advance, a fresh observation or a save. */
+  private retireWindow(g: Grant, guard: WindowGuard, memory: PlayerMemory, request: string, name: string,
+      args: CliResult, result: CliResult, via?: () => boolean) {
+    const { match } = memory, { task, checkpoint } = g, { gate, gamesDir } = this.deps;
+    const floor = match && retiredWindow(result, match, guard.target);
+    const cp = result.checkpoint as CliResult | undefined;
+    if (!floor || !match || g !== this.current || g.stopping || g.rotating || g.protect ||
+        g.claimedVia !== via || (via && !via()) || !g.scope.ownsLease() || gate.desktopPaused ||
+        gate.view().revision !== guard.revision || this.now() >= g.expires || !memory.requests.includes(request) ||
+        (cp && !(checkpoint && cp.ok === false && cp.pending === true && cp.verified === false &&
+          cp.error === "modal_open" && cp.turn === match.turn)) ||
+        (checkpoint && (checkpoint.observed?.id !== guard.target.id || checkpoint.via !== via ||
+          checkpoint.sequence !== guard.prefix.seq || checkpoint.hash !== guard.prefix.hash ||
+          !gate.durableReceipt(checkpoint.request) || !gate.durableReceipt(checkpoint.arrival)))) return false;
+    const head = windowRefusalHead(path.join(gamesDir, match.id), gate, guard.prefix, request, name, args,
+      guard.native, task.record_mode === "managed", result);
+    if (!head) return false;
+    g.cursor = { instance: match.instance_id, latestWindow: floor };
+    if (!checkpoint) return this.status(task.task_id, task).status === "active";
+    g.checkpoint = { arrival: checkpoint.arrival, request, turn: match.turn, epoch: gate.epoch(), expired: true,
+      via, latestWindow: floor, sequence: head.seq, hash: head.hash };
+    return !this.checkpointError(g);
   }
 
   private windowActions(g: Grant) {
@@ -558,6 +586,7 @@ export class PlayerLifecycle {
       // Giving up the lease cannot settle (or erase) an uncertain operation.
       if (name === "release") return await authorize(run);
       let intent: SwitchRequest | undefined;
+      let guard: WindowGuard | undefined;
       const result = await authorize(async input => {
         // Re-check after async identity checks, immediately before reserving the write.
         const refused = this.blocked(g, name, args);
@@ -581,6 +610,11 @@ export class PlayerLifecycle {
                 !this.observedAction(g, name, args) || !this.windowActions(g).includes(name))
               return denied("recovery_required");
             if (g.unchanged?.has(fingerprint("mcp", name, args))) return denied("duplicate_action");
+          }
+          if (actions.has(name) && args.dialog_id && g.observation?.target && task.memory.match) {
+            const dir = path.join(this.deps.gamesDir, task.memory.match.id);
+            guard = { target: g.observation.target, prefix: read(path.join(dir, "executions", "head.json")),
+              native: input, revision: this.deps.gate.view().revision };
           }
           if (task.record_mode === "managed" && actions.has(name)) {
             if (!registration || registration.generation !== task.generation ||
@@ -667,16 +701,22 @@ export class PlayerLifecycle {
         }
         if (task.pending) {
           delete g.observation;
-          if (args.dialog_id && actions.has(name) && result.dispatched === true && result.effect === "unchanged")
-            (g.unchanged ??= new Set()).add(fingerprint("mcp", name, args));
-          const pending = actions.has(name) && g.claimedVia === transportLive && scope.ownsLease()
-            ? checkpointDialog(this.deps.gate, memory, name, task.pending.request_id, result, checkpoint)
-            : undefined;
-          g.checkpoint = undefined;
-          if (pending && match) {
-            const head = read(path.join(this.deps.gamesDir, match.id, "executions", "head.json"));
-            if (head.seq === pending.sequence && sha.test(head.hash))
-              g.checkpoint = { ...pending, via: transportLive, hash: head.hash };
+          if (actions.has(name) && result.expired_dialog_id !== undefined) {
+            if (!guard || !this.retireWindow(g, guard, memory, task.pending.request_id, name, args, result, transportLive))
+              return { ok: false, error: "recovery_required", record_error: "unverified_window",
+                request_id: task.pending.request_id, recovery_required: true };
+          } else {
+            if (args.dialog_id && actions.has(name) && result.dispatched === true && result.effect === "unchanged")
+              (g.unchanged ??= new Set()).add(fingerprint("mcp", name, args));
+            const pending = actions.has(name) && g.claimedVia === transportLive && scope.ownsLease()
+              ? checkpointDialog(this.deps.gate, memory, name, task.pending.request_id, result, checkpoint)
+              : undefined;
+            g.checkpoint = undefined;
+            if (pending && match) {
+              const head = read(path.join(this.deps.gamesDir, match.id, "executions", "head.json"));
+              if (head.seq === pending.sequence && sha.test(head.hash))
+                g.checkpoint = { ...pending, via: transportLive, hash: head.hash };
+            }
           }
         }
         task.memory = memory;

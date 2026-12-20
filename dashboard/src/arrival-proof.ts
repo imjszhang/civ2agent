@@ -43,6 +43,50 @@ function digest(row: CliResult) {
       ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest("hex");
 }
 
+/** The CLI can reject a stale target at several read guards. A stale error
+ * from the native write path is not such a proof. Match both the public
+ * request (opaque city reference) and the journal's native arguments. */
+export function windowRefusalHead(dir: string, gate: Gate, prefix: CliResult, request: string,
+    command: string, args: CliResult, native: CliResult, managed: boolean, result: CliResult): {seq:number; hash:string} | undefined {
+  try {
+    const last = gate.writeStatus().last_write;
+    const { id, instance_id, turn, dialog_id } = args;
+    check(typeof turn === "number" && Number.isSafeInteger(turn) && turn > 0 && turn <= 9999 &&
+      typeof dialog_id === "string" && dialog_id === result.expired_dialog_id &&
+      result.session_id === id && result.instance_id === instance_id && result.request_id === request &&
+      result.admitted !== false && !result.record_error && result.recovery_required === false &&
+      !result.unidentified_modal && !result.window_resolved && !result.pending_action &&
+      last?.request_id === request && last.id === id && last.instance_id === instance_id &&
+      last.turn === turn && last.status === "completed" && last.phase === "returned" &&
+      last.command === command && last.source === "mcp" && last.digest === fingerprint("mcp", command, native) &&
+      gate.receiptLive(gate.epoch(), request) && gate.durableReceipt(request));
+    const head = JSON.parse(text(path.join(dir, "executions", "head.json")));
+    const seq = prefix.seq;
+    check(typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 &&
+      (seq === 0 ? prefix.hash === "" : hex.test(String(prefix.hash))) &&
+      head.seq === seq + 2 && head.seq === result.record_seq);
+    const suffix = rows(dir, turn, seq);
+    check(suffix.length === 2);
+    const [intent, row] = suffix;
+    check(intent.kind === "intent" && row.kind === "result" && intent.prev === prefix.hash &&
+      intent.seq === seq + 1 && row.seq === head.seq && row.prev === intent.hash && row.hash === head.hash);
+    for (const r of suffix)
+      check(r.v === 2 && r.hash === digest(r) && r.id === id && r.instance_id === instance_id &&
+        r.command === command && r.source === "mcp" && r.request_id === request);
+    const { edits, ...params } = intent.args as CliResult;
+    if (edits !== undefined) params.edit = edits;
+    check(params.dialog_id === dialog_id && fingerprint("mcp", command, {id, instance_id, turn, ...params}) === last.digest &&
+      (managed ? intent.action_digest === fingerprint("mcp", command, args) : !("action_digest" in intent)) &&
+      row.expired_dialog_id === dialog_id && row.dialog_id !== dialog_id && !row.window_resolved);
+    for (const r of [last, row, result])
+      check(r.ok === false && r.raw_ok === false && r.error === "stale_dialog" && r.raw_error === "stale_dialog" &&
+        r.dispatched === false && r.acknowledgement === false && r.effect === "blocked" && r.action_applied === false &&
+        r.turn_before === turn && r.turn_after === turn && r.turn_advanced === false &&
+        typeof r.requires_response === "boolean" && r.requires_response === row.requires_response && r.dialog_id === row.dialog_id);
+    return {seq:head.seq, hash:head.hash};
+  } catch { return; }
+}
+
 export function provesArrival(root: string, old: Receipt, current: Receipt, result: CliResult,
     args: CliResult, durable: (key: string) => Receipt | undefined): boolean {
   try {

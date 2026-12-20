@@ -819,6 +819,96 @@ test("only a newer window at registration yields a correlated, unregistered stal
   assert.equal(a.control("status").status, "active");
 });
 
+async function refusedAfterAdmission(t: TestContext, record_mode: "managed" | "generic",
+    {pending=true, replacement=false, fault=""} = {}) {
+  const a = await managed(t, pending ? modal(1) : answered(4), {record_mode});
+  await a.observe(2);
+  const request_id = "old", params = {dialog_id:"42-2", option:1};
+  if (record_mode === "managed") assert.equal((await a.register(2, request_id)).registered, true);
+  const next = replacement ? menu(3) : menu(3, clear);
+  a.setMenu(raw(next));
+  const reply = await a.mutate(a.p, "respond", a.lease, {request_id, turn:4, ...params}, async () => {
+    const result = {ok:false, raw_ok:false, error:"stale_dialog", raw_error:"stale_dialog",
+      expired_dialog_id:params.dialog_id, turn_before:4, turn_after:4, turn_advanced:false, acknowledgement:false,
+      effect:"blocked", dispatched:false, action_applied:false, requires_response:replacement,
+      dialog_id:next.dialog_id, dialog:next.dialog, city_window:next.city_window, tax_window:null};
+    const intent:CliResult = {kind:"intent", args:params, ...(record_mode === "managed" &&
+      {action_digest:fingerprint("mcp", "respond", {id,instance_id,turn:4,...params})})};
+    const refusal:CliResult = {kind:"result", ...result};
+    if (fault==="digest") intent.action_digest = sha("foreign");
+    if (fault==="argument") intent.args = {...params, option:7};
+    if (fault==="old") refusal.expired_dialog_id = "42-1";
+    if (fault==="instance") refusal.instance_id = "0".repeat(32);
+    if (fault==="sent") refusal.dispatched = true;
+    if (fault==="unknown") refusal.effect = "unknown";
+    if (fault==="different") refusal.request_id = "other";
+    let hash = sha(fault==="prefix" ? "other" : "advance");
+    const lines = [intent, refusal].map((r, i) => {
+      const row = {v:2, id, instance_id, turn:4, at:"now", seq:143+i, prev:hash, source:"mcp",
+        command:"respond", request_id, ...r};
+      hash = sha(JSON.stringify(row, (_, v) => v && typeof v==="object" && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
+      return JSON.stringify({...row, hash})+"\n";
+    });
+    writeFileSync(path.join(a.dir, "executions", "T0004.jsonl"), lines.join(""));
+    write(a.head, {seq:144, hash:fault==="head" ? sha("other") : hash});
+    if (fault==="journal") write(path.join(path.dirname(a.file),".operations",sha("advance")+".json"), {});
+    return {...result, game_pid:42, record_seq:fault==="missing" ? undefined : 144,
+      ...(fault==="checkpoint" && {checkpoint:answered(4).checkpoint})};
+  });
+  return {...a, reply};
+}
+
+for (const mode of ["managed", "generic"] as const) {
+  test(mode+" a proven post-admission refusal retains the original arrival and settles only once", async t => {
+    const a = await refusedAfterAdmission(t, mode);
+    assert.equal(a.reply.expired_dialog_id, "42-2", JSON.stringify(a.reply));
+    assert.equal(a.reply.dispatched, false);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id, "42-1");
+    assert.equal(a.gate.writeStatus().last_write?.dialog_id, null);
+    const settle = (request_id:string, run:()=>Promise<CliResult> = async () => assert.fail("unexpected save")) =>
+      a.mutate(a.p, "settle_checkpoint", a.lease, {request_id, turn:4}, run);
+    assert.equal((await settle("before-read")).ok, false);
+    assert.deepEqual((await a.observe(2)).window_actions, []);
+    assert.equal((await a.observe(3, clear)).checkpoint_pending, true);
+    await a.p.call("state", {}, raw({...board, turn:4, ...clear}));
+    const hash = JSON.parse(readFileSync(a.head,"utf8")).hash;
+    const result = await settle("save", async () => {
+      const latest_save = "T0004.SAV";
+      write(a.session, {...a.active, turn:4, saved_turn:4, latest_save, saved_seq:144, saved_hash:hash});
+      return {ok:true, id, instance_id, turn:4, game_pid:42, verified:true, latest_save};
+    });
+    assert.equal(result.verified, true, JSON.stringify(result));
+    assert.equal((await settle("again")).ok, false);
+  });
+
+  test(mode+" a replacement window needs a new observation and request, same-turn never settles", async t => {
+    for (const pending of [true,false]) {
+      const a = await refusedAfterAdmission(t, mode, {pending, replacement:true});
+      assert.equal(a.reply.expired_dialog_id, "42-2", JSON.stringify(a.reply));
+      assert.deepEqual((await a.observe(2)).window_actions, []);
+      const fresh = await a.observe(3);
+      assert.equal(fresh.checkpoint_pending, pending);
+      assert.deepEqual(fresh.window_actions, ["respond"]);
+      assert.equal((await a.mutate(a.p, "respond", a.lease, {request_id:"old", turn:4, dialog_id:"42-3", option:1},
+        async () => assert.fail("replayed"))).ok, false);
+      await a.page(3, answered(4));
+      assert.equal(a.control("status").status, "active");
+    }
+  });
+}
+
+test("an inconsistent window refusal fails closed even with a recomputed execution chain", async t => {
+  for (const fault of ["digest","argument","old","instance","sent","unknown","different","prefix","head",
+      "journal","missing","checkpoint"]) {
+    const a = await refusedAfterAdmission(t, "managed", {fault});
+    assert.equal(a.reply.record_error, "unverified_window", fault);
+    assert.equal(a.reply.recovery_required, true);
+    assert.equal((await a.mutate(a.p, "settle_checkpoint", a.lease, {request_id:"save", turn:4},
+      async () => assert.fail("unexpected save"))).ok, false);
+  }
+});
+
 test("malformed reads, mismatched sessions and changed ownership are not stale-dialog receipts", async t => {
   const a = await managed(t);
   await a.observe(2);

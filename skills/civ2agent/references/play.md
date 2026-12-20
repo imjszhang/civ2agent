@@ -42,7 +42,7 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 1. 在 managed 模式下先在 Mac 记录决定。可信端登记唯一编号、操作名、参数、局号、实例和回合。每一页弹窗、每次补确认都必须新登记。只用本次确认的编号和原样参数直接调用游戏工具。generic 模式由可信端明确授予，独立生成唯一编号。
 2. 必须应答的窗口用 dialog 读取最新编号和可见选项。根据最新回合处理。核对新回合的 checkpoint.verified、turn 和回合档。pending 时先核实窗口，不能为补存盘重发原操作。每回合读取完整 state。
 3. record_seq 是主机执行进度。遇到 record_error 立即停写并核对原请求。acknowledgement 仅作回执，不能多算一次推进。
-4. 同回合或跨回合都可能换页。先读 dialog，窗口操作必须属于当前 window_actions。只处理当前最上层窗口，权限为空时不得代选。若可信端核验登记明确返回 stale_dialog、registered=false 和 dispatched=false，停止旧计划，重新观察并独立决策。禁止沿用旧编号、旧选项或重发 end-turn。回执缺失、权限变化或登记后结果不明时停写查证。
+4. 同回合或跨回合都可能换页。先读 dialog，窗口操作必须属于当前 window_actions。只处理当前最上层窗口，权限为空时不得代选。若可信端核验登记明确返回 stale_dialog、registered=false 和 dispatched=false，停止旧计划，重新观察并独立决策。禁止沿用旧编号、旧选项或重发 end-turn。若登记已消费，须由可信客户端核实原请求在游戏派发前被拒绝，且网关回执与同步后的两条 v2 记录相符，才能废弃旧答复并重新观察。回执缺失、权限变化或登记后结果不明时停写查证。
 
 5. 已派发的动作若回执为 unchanged，不得换号再次确认相同内容。按最新观察核实是否有新阶段。科研选中与确认分开核验。未知结果先停写查证。
 6. 窗口自行消失后，若 checkpoint_pending 仍为真，可信执行器核实原授权、原推进回执、同一实例和无窗局面后，才可调用一次受限的 settle_checkpoint。核对原请求号、回合、verified 和回合档，再重读完整局面。它不能替代一般存盘、获取新授权或补发上一步。观察始终只读。

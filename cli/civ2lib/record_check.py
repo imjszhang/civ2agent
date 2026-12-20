@@ -14,7 +14,8 @@ ARGUMENTS = ("unit", "x", "y", "city", "order", "item", "item_id", "tax", "scien
              "dialog_id", "option", "text", "edits")
 RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
-          "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error")
+          "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error",
+          "expired_dialog_id")
 _BASE = frozenset("v id instance_id turn seq at source kind request_id prev hash".split())
 _FIELDS = {
     "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest")),
@@ -124,6 +125,18 @@ def _links(rows):
                       ("turn", "command", "instance_id", "source")), "invalid action result")
                 check(not row.get("acknowledgement") or row.get("dispatched") is False,
                       "acknowledgement marked dispatched")
+                if "expired_dialog_id" in row:
+                    old = row["expired_dialog_id"]
+                    check(_text(old) and re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", old)
+                          and row["command"] in ("respond", "close-city", "rates", "produce")
+                          and row["seq"] == intent["seq"] + 1 and intent["args"].get("dialog_id") == old
+                          and "dialog_id" in row and row["dialog_id"] != old
+                          and row.get("error") == row.get("raw_error") == "stale_dialog"
+                          and row.get("effect") == "blocked" and not row.get("window_resolved")
+                          and row.get("turn_before") == row.get("turn_after") == row["turn"]
+                          and all(row.get(k) is False for k in ("ok", "raw_ok", "dispatched",
+                                  "action_applied", "acknowledgement", "turn_advanced")),
+                          "invalid pre-dispatch window refusal")
                 if "confirms" in row:
                     ref = row["confirms"]
                     check(row.get("acknowledgement") is True and _text(ref) and ref in results

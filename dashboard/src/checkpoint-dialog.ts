@@ -8,6 +8,9 @@ import type { Match, PlayerMemory } from "./player.js";
 export type CheckpointDialog = {
   arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
   observed?: WindowTarget;
+  // The latest journal entry may describe a clear screen. The arrival
+  // remains anchored to the original successful, durable advance.
+  expired?: boolean;
 };
 
 export type WindowTarget = { id: string; action: string; city?: number; name?: string; modal?: boolean };
@@ -57,6 +60,18 @@ function validWindow(id: string, match: Match) {
 }
 
 const windowGeneration = (id: string) => Number(id.split("-")[1]);
+
+/** Validate the guard's newer screen only to retire the old generation.
+ * This screen grants no action or checkpoint permission. */
+export function retiredWindow(result: CliResult, match: Match, target: WindowTarget) {
+  if (result.expired_dialog_id !== target.id || !validWindow(target.id, match) ||
+      result.game_pid !== match.game_pid || result.turn_after !== match.turn) return;
+  const floor = windowGeneration(target.id) + 1;
+  const sample = { ...result, ok: true, in_game: true, turn: match.turn };
+  if (clearMenu(sample, match) && result.requires_response === false) return floor;
+  const cursor = {latestWindow: floor};
+  if (dialogTarget(sample, match, cursor)) return cursor.latestWindow;
+}
 
 export function checkpointDialog(gate: Gate, memory: PlayerMemory, command: string, request: string,
     result: CliResult, previous?: CheckpointDialog): CheckpointDialog | undefined {

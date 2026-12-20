@@ -143,6 +143,22 @@ def _pause_digest(state):
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+def _verify_refusal(rows, proof, seq, mode):
+    """Verify the new pair against the last synchronized prefix, including
+    the registered digest when opaque player references were used."""
+    require(len(rows) == seq and seq >= 2 and not archive.record_check.unresolved(rows),
+            "unexpected execution prefix")
+    intent, result = rows[-2:]
+    require(intent["kind"] == "intent" and result["kind"] == "result"
+            and intent["source"] == result["source"] == "mcp" and intent["prev"] == proof["prev"]
+            and intent["request_id"] == proof["request_id"] and intent["command"] == proof["command"]
+            and intent["turn"] == proof["turn"] and intent["instance_id"] == proof["instance_id"]
+            and result["expired_dialog_id"] == proof["expired_dialog_id"]
+            and result["dialog_id"] == proof["dialog_id"]
+            and (mode != "managed" or intent["action_digest"] == proof["action_digest"]),
+            "window refusal mismatch")
+
+
 def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
@@ -154,6 +170,10 @@ def sync(url, token, payload, root, host):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
+        if "refusal" in payload:
+            require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
+                    and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
+            _verify_refusal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode)
         # A result with an unknown effect cannot authorize handoff.
         if payload.get("phase") not in ("start_game", "record", "checkpoint"):
             rows = archive.record_check.ordered_rows(files, gid, mode=mode)
@@ -175,6 +195,8 @@ def sync(url, token, payload, root, host):
                        version=location.parent.name, retained=len(meta["retained"]), executions=meta["executions"],
                        created=meta["created"], instance_id=session.get("instance_id"), record_mode=mode,
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
+        if "refusal" in payload:
+            receipt["verified_refusal"] = payload["refusal"]["request_id"]
         if receipt["pause"]:
             receipt["pause_state_sha256"] = _pause_digest(archive.pause_snapshot(files, receipt["pause"]["snapshot"]))
         if session["status"] == "paused":

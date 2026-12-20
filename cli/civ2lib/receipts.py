@@ -1,5 +1,7 @@
 """Describe what a single command actually did. Never resend a write to collect evidence."""
 
+import re
+
 from civ2lib.pipe import fail
 
 TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
@@ -13,6 +15,10 @@ def send(transact, request, connect_s):
     try:
         value = transact(request, connect_s=connect_s)
         if isinstance(value, dict) and type(value.get("ok")) is bool:
+            # Only the local guard, never a reply to an already sent write,
+            # may attest that the target expired before dispatch.
+            if "expired_dialog_id" in value:
+                return fail("cli_fault", "游戏回执包含保留字段，须复核执行结果")
             return value
     except OSError:
         return fail("not_connected", "与游戏的连接中断")
@@ -30,13 +36,35 @@ def observe(transact, connect_s):
     return state
 
 
+def expired_window(request, screen):
+    """Prove a clear screen or a newer window in the bound process and turn."""
+    pid, turn = request.get("expected_pid"), request.get("expected_turn")
+    old, new = request.get("dialog_id"), screen.get("dialog_id")
+    if not (type(pid) is int and pid > 0 and type(turn) is int and turn > 0 and
+            screen.get("ok") is True and screen.get("in_game") is True and
+            screen.get("game_pid") == pid and screen.get("turn") == turn and
+            not screen.get("desktop_paused") and not screen.get("unidentified_modal") and
+            isinstance(old, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", old) and
+            {"dialog_id", "dialog", "city_window", "tax_window"} <= screen.keys()):
+        return False
+    windows = [screen[k] for k in ("dialog", "city_window", "tax_window")]
+    if new is None:
+        return all(w is None for w in windows) and not screen.get("dialog_open")
+    return (isinstance(new, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", new) is not None
+            and int(old.split("-")[1]) < int(new.split("-")[1]) <= 2**53 - 1
+            and any(isinstance(w, dict) and w for w in windows))
+
+
 def guard(request, screen):
     """Bind a command to the inspected process, turn and (where applicable) window."""
     for field, actual in (("expected_pid", "game_pid"), ("expected_turn", "turn")):
         if field in request and (type(screen.get(actual)) is not int or screen[actual] != request[field]):
             return fail("wrong_game", "游戏进程或回合已变化，未执行操作")
     if "dialog_id" in request and (not request["dialog_id"] or request["dialog_id"] != screen.get("dialog_id")):
-        return fail("stale_dialog", "待回答窗口已变化，未执行操作")
+        refusal = fail("stale_dialog", "待回答窗口已变化，未执行操作")
+        if expired_window(request, screen):
+            refusal["expired_dialog_id"] = request["dialog_id"]
+        return refusal
     if screen.get("game_pid"):
         request["expected_pid"] = screen["game_pid"]
         if type(screen.get("turn")) is int:

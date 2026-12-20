@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 import test_session as fixture
-from civ2lib import record_check, receipts, saves, store, turn_records
+from civ2lib import commands, dialogs, record_check, receipts, saves, store, turn_records
 
 
 class TurnRecords(unittest.TestCase):
@@ -63,6 +63,78 @@ class TurnRecords(unittest.TestCase):
         before = self.board
         self.board = fixture.recording_board(before["turn"] + 1)
         return receipts.receipt("end-turn", {"ok":True}, before, self.board, "applied", True)
+
+    def test_window_expiry_every_read_guard_records_one_pair_and_never_dispatches(self):
+        self.session["record_mode"] = "managed"
+        fixture.session.save(self.path, self.session)
+        def arrive():
+            before = self.board
+            self.board = dict(fixture.recording_board(2), dialog=fixture.dialog("报告"), dialog_id="4242-1")
+            return receipts.receipt("end-turn", {"ok": True}, before, self.board, "applied", True)
+        with patch.dict(os.environ, CIV2_ACTION_DIGEST="a"*64):
+            self.assertEqual(self.act("advance", arrive)["checkpoint"]["error"], "modal_open")
+        seq = 3
+        for stage in range(4):  # initial menu, small snapshot, full snapshot, final menu
+            for replacement in [False, True]:
+                rid = f"stale-{stage}-{replacement}"
+                new = fixture.recording_board(2)
+                if replacement:
+                    new.update(dialog=fixture.dialog("研究"), dialog_id="4242-2")
+                seen = []
+                def sample(payload, connect_s):
+                    self.assertIn(payload["op"], ("snapshot", "menu"))
+                    seen.append(payload["op"])
+                    return (self.board if len(seen) <= stage else new).copy()
+                with self.subTest(stage=stage, replacement=replacement), patch.dict(
+                        os.environ, CIV2_REQUEST_ID=rid, CIV2_ACTION_SOURCE="mcp", CIV2_EXPECTED_TURN="2",
+                        CIV2_EXPECTED_ID=self.session["id"], CIV2_EXPECTED_INSTANCE=self.session["instance_id"],
+                        CIV2_ACTION_DIGEST="b"*64), patch.object(commands, "transact", sample), \
+                        patch.object(dialogs, "transact", sample):
+                    _, out = commands.run(*commands.call_args("respond", '{"text":"确定","dialog_id":"4242-1"}'), 1)
+                    seq += 2
+                    self.assertEqual(out.get("record_seq"), seq, out)
+                    self.assertEqual(out["expired_dialog_id"], "4242-1")
+                    self.assertEqual(out["dialog_id"], new["dialog_id"])
+                    self.assertEqual(out["error"], "stale_dialog")
+                    self.assertEqual(out["effect"], "blocked")
+                    self.assertIs(out["dispatched"], False)
+                    self.assertIs(out["action_applied"], False)
+                    self.assertIs(out["acknowledgement"], False)
+                    self.assertEqual(seen, ["menu","snapshot","snapshot"] + ["menu"]*(stage == 3))
+                    files = {p.relative_to(self.path).as_posix(): p.read_bytes() for p in (self.path/"executions").iterdir()}
+                    rows = record_check.ordered_rows(files, self.path.name, mode="managed")
+                    intent, result = rows[-2:]
+                    self.assertEqual((intent["kind"],result["kind"]), ("intent","result"))
+                    self.assertEqual((intent["request_id"],result["request_id"]), (rid,rid))
+                    self.assertEqual(intent["args"], dict(text="确定", dialog_id="4242-1"))
+                    self.assertTrue(intent["snapshot"]["tiles"])
+                    self.assertEqual(intent["action_digest"], "b"*64)
+                    self.assertEqual(result["expired_dialog_id"], "4242-1")
+                    self.assertEqual(record_check.unresolved(rows), [])
+                    self.assertFalse((self.path/"saves/T0002.SAV").exists())
+        self.board = fixture.recording_board(2)
+        args = self.host.expected("checkpoint") + ["--expected-turn", "2", "--settle-pending",
+                                                   "4242", str(seq), rows[-1]["hash"]]
+        with self.game():
+            self.assertTrue(fixture.run(args)[1]["verified"])
+            self.assertFalse(fixture.run(args)[1]["ok"])
+
+    def test_window_expiry_generic_actions_and_untrusted_late_error(self):
+        target = dict(expected_turn=1, expected_pid=4242, dialog_id="4242-2")
+        for i, name in enumerate(("close-city", "produce", "rates", "respond"), 1):
+            with patch.dict(os.environ, CIV2_ACTION_SOURCE="mcp", CIV2_REQUEST_ID=name):
+                reply = turn_records.act(name, dict(target), self.fail, lambda *a, **kw: dict(self.board))
+                self.assertEqual(reply.get("record_seq"), 2*i, reply)
+                self.assertEqual(reply["expired_dialog_id"], target["dialog_id"])
+                self.assertNotIn("action_digest", self.rows()[-2])
+        for changes in [dict(dialog_id="4242-1"), dict(dialog_id="42-3"), dict(turn=2),
+                        dict(game_pid=42), dict(dialog=fixture.dialog("unknown")), dict(desktop_paused=True)]:
+            self.assertNotIn("expired_dialog_id", receipts.guard(target, dict(self.board, **changes)))
+        old = dict(self.board, dialog_id="4242-2", dialog=fixture.dialog("确认"))
+        for extra in [{}, dict(expired_dialog_id="4242-2")]:
+            with patch.object(dialogs, "transact", side_effect=[old, dict(ok=False,error="stale_dialog", **extra)]):
+                out = dialogs.choose(dict(target))
+                self.assertNotIn("expired_dialog_id", out)
 
     def test_settle_cleared_window_requires_exact_head_and_never_replays_advance(self):
         def arrived():

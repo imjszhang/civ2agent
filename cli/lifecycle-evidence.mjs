@@ -4,6 +4,25 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
+// Same wire fingerprint as the gateway. Bind opaque player references before
+// their translation to native city/unit slots, without hashing credentials.
+export function actionDigest({id,instance_id,turn,action,parameters}) {
+  const payload = {...parameters,id,instance_id,turn};
+  return digest(JSON.stringify(['mcp',action,payload], (_,v) =>
+    v && typeof v==='object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
+}
+
+// No raw selections or credentials enter host events. Keep the identity of
+// this one window request until the matching completion is validated.
+export function windowBinding(action, args) {
+  const {lease, request_id, id, instance_id, turn, ...parameters} = args;
+  if (!parameters.dialog_id || !['respond','close-city','rates','produce'].includes(action)) return;
+  return {id, instance_id, turn, request_id, dialog_id:parameters.dialog_id,
+    lease_sha256:typeof lease==='string' ? digest(lease) : undefined,
+    action_digest:actionDigest({id,instance_id,turn,action,parameters})};
+}
+
 const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
 const writes = new Set([...actions,'settle_checkpoint','start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
@@ -198,7 +217,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const {mode,start,limit,runId} = segment;
   if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
-  let pending, fence;
+  let pending, fence, answering;
   let arriving, observedWindow, observedAction, confirmedWindow, discardedWindow, cityLock;
   let following, clearState, settleRequest, canSettle, needsSave;
   const currentTurn=()=>arriving??turn;
@@ -235,7 +254,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     confirmedWindow=false;
     return true;
   }
-  function registered({action_request_id:key, action, id:gid, instance_id:game, turn:expected}) {
+  function registered(request) {
+    const {action_request_id:key, action, id:gid, instance_id:game, turn:expected} = request;
     if (!lease || !bound || released || closed || task.recordMode!=='managed' ||
         game!==instance || gid!==id || pending || inflight || !key || registrations.has(key) ||
         !actions.has(action) || !Number.isSafeInteger(expected) || expected<1 || expected>limit) {
@@ -243,7 +263,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       return false;
     }
     registrations.add(key);
-    pending={key,action,expected};
+    pending={key,action,expected,digest:actionDigest(request)};
     return true;
   }
   const previous = task.segments.slice(0,-1);
@@ -259,7 +279,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     (mode === 'new' || (resumed && active && dialog));
   const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
-  const sync = phase => archive({...progress(),phase});
+  const sync = (phase,refusal) => archive({...progress(),phase,...(refusal && {refusal})});
   function onSession(mcpSessionId) {
     if (!mcpSessionId || typeof mcpSessionId !== 'string' || segment.session_sha256) return fail('invalid_session');
     segment.session_kind = 'mcp';
@@ -281,6 +301,14 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     if (writes.has(name)) {
       if (phase==='started') {
         if (discardedWindow) fail('unverified_window_change');
+        answering = undefined;
+        if (actions.has(name) && value?.dialog_id && !fence && !segment.protect && ready() && !stopping &&
+            confirmedWindow && observedWindow && observedWindow===value.dialog_id &&
+            (observedAction===name || (name==='produce' && observedAction==='close-city' && !arriving)) &&
+            value.turn===currentTurn() && value.id===id && value.instance_id===instance &&
+            value.lease_sha256===lease && value.request_id && /^[a-f0-9]{64}$/.test(value.action_digest) &&
+            (task.recordMode==='generic' || (pending?.key===value.request_id && pending.digest===value.action_digest)))
+          answering = value;
         if (name==='settle_checkpoint') {
           if (segment.protect || fence || !ready() || pending || !canSettle || arriving!==turn+1 ||
               !/^[a-f0-9-]{36}$/.test(value?.request_id) || registrations.has(value.request_id))
@@ -440,6 +468,26 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (name === 'dialog') row.clear = dialog = row.in_game && value.dialog === null &&
         value.city_window === null && value.tax_window === null;
     }
+    let refusal;
+    if (actions.has(name) && value.expired_dialog_id!==undefined) {
+      const cp=value.checkpoint, expected=currentTurn();
+      if (!answering || row.request_id!==answering.request_id || value.expired_dialog_id!==answering.dialog_id ||
+          row.session_id!==id || row.instance_id!==instance || row.game_pid!==pid || row.admitted===false ||
+          row.turn_before!==expected || row.turn_after!==expected || row.turn_advanced!==false ||
+          row.ok!==false || row.raw_ok!==false || row.error!=='stale_dialog' || row.raw_error!=='stale_dialog' ||
+          row.effect!=='blocked' || row.dispatched!==false || row.action_applied!==false || row.acknowledgement!==false ||
+          row.recovery_required!==false || value.record_error || value.pending_action || value.unidentified_modal ||
+          value.window_resolved || typeof value.requires_response!=='boolean' || row.record_seq!==sequence+2 ||
+          (value.dialog_id!==null && (typeof value.dialog_id!=='string' || value.dialog_id===answering.dialog_id)) ||
+          (cp && !(arriving && cp.turn===arriving && cp.error==='modal_open' &&
+            cp.pending===true && cp.verified===false && cp.ok===false))) return fail('unverified_window_change');
+      refusal={request_id:row.request_id,command:name,turn:expected,instance_id:instance,
+        expired_dialog_id:answering.dialog_id,dialog_id:value.dialog_id,
+        ...(task.recordMode==='managed' && {action_digest:answering.action_digest})};
+      row.expired_dialog_sha256=digest(answering.dialog_id);
+      discardedWindow={id:answering.dialog_id,key:row.request_id};
+      board=continuity=undefined;
+    }
     if (actions.has(name) && task.recordMode==='managed') {
       // A rejected parameter substitution can echo the registered request ID
       // without consuming it. Even an admitted, blocked attempt needs a new
@@ -469,7 +517,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       settleRequest=arriving=undefined;
     }
     const cp = name==='settle_checkpoint' ? value : value.checkpoint;
-    if (actions.has(name)) {
+    if (actions.has(name) && !refusal) {
       const advanced=row.turn_before===turn && row.turn_advanced===true;
       const follow=arriving===turn+1 && row.turn_before===arriving && row.turn_advanced===false;
       arriving=(advanced || follow) && row.turn_after===turn+1 && row.ok===true && row.dispatched===true &&
@@ -535,7 +583,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       row.instance_id ??= instance;
     }
     event(row);
-    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record');
+    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record',refusal);
   }
   function finish() {
     if (discardedWindow) fail('unverified_window_change');

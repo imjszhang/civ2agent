@@ -78,7 +78,7 @@ function errorOf(body: CliResult) {
 function receipt(body: CliResult): CliResult {
   const clean = pick(body, "ok admitted dispatched request_id id instance_id session_id game_pid turn year player_view " +
     "turn_before turn_after turn_advanced turn_ended effect raw_ok raw_error acknowledgement action_applied " +
-    "pending_action requires_response dialog_id window_resolved recovery_required pending_dialog record_seq record_error " +
+    "pending_action requires_response dialog_id expired_dialog_id window_resolved recovery_required pending_dialog record_seq record_error " +
     "unidentified_modal changed raw_changed arrived film selected palace_part attached status active running in_game " +
     "exited saved restored unlocked pause_verified");
   if (body.ok !== true) clean.error = errorOf(body);

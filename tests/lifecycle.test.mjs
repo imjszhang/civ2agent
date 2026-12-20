@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { digest,verifyInterruptedPause } from '../cli/lifecycle-evidence.mjs';
+import { digest,verifyInterruptedPause,windowBinding } from '../cli/lifecycle-evidence.mjs';
 import { runTask,inspectTask,verifyStopRequests } from '../cli/lifecycle.mjs';
 
 function simulated(t) {
@@ -727,6 +727,102 @@ function staleWindow(t,{override={},applied=true,observe=true,intermediate=false
     }});
   return {config,calls,receipt:()=>receipt,path:join(config.dir,'A','registration-refusals.jsonl')};
 }
+
+function lateWindow(t,recordMode,{same=false,replace=false,fault=''}={}){
+  const {config}=simulated(t);
+  const sync=config.sync;
+  let proof;
+  Object.assign(config,{recordMode,target:2,changeAt:undefined,
+    async sync(args){
+      const receipt=await sync(args);
+      if(args.refusal){
+        proof=args.refusal;
+        receipt.verified_refusal=fault==='archive'?'other':proof.request_id;
+        if(!same)receipt.turn=1;
+        if(fault==='pending')receipt.executions.pending=1;
+      }
+      return receipt;
+    },
+    async interrupt({input,emit,r,state,identity,rid}){
+      const register=(action,parameters,action_request_id)=>
+        input.register?.({...identity(),action,parameters,action_request_id});
+      if(!same){
+        const advance=rid();
+        await register('end-turn',{},advance);
+        r.turn++;
+        await emit('end-turn',{request_id:advance,turn_before:1,turn_after:2,turn_advanced:true,
+          dispatched:true,action_applied:true,requires_response:true,record_seq:++r.seq,
+          game_pid:r.game_pid,recovery_required:false,effect:'applied',
+          checkpoint:{ok:false,verified:false,pending:true,error:'modal_open',turn:2}});
+      }
+      async function read(dialog_id){
+        await emit('dialog',{...identity(),dialog_id,in_game:true,dialog:dialog_id?{title:'private dialog'}:null,
+          city_window:null,tax_window:null,checkpoint_pending:!same,window_actions:dialog_id?['respond']:[]});
+        if(!dialog_id)await state();
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+      }
+      const old={dialog_id:'1-2',text:'private selection'},key=rid();
+      await read(old.dialog_id);
+      await register('respond',old,key);
+      const binding=windowBinding('respond',{...old,request_id:key,lease:'secret-lease-1',id:r.id,
+        turn:r.turn,instance_id:r.instance_id});
+      if(fault==='digest')binding.action_digest=digest('other');
+      if(fault==='lease')binding.lease_sha256=digest('other');
+      await input.onTool('respond','started',fault==='start'?undefined:binding);
+      r.seq+=2;
+      await input.onTool('respond','completed',{session_id:r.id,instance_id:r.instance_id,game_pid:r.game_pid,
+        ok:false,raw_ok:false,error:'stale_dialog',raw_error:'stale_dialog',effect:'blocked',acknowledgement:false,
+        expired_dialog_id:fault==='target'?'1-1':old.dialog_id,dialog_id:replace?'1-3':null,request_id:key,
+        turn_before:r.turn,turn_after:r.turn,turn_advanced:false,recovery_required:false,action_applied:false,
+        dispatched:fault==='sent',requires_response:replace,record_seq:fault==='seq'?r.seq-1:r.seq});
+      await read(fault==='repeat'?old.dialog_id:replace?'1-3':null);
+      if(same)return;
+      r.latest_save='T0002.SAV';
+      if(replace){
+        const answer=rid();
+        await register('respond',{dialog_id:'1-3',option:1},answer);
+        await emit('respond',{request_id:answer,turn_before:2,turn_after:2,turn_advanced:false,dispatched:true,
+          action_applied:true,requires_response:false,record_seq:++r.seq,
+          checkpoint:{ok:true,verified:true,...identity(),latest_save:r.latest_save}});
+      }else{
+        const request_id=randomUUID();
+        await input.onTool('settle_checkpoint','started',{request_id});
+        await input.onTool('settle_checkpoint','completed',{...identity(),request_id,ok:true,verified:true,
+          latest_save:r.latest_save,recovery_required:false});
+      }
+      await state();
+    }});
+  return {config,proof:()=>proof};
+}
+
+for(const mode of ['managed','generic']){
+  test(mode+' attested late refusal preserves only the original checkpoint and requires fresh reads',async t=>{
+    for(const options of [{},{same:true},{replace:true}]){
+      const {config,proof}=lateWindow(t,mode,options);
+      const done=await runTask(config);
+      assert.equal(done.status,'paused',done.reason);
+      assert.equal(done.turn,2);
+      assert.equal(proof().prev,options.same?'':digest('1'));
+      assert.equal('action_digest' in proof(),mode==='managed');
+      const raw=readFileSync(join(config.dir,'A','events.jsonl'),'utf8');
+      assert.doesNotMatch(raw,/private selection|private dialog|secret-lease|dialog_id/);
+      const rows=raw.trim().split('\n').map(JSON.parse);
+      assert.equal(rows.filter(x=>x.expired_dialog_sha256===digest('1-2')).length,1);
+      assert.equal(rows.filter(x=>x.reobserved_action_request_id===proof().request_id).length,1);
+      assert.equal(rows.filter(x=>x.name==='settle_checkpoint'&&x.phase==='completed').length,
+        options.same||options.replace?0:1);
+    }
+  });
+}
+
+test('late refusal cannot release a write without its request, matching record pair and new observation',async t=>{
+  for(const fault of ['seq','start','lease','digest','target','sent','archive','pending','repeat']){
+    const {config}=lateWindow(t,'managed',{fault});
+    const done=await runTask(config);
+    assert.equal(done.status,'recovery_required',fault);
+  }
+});
 
 test('only an authorized, named, bound modeless city can prove a stale close',async t=>{
   for(const modeless of [{},{window_actions:[]},{city_window:{name:'上海',city:null,modal:false}},

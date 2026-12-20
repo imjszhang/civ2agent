@@ -5,17 +5,8 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, 
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { digest, needsRunningGrant, observeSegment, revocationReceipt } from './lifecycle-evidence.mjs';
+import { actionDigest, digest, needsRunningGrant, observeSegment, revocationReceipt } from './lifecycle-evidence.mjs';
 import { createSwitches } from './switch-receipts.mjs';
-
-// Same wire fingerprint as the gateway. Bind opaque player references before
-// their translation to native city/unit slots, without hashing credentials.
-function actionDigest({id,instance_id,turn,action,parameters}) {
-  const payload = {...parameters,id,instance_id,turn};
-  return digest(JSON.stringify(['mcp',action,payload], (_,v) =>
-    v && typeof v==='object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
-}
 
 const realClock = {now:Date.now,setTimeout,clearTimeout};
 const read = path => JSON.parse(readFileSync(path,'utf8'));
@@ -467,13 +458,18 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,instance_id,phase}) {
+      function archive({id,turn,sequence,instance_id,phase,refusal}) {
         const pre = phase==='preflight';
         const boundary = pre || ['handoff','close_game','final'].includes(phase);
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
         queue = queue.then(async () => {
           let receipt, valid = false;
           try {
+            if (refusal) {
+              checked(phase==='record' && syncedHead?.pending===0 && syncedHead.seq===sequence-2,
+                'unverified_window_prefix');
+              args.refusal={...refusal,prev:syncedHead.hash};
+            }
             receipt = await sync(args);
             const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
@@ -481,6 +477,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               (phase==='record' ? receipt.turn>=turn : receipt.turn===turn) &&
               !Object.hasOwn(receipt,'decisions') && receipt.record_mode===recordMode && proof?.format==='v2' && Number.isSafeInteger(proof.seq) && proof.seq>=sequence &&
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
+              (!refusal || (proof.pending===0 && proof.seq===sequence && receipt.turn===turn &&
+                receipt.status==='active' && receipt.verified_refusal===refusal.request_id)) &&
               (!boundary || (proof.pending===0 && proof.seq===sequence)) &&
               (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
                 receipt.status===mode)) &&

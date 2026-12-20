@@ -455,7 +455,11 @@ def run(command, args, connect_s):
         refused = bind_game(args, req)
         if not refused and command.answers_dialog:
             refused = respond_guard(connect_s, req)
-        if refused:
+        if refused and refused.get("expired_dialog_id") and os.environ.get("CIV2_ACTION_SOURCE") == "mcp":
+            # Never dispatch after the menu guard refused. Re-read under the
+            # writer lock to record this attempt against the correct prefix.
+            response = turn_records.act(command.name, req, None, transact, refused=refused)
+        elif refused:
             response = receipts.blocked(command.name, refused)
         else:
             def dispatch():

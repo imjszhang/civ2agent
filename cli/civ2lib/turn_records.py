@@ -221,7 +221,7 @@ def pending_window(rows, pending, instance):
     return None if intent else window
 
 
-def act(name, req, dispatch, transact):
+def act(name, req, dispatch, transact, *, refused=None):
     """Entry for an already admitted action, inside the desktop writer guard."""
     from civ2lib import saves
     try:
@@ -234,6 +234,8 @@ def act(name, req, dispatch, transact):
     if source == "mcp" and not os.environ.get("CIV2_REQUEST_ID"):
         return receipts.blocked(name, fail("usage", "缺少请求编号"))
     if session.get("status") in ("setup", "starting", "failed"):
+        if refused:
+            return receipts.blocked(name, refused)
         return dispatch()
     rid = os.environ.get("CIV2_REQUEST_ID") or uuid.uuid4().hex
     result = None
@@ -241,24 +243,31 @@ def act(name, req, dispatch, transact):
         with locked(path, session) as log:
             before = receipts.observe(transact, 5)
             bad = receipts.guard(req, before) if before.get("ok") else before
-            if bad:
+            if bad and (source != "mcp" or not bad.get("expired_dialog_id")):
                 return receipts.blocked(name, bad)
+            if refused and not bad:
+                return receipts.blocked(name, fail("stale_dialog", "已拒绝的窗口再次出现，须复核"))
             turn = before["turn"]
             session = log.session
             _, _, pending = check_position(log.rows, session, turn)
-            if pending and not (name in ("respond", "close-city", "rates", "produce")
+            if pending and (bad or not (name in ("respond", "close-city", "rates", "produce")
                                 and (before.get("dialog") or before.get("city_window") or before.get("tax_window"))
                                 and before.get("dialog_id") and pending_window(
-                                    log.rows, pending, session["instance_id"]) == before["dialog_id"]):
+                                    log.rows, pending, session["instance_id"]) == before["dialog_id"])):
                 raise SessionError("record_error", "存在待核实操作，停止派发", dispatched=False)
             if session.get("saved_turn") != turn and (
-                    before.get("dialog") or before.get("city_window") or before.get("tax_window")):
+                    bad or before.get("dialog") or before.get("city_window") or before.get("tax_window")):
                 full = receipts.send(transact, {"op":"snapshot"}, 5)
+                previous = bad
                 bad = receipts.guard(req, full) if full.get("ok") else full
-                if bad:
+                if bad and (source != "mcp" or pending or not bad.get("expired_dialog_id")):
                     return receipts.blocked(name, bad)
+                if previous and not bad:
+                    return receipts.blocked(name, fail("stale_dialog", "已拒绝的窗口再次出现，须复核"))
                 before = full
-            cp = saves.auto_checkpoint(path, session, before)
+            # A rejected answer must not trigger a save. The original arrival
+            # can only be settled separately, after a new, authorized read.
+            cp = None if bad else saves.auto_checkpoint(path, session, before)
             if cp and not cp.get("verified") and not (
                     cp.get("error") == "modal_open" and name in ("respond", "close-city", "rates", "produce")):
                 return receipts.blocked(name, fail(cp["error"], "回合存盘待核实，未派发", checkpoint=cp), before)
@@ -267,12 +276,18 @@ def act(name, req, dispatch, transact):
             fields = _intent(log, name, req, before, source)
             log.add("intent", source, turn, rid, **fields)
             try:
-                result = dispatch()
+                result = receipts.blocked(name, bad, before) if bad else dispatch()
             except Exception:
                 # Once dispatch starts, never report a safe-to-retry refusal.
                 result = fail("cli_fault", "派发结果未核实，请核对原请求",
                               effect="unknown", dispatched=None, turn_before=turn)
             try:
+                if result.get("expired_dialog_id") and (
+                        source != "mcp" or pending or name not in ("respond", "close-city", "rates", "produce") or
+                        req.get("expected_pid") != session.get("game_pid") or
+                        result.get("game_pid") != session.get("game_pid") or
+                        result.get("expired_dialog_id") != fields["args"].get("dialog_id")):
+                    result.pop("expired_dialog_id")
                 _evidence(log, source, turn, rid, dict(result, command=name))
                 result["record_seq"] = len(log.rows)
                 if cp:

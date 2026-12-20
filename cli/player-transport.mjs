@@ -5,6 +5,7 @@ import { request as http } from 'node:http';
 import { request as https } from 'node:https';
 import { validReports } from './reports.mjs';
 import { isSwitch } from './switch-receipts.mjs';
+import { windowBinding } from './lifecycle-evidence.mjs';
 
 const protocolVersion = '2025-06-18';
 const allowed = new Set(['server_info','read_game','list_games','game_status','list_saves',
@@ -160,7 +161,8 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
       }
       const settling=name==='settle_checkpoint';
       if (settling) check(typeof parameters.request_id==='string' && /^[a-f0-9-]{36}$/.test(parameters.request_id));
-      await onTool(name,'started',settling ? {request_id:parameters.request_id} : journal?.started);
+      await onTool(name,'started',settling ? {request_id:parameters.request_id} :
+        journal?.started ?? windowBinding(name,parameters));
       journal?.validate();
       let data, recovered=false;
       try {

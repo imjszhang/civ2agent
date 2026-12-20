@@ -239,7 +239,7 @@ cmake --build build --config Release
 - `not_your_turn`：现在不是玩家行动的时候
 - `illegal`：界面上不能这样做（单位、坐标、选项、比例不合法，菜单项是灰的）
 - `modal_open` 表示窗口等待处理。查看 `effect`、`dialog`、`city_window` 与 `tax_window` 选择后续命令。若 `unidentified_modal=true` 且没有可识别窗口，先停止写入并核查现场。
-- `stale_dialog` 表示指定的窗口已变化，未向新窗口发送应答。
+- `stale_dialog` 表示窗口已变化。判断原动作是否派发须核对回执和执行记录，错误码本身不足以证明未派发。
 - `unconfirmed` 表示已收到应答，但后置证据不足，禁止自动重发。
 - `no_dialog`：没有可回答的对话框
 - `desktop_paused` 表示人工接管或返回核验尚未结束，参照[人工切换游戏桌面](#人工切换游戏桌面)处理。
@@ -409,7 +409,9 @@ npm start
 - 玩家端先将本次意图与依据持久化。可信端用 `lifecycle_control` 的 `register` 传任务、授权代次 `generation`、局号、实例、回合、动作名 `action`、本次动作的 `action_request_id` 和 `parameters`。参数只含玩家可见的动作参数，如 `unit`、`dialog_id`，不含身份、请求编号、回合或租约。管理调用有自己独立的 `request_id`。网关对 `["mcp",动作名,{...parameters,id,instance_id,turn}]` 逐层按键排序、按紧凑 JSON 的 UTF-8 字节计算 SHA-256。
 - 核实回执并落盘后，玩家在同一授权和租约下调用对应游戏工具，使用登记的动作编号作为 `request_id`，逐项原样提供参数。连续弹窗的每一页、补确认都要独立登记。未登记、错号、参数变化、过期引用或旧租约不能派发。回包不明时先用 `status(action_request_id)` 核对登记、用 `read_game(request_id)` 核对实际写入。登记被消费不等于动作已经生效。禁止换号盲重试。
 - 已证实推进一回合而新回合因弹窗待存盘时，保留原写入回执及原窗口编号。仅原授权与原租约可以在这段时间内，通过玩家端 `dialog` 重新观察当前窗口。管理端登记时独立核对当前进程、实例、回合、存档、执行链头及窗口。只允许当前顶层窗口对应的动作，普通移动、生产及再次推进继续受阻。若仍有弹窗，每次应答后都要重新观察。该临时资格不会跨授权、接管或重启恢复。
-- 若观察后、登记前又发生换页，网关可明确返回 `ok=false,error=stale_dialog,registered=false,dispatched=false`，带本次管理编号、动作编号与摘要。两编号均作废，不产生游戏操作。可信端须验证完整归属、回执与执行进度后单独记录此次拒绝，停止旧计划并重新观察。缺失或不一致的回包、登记之后的失败均不能据此判作未执行。
+- 若观察后、登记前又发生换页，网关可明确返回 `ok=false,error=stale_dialog,registered=false,dispatched=false`，带本次管理编号、动作编号与摘要。两编号均作废，不产生游戏操作。可信端须验证完整归属、回执与执行进度后单独记录此次拒绝，停止旧计划并重新观察。这一类拒绝没有登记成功记录。
+- 若窗口在登记已消费后或通用局请求已经受理后失效，仅在 CLI 派发前的本地读检查明确拒绝时，允许原请求留下相邻的 `intent` 和 `result`。结果带 `expired_dialog_id` 指向原窗口，`dialog_id` 为新窗口或空值。必须同时核实 `error=raw_error=stale_dialog`、`effect=blocked`、`ok=raw_ok=dispatched=action_applied=acknowledgement=turn_advanced=false`，相同实例、进程和回合，以及没有待决动作。该请求已消费，禁止重发。原生写入返回的同名错误不能提供此证据。
+- 网关绑定原授权、租约、现场、请求日志、原生参数与执行链头，受管局还要核对登记摘要。Mac 只在同步确认原链头连续增加两条并验证这对记录后接受拒绝。必须重新读取窗口与持有者。新窗口按当前权限重新决策。若原回合到达已证实、仍待存盘且重读无窗，核对完整局面后仅可 `settle_checkpoint` 一次。同回合拒绝不得产生新存档。缺证据、结果不明或已撤权时停写。
 - 主机对局以 `session.turn_records=2` 和 `session.record_mode` 标记，在 `executions/TNNNN.jsonl` 和 `executions/head.json` 维护执行记录。记录类型为 `intent`、`result`、`arrival`、`resolution`。受管意图保留 `action_digest`。原生存档和原始日志仍仅供可信端归档。所有可玩局都需要完整的执行记录格式。
 - 交接先核实现场和归档，释放租约并撤销授权。原地交接应保持实例、进程和回合不变。重启网关后先查任务归属、未决请求，再重新授权、领取租约并核查现场。暂停重载要验证存档、摘要和新实例。受管玩家还要核实前段记忆、决策链头、请求号和每笔动作的登记、执行回执。遇到未决结果必须停止推进。
 

@@ -64,6 +64,39 @@ async function gateway(t,reply,{role='player',initSid=sid,signal,onTool,serverIn
   return {args,calls,audit,sessions,removed:()=>removed};
 }
 
+test('a late window refusal keeps the original wire request, with no replay or plaintext choices in the start binding',async t=>{
+  const base={id:'game',instance_id:'instance',turn:57,dialog_id:'42-20'};
+  const sha=s=>createHash('sha256').update(s).digest('hex');
+  const m=await gateway(t,(res,id,{arguments:args})=>{
+    res.writeHead(200,{'content-type':'application/json'}).end(packet(id,tool({
+      ok:false,error:'stale_dialog',dispatched:false,expired_dialog_id:args.dialog_id,
+      dialog_id:null,request_id:args.request_id,record_seq:511,
+    })));
+  });
+  const rpc=await openPlayer(m.args);
+  await rpc.call('server_info');
+  for(const [name,params] of [
+    ['respond',{text:'private reply'}],['close-city',{}],
+    ['produce',{city:31,item:'private production'}],['rates',{science:50,tax:30}]
+  ]){
+    const request_id=randomUUID(),lease='private lease';
+    const body={...base,...params};
+    const args={...body,request_id,lease};
+    const result=await rpc.call(name,args);
+    assert.equal(result.request_id,request_id);
+    assert.equal(result.expired_dialog_id,base.dialog_id);
+    assert.equal(result.dispatched,false);
+    assert.deepEqual(m.calls.filter(c=>c.name===name),[{name,arguments:args}]);
+    const sorted=Object.fromEntries(Object.keys(body).sort().map(k=>[k,body[k]]));
+    assert.deepEqual(m.audit.filter(([action])=>action===name),[
+      [name,'started',{...base,request_id,lease_sha256:sha(lease),
+        action_digest:sha(JSON.stringify(['mcp',name,sorted]))}],
+      [name,'completed',result]
+    ]);
+  }
+  await rpc.close();
+});
+
 test('only a current player endpoint can finish an unsaved turn, with an exact receipt',async t=>{
   const legacy=await gateway(t,null,{serverInfo:{...info,tools:[]}});
   const old=await openPlayer(legacy.args);

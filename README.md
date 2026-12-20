@@ -97,8 +97,9 @@ The standard build above clears any cached report profile. Seven groups default 
 | `score` | F9 total and displayed components under `reports.score` |
 | `demographics` | F11 values and ranks for the player's own civilization under `reports.demographics` |
 | `finance` | F5 own city revenue, science, upkeep and national totals under `reports.finance` |
+| `economy`, `citizens`, `stocks`, `worked`, `wonders` | Own city screens under `reports.city_management`, independently verified per group |
 
-The client requires `game_reports=1` at connection time. Each of the three fields can still be null. F9 and F11 require an additional, pinned 32-bit calculation engine at build time. See [report semantics and build checks](docs/national-reports.md).
+The client requires `game_reports=2` at connection time. Each of the four fields can still be null. F9, F11 and city management require an additional, pinned 32-bit calculation engine at build time. See [report semantics and build checks](docs/national-reports.md).
 
 For a reviewed build, keep independent UI evidence outside the checkout. Follow the [PowerShell example](protocol.md#生成报告证据清单) to write a manifest of lowercase SHA-256 digests for `civ2.exe`, `RULES.TXT`, `LABELS.TXT` and `Civ2UIA.dll`, plus one digest for each approved group. For example, a `techs` entry requires a nonempty file named `profile.txt.techs` beside `profile.txt`. Pass the manifest path as `-DCIV2_REPORT_PROFILE:FILEPATH=<path>` at configuration time. CMake checks the files. The reviewer must verify the meaning, precision and refresh timing against the game. Check the readings independently in an isolated copy before deployment.
 
@@ -112,7 +113,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-The launcher reuses a ready `\\.\pipe\civ2agent-v6-player1-reports1` endpoint. If another game or launcher is already running, it refuses to attach. Check `status` for `protocol=6`, `player_view=1`, `background=true` and `desktop_paused=false`. This separation protects desktop input. The local pipe still has no authentication.
+The launcher reuses a ready `\\.\pipe\civ2agent-v6-player1-reports2` endpoint. If another game or launcher is already running, it refuses to attach. Check `status` for `protocol=6`, `player_view=1`, `background=true` and `desktop_paused=false`. This separation protects desktop input. The local pipe still has no authentication.
 
 ## Drive a game by hand
 

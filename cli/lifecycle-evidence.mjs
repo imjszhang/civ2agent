@@ -427,7 +427,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     if (name === 'server_info') {
       player = row.ok && row.access === 'player' && row.player_view === 1 && row.protocol===6 &&
-        !Object.hasOwn(value,'turn_records') && row.lifecycle_receipts===1 && row.game_reports===1 && row.lease_timing===1 && row.execution_records===2 && row.record_mode===task.recordMode;
+        !Object.hasOwn(value,'turn_records') && row.lifecycle_receipts===1 && row.game_reports===2 && row.lease_timing===1 && row.execution_records===2 && row.record_mode===task.recordMode;
       if (!player) fail('invalid_player_scope');
     } else if (!player) fail('unverified_player_scope');
     if (name === 'claim' && row.ok) {

@@ -59,7 +59,7 @@ def native(turn):
 
 def recording_board(turn):
     return dict(
-        ok=True, in_game=True, player_view=1, reports=dict(score=None, demographics=None, finance=None),
+        ok=True, in_game=True, player_view=1, reports=dict(score=None, demographics=None, finance=None, city_management=None),
         turn=turn, year=turn * 10 - 4000, human=1, difficulty=5,
         game_pid=4242, human_turn=True, desktop_paused=False, background=True,
         active_unit=-1, move_unit=3, dialog=None, dialog_id=None, city_window=None, tax_window=None, notice=None,

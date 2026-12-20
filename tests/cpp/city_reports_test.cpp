@@ -1,4 +1,5 @@
 #include "national_reports.h"
+#include "city_management.h"
 
 #include <iostream>
 
@@ -14,13 +15,39 @@ void Check(bool ok, const char* message) {
   }
 }
 
+void TestManagement() {
+  auto full = DisplayedStock(50, 5, 10), overflow = DisplayedStock(70, 5, 10);
+  auto small = DisplayedStock(26, 10, 4), compressed = DisplayedStock(117, 20, 10);
+  Check(full && full->full && !full->icons && overflow && overflow->full && !overflow->icons,
+        "a full frame cannot disclose overflow");
+  Check(small && small->icons == 26 && !small->full && compressed && !compressed->full && !compressed->icons,
+        "icon precision");
+  Check(!DisplayedStock(1, 0, 10) && DisplayedStock(0, 20, 10)->icons == 0,
+        "unknown stock is distinct from an empty tray");
+  auto workers = Portraits(9, 2, 3, 1, 3, 1 | (2 << 2) | (3 << 4));
+  Check(workers && workers->content == 1 && workers->unhappy == 2 && workers->very_unhappy == 1 &&
+        workers->taxmen == 1 && workers->scientists == 1 && workers->entertainers == 1,
+        "disjoint faces and three occupations");
+  Check(!Portraits(1, 1, 1, 0, 0, 0) && !Portraits(2, 0, 0, 0, 1, 0) &&
+        !Portraits(4, 0, 1, 2, 0, 0), "unrenderable population");
+  auto e = CityEconomy({4, 5, 3, 4, 7, 3, 2, 0, 6, true});
+  Check(e && e->consumed > e->food && e->shields < e->support && e->disorder &&
+        e->trade - e->corruption == 4, "negative balances and corruption are independent of F5");
+  Check(!CityEconomy({4, 5, 3, 1, 2, 3, 0, 0, 0, false}), "impossible corruption");
+  int reads = 0;
+  auto wonders = CityWonders(5, [](int id, int slot) {return slot == 5 && id == 65;},
+      [&](int id) { ++reads; return std::to_string(id); });
+  Check(reads == 1 && wonders && *wonders == std::vector<std::string>{"65"},
+        "never resolve names outside the owned list");
+}
+
 void TestAccess() {
   Resources files{"exe", "rules", "labels", "uia"};
   const auto expected = files;
   int reads = 0;
   auto inspect = [&] { ++reads; return files; };
-  auto disabled = [](Access a) { return !a.output && !a.improvements && !a.techs && !a.progress && !a.finance && !a.score && !a.demographics; };
-  const Access all{true, true, true, true, true, true, true};
+  auto disabled = [](Access a) { return !a.output && !a.improvements && !a.techs && !a.progress && !a.finance && !a.score && !a.demographics && !a.management(); };
+  const Access all{true, true, true, true, true, true, true, true, true, true, true, true};
   Check(disabled(Allowed({}, expected, true, inspect)), "no approval");
   Check(disabled(Allowed(all, expected, false, inspect)), "unstable view");
   Check(disabled(Allowed(all, {}, true, inspect)) && !reads, "no probing before approval");
@@ -173,6 +200,7 @@ void TestTrade() {
 
 int main() {
   TestAccess();
+  TestManagement();
   TestAdvances();
   TestProgress();
   TestCities();

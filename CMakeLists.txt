@@ -20,6 +20,7 @@ add_library(civ2agent SHARED
   dll/dllmain.cpp
   dll/game.cpp
   dll/city_reports.cpp
+  dll/city_management.cpp
   dll/server.cpp
   dll/sysdlg.cpp
   dll/lease.cpp
@@ -46,7 +47,7 @@ if(CIV2_REPORT_PROFILE)
   include(dll/report_profile.cmake)
   city_report_profile("${CIV2_REPORT_PROFILE}" report_definitions)
   target_compile_definitions(civ2agent PRIVATE ${report_definitions})
-  if("CIV2_REPORT_SCORE=1" IN_LIST report_definitions OR "CIV2_REPORT_DEMOGRAPHICS=1" IN_LIST report_definitions)
+  if(report_definitions MATCHES "CIV2_REPORT_(SCORE|DEMOGRAPHICS|ECONOMY|CITIZENS|STOCKS|WORKED|WONDERS)=1")
     enable_report_cpu(civ2agent)
   endif()
 endif()
@@ -67,6 +68,7 @@ add_executable(logic_test
   tests/cpp/logic_test.cpp
   dll/game.cpp
   dll/city_reports.cpp
+  dll/city_management.cpp
   dll/server.cpp
   dll/sysdlg.cpp
   dll/lease.cpp

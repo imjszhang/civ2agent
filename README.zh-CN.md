@@ -97,8 +97,9 @@ Win32 构建将以下运行文件放在 `build/bin/`。
 | `score` | `reports.score` 的 F9 总分及显示分项 |
 | `demographics` | `reports.demographics` 的 F11 本国 13 项数值和名次 |
 | `finance` | `reports.finance` 的 F5 逐城收入、科研、设施维护和全国合计 |
+| `economy`、`citizens`、`stocks`、`worked`、`wonders` | `reports.city_management` 逐城经营、人口、库存图标、工作格和奇观，各组独立核验 |
 
-连接要求 `game_reports=1`，三组仍可独立为空。启用 F9 和 F11 需要额外的 32 位计算依赖。详见[字段口径和构建核验](docs/national-reports.md)。
+连接要求 `game_reports=2`，四组仍可独立为空。启用 F9、F11 或城市经营需要额外的 32 位计算依赖。详见[字段口径和构建核验](docs/national-reports.md)。
 
 需要启用时，先在隔离副本中取得原生游戏界面证据，核对单位、精度及刷新时点。按[证据清单示例](protocol.md#生成报告证据清单)在仓库外生成清单，包含 `civ2.exe`、`RULES.TXT`、`LABELS.TXT`、`Civ2UIA.dll` 和各已审核组的 SHA-256。例如 `techs` 还要在 `profile.txt` 旁放置非空的 `profile.txt.techs`。配置时传 `-DCIV2_REPORT_PROFILE:FILEPATH=<清单路径>`。CMake 只校验证据文件的一致性，部署前仍需逐项比对实际画面与读数。
 
@@ -112,7 +113,7 @@ python cli\civ2ctl.py wait-ready
 python cli\civ2ctl.py skip-intro
 ```
 
-管道 `\\.\pipe\civ2agent-v6-player1-reports1` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。专用桌面用于隔离输入，本机管道依然没有身份校验。
+管道 `\\.\pipe\civ2agent-v6-player1-reports2` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。专用桌面用于隔离输入，本机管道依然没有身份校验。
 
 ## 自己操作
 

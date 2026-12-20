@@ -201,7 +201,7 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
       await onTool(name,'completed',data);
       if (name==='server_info') {
         check(data.ok && data.access==='player' && data.protocol===6 && data.player_view===1 &&
-          data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===1 && data.lease_timing===1 && !('turn_records' in data) &&
+          data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===2 && data.lease_timing===1 && !('turn_records' in data) &&
           Array.isArray(data.tools) && data.tools.includes('settle_checkpoint') &&
           ['managed','generic'].includes(data.record_mode),'wrong_player_role');
         verified = true;

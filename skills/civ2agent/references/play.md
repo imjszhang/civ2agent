@@ -2,7 +2,7 @@
 
 下文均为玩家程序的职责。每段打开一个真实 MCP 会话，本段内的各次模型调用仅用于决策。可信程序为本段单独签发短期凭据，向实际网关发送带 Bearer 的 HEAD /mcp，必须返回 204 和 X-Civ2-Access 为 player。不要将凭据放入报告、提示词、网址或任务记录。
 
-通过同一玩家连接读取 server_info。核实 access=player、protocol=6、player_view=1、execution_records=2、lifecycle_receipts=1、game_reports=1、lease_timing=1、record_mode 与本段授权一致，并核对工具列表。检查 read_game、list_games 和 game_status。不可跨局接管。持有写租约时，read_game 提供 lease_remaining_ms 及 grant_remaining_ms。按较短者预留收尾时间，只读查询不会续租。
+通过同一玩家连接读取 server_info。核实 access=player、protocol=6、player_view=1、execution_records=2、lifecycle_receipts=1、game_reports=2、lease_timing=1、record_mode 与本段授权一致，并核对工具列表。检查 read_game、list_games 和 game_status。不可跨局接管。持有写租约时，read_game 提供 lease_remaining_ms 及 grant_remaining_ms。按较短者预留收尾时间，只读查询不会续租。
 
 ## 局面与可见性
 
@@ -10,7 +10,8 @@
 - `cities[].size` 表示城市规模，合计仍是规模。`building_name` 是当前生产项。`output` 中的 `food`、`shields`、`trade` 是本回合三项产出。`improvement_names` 只列已建设施。旧的顶层城市 `food`、`shields` 和 `improvements` 为空，不推断库存、进度、已建奇观或维护费。
 - `civ.tech_names` 与 `civ.techs` 逐项对应，保留同名项。`research_name` 是当前研究。仅当 `beakers` 和 `research_cost` 同时有效时才报告精确进度。产出、设施、科技名、进度与下列三张报表默认关闭，需由主机独立核实原生界面并启用。遇到弹窗或不稳定时点仍可能为空。不要为获取报告主动改变局面。
 - 完整 `state` 或 `state(only="reports")` 提供 `reports`。F9 `score` 是总分和分项，`technology` 是界面上的得分。F11 `demographics` 给出本方 13 项的 `value` 和 `rank`，`family_size_tenths` 除以 10 得儿童数。不要据此还原对手数据。
-- F5 `finance` 按坐标关联己方城市。暴动城市的金币和科研可能留空。`balance` 为收入减设施维护费，`turns_per_advance` 对应完整一项科技所需回合。三组独立可空，无需打开报表窗口。
+- F5 `finance` 按坐标关联己方城市。暴动城市的金币和科研可能留空。`balance` 为收入减设施维护费，`turns_per_advance` 对应完整一项科技所需回合。各组独立可空，无需打开报表窗口。
+- `city_management` 按当前回合、己方城市顺序和坐标、规模匹配。城市页的 `food_surplus`、`net_shields` 可为负。`support_shields` 为实际支援耗盾。有效贸易扣除了腐败。F1 和 F5 与城市页可因刷新而不同，暴动时实收以 F5 为准。未知留空，禁用单位数猜支援。库存图标可能不可数，未工作格不保证可分配。
 - 地图只含已探索格。`t=null` 表示不能确认当前地形，`f` 可能保留改造记忆。不要根据单个位推断特产、城市或基地。外城 `size` 是上次所见规模，名称、所属文明都可能未知。外方单位每格至多一个可确认图标，不能推断数量、命令、自动状态、血量或城内驻军。外交部情报报告仅有标题和关闭选项。使馆不自动提供外方资料。
 - 只对同一回合、同一视角、同一口径的观察求和，注明推算和覆盖范围。
 

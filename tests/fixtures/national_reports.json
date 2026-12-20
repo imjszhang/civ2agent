@@ -1,4 +1,5 @@
 {
+  "city_management": null,
   "score": {"total": 70, "people": 32, "technology": 20, "peace": 3, "pollution": -10, "barbarians": 25},
   "demographics": {
     "approval": {"value": 54, "rank": 1},

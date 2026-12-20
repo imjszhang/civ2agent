@@ -53,7 +53,7 @@ function finance(f,cities,cost) {
     counts.set(row.name,(counts.get(row.name)??0)+row.count);
     expense+=row.cost;
   }
-  if (cities?.every(c=>Array.isArray(c.improvement_names))) {
+  if (cities?.every(c=>Array.isArray(c?.improvement_names))) {
     for (const city of cities) for (const name of city.improvement_names) {
       if (!counts.get(name)) return false;
       counts.set(name,counts.get(name)-1);
@@ -64,12 +64,80 @@ function finance(f,cities,cost) {
     int(f.turns_per_advance,1,65535) && (cost==null || f.turns_per_advance===Math.ceil(cost/Math.max(1,science)));
 }
 
+const amounts = ['food','food_consumed','shields','support_shields','trade','corruption',
+  'effective_trade','tax','luxuries','science'];
+const roles = ['happy','content','unhappy','very_unhappy','entertainers','taxmen','scientists'];
+const position = r => int(r.x,0,32767) && int(r.y,0,32767) && (r.x+r.y)%2===0;
+const coordinate = r => r.x+','+r.y;
+
+// The refreshed city display is independent of F1/F5 cached amounts. Only
+// compare identities and disorder across reports. Never "fix" a discrepancy.
+function economy(e, ledger) {
+  return exact(e,[...amounts,'food_surplus','net_shields','disorder']) &&
+    amounts.every(k=>int(e[k],0,32767)) && typeof e.disorder==='boolean' &&
+    (!ledger || e.disorder===ledger.disorder) &&
+    e.food_surplus===e.food-e.food_consumed && e.net_shields===e.shields-e.support_shields &&
+    e.effective_trade===e.trade-e.corruption;
+}
+
+function stock(s) {
+  return exact(s,['icons','full']) && typeof s.full==='boolean' &&
+    (s.icons===null || (!s.full && int(s.icons,0,99)));
+}
+
+function worked(list, city, explored) {
+  if (!Array.isArray(list) || list.length<1 || list.length>Math.min(21,city.size+1)) return false;
+  if (city.citizens && list.length!==1+city.size-
+    city.citizens.entertainers-city.citizens.scientists-city.citizens.taxmen) return false;
+  if (!Array.isArray(city.unworked_tiles) || list.length+city.unworked_tiles.length>21) return false;
+  const seen=new Set();
+  for (const [i,t] of [...list,...city.unworked_tiles].entries()) {
+    if (i<list.length) {
+      if (!exact(t,['x','y','center','food','shields','trade']) ||
+          t.center!==(t.x===city.x && t.y===city.y) ||
+          !['food','shields','trade'].every(k=>int(t[k],0,255))) return false;
+    } else if (!exact(t,['x','y','outlined']) || typeof t.outlined!=='boolean' ||
+               (t.x===city.x && t.y===city.y)) return false;
+    if (!position(t) || seen.has(coordinate(t)) || (explored && !explored.has(coordinate(t)))) return false;
+    // The world may wrap horizontally. No map width is disclosed.
+    const dy=Math.abs(city.y-t.y), dx=Math.abs(city.x-t.x);
+    if (dy>3 || Math.min(dx,1+Math.min(city.x,t.x))>Math.min(3,4-dy)) return false;
+    seen.add(coordinate(t));
+  }
+  return seen.has(coordinate(city));
+}
+
+function management(m, board) {
+  const {cities,tiles}=board, ledger=board.reports.finance?.cities;
+  if (!exact(m,['turn','cities']) || m.turn!==board.turn || !Array.isArray(m.cities) ||
+      m.cities.length>256 || (cities!==undefined && (!Array.isArray(cities) || cities.length!==m.cities.length)) ||
+      (ledger && ledger.length!==m.cities.length) || (tiles!==undefined &&
+        (!Array.isArray(tiles) || tiles.some(t=>!t || !position(t))))) return false;
+  const seen=new Set(), explored=tiles && new Set(tiles.map(coordinate));
+  for (const [i,r] of m.cities.entries()) {
+    if (!exact(r,['x','y','size','economy','citizens','grain','production','worked_tiles','unworked_tiles','wonders']) ||
+        !position(r) || !int(r.size,1,127) || seen.has(coordinate(r)) ||
+        (cities && (cities[i]?.x!==r.x || cities[i]?.y!==r.y || cities[i]?.size!==r.size)) ||
+        (ledger && (ledger[i].x!==r.x || ledger[i].y!==r.y))) return false;
+    seen.add(coordinate(r));
+    if (!optional(r.economy,e=>economy(e,ledger?.[i])) ||
+        !optional(r.citizens,p=>exact(p,roles) && roles.every(k=>int(p[k],0,127)) &&
+          roles.reduce((n,k)=>n+p[k],0)===r.size) ||
+        !optional(r.grain,stock) || !optional(r.production,stock) ||
+        (r.worked_tiles===null ? r.unworked_tiles!==null : !worked(r.worked_tiles,r,explored)) ||
+        !optional(r.wonders,w=>Array.isArray(w) && w.length<=28 &&
+          w.every(s=>typeof s==='string' && s.trim() && !s.includes('\ufffd')))) return false;
+  }
+  return true;
+}
+
 export function validReports(board) {
   const r=board?.reports;
-  if (!exact(r,['score','demographics','finance'])) return false;
+  if (!exact(r,['score','demographics','finance','city_management'])) return false;
   if (Object.values(r).every(x=>x===null)) return true;
   return board.human_turn===true && int(board.turn,1) && int(board.human,1,7) && !board.desktop_paused &&
     ['dialog','dialog_id','city_window','tax_window'].every(k=>board[k]==null) &&
     optional(r.score,s=>score(s,board.turn)) && optional(r.demographics,demographics) &&
-    optional(r.finance,f=>finance(f,board.cities,board.civ?.research_cost));
+    optional(r.finance,f=>finance(f,board.cities,board.civ?.research_cost)) &&
+    optional(r.city_management,m=>management(m,board));
 }

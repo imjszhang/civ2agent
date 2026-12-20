@@ -1,4 +1,5 @@
 #include "city_reports.h"
+#include "city_management.h"
 #include "national_reports.h"
 #include "desktop.h"
 #include "internal.h"
@@ -40,7 +41,9 @@ Access CurrentAccess() {
                       !GameModalScreenOpen() && !GameCityWindowOpen() && !CityWindowLocked() &&
                       !GameTaxWindowOpen() && !GameMovieOpen() && !GameCouncilOpen();
   return Allowed({CIV2_REPORT_OUTPUT, CIV2_REPORT_IMPROVEMENTS, CIV2_REPORT_TECHS, CIV2_REPORT_PROGRESS,
-                  CIV2_REPORT_SCORE, CIV2_REPORT_DEMOGRAPHICS, CIV2_REPORT_FINANCE},
+                  CIV2_REPORT_SCORE, CIV2_REPORT_DEMOGRAPHICS, CIV2_REPORT_FINANCE,
+                  CIV2_REPORT_ECONOMY, CIV2_REPORT_CITIZENS, CIV2_REPORT_STOCKS,
+                  CIV2_REPORT_WORKED, CIV2_REPORT_WONDERS},
                  {CIV2_REPORT_EXE, CIV2_REPORT_RULES, CIV2_REPORT_LABELS, CIV2_REPORT_UIA},
                  stable, LoadedResources);
 #else
@@ -134,9 +137,9 @@ static std::string FinanceJson(const Finance& f) {
 }
 
 std::string ReportsJson(Access allowed, int human, const City* cities, int count) {
-  std::string score = "null", demographics = "null", finance = "null";
+  std::string score = "null", demographics = "null", finance = "null", management = "null";
   // Scenario and cheat screens have a different presentation.
-  if ((allowed.score || allowed.demographics || allowed.finance) && human == Human() &&
+  if ((allowed.score || allowed.demographics || allowed.finance || allowed.management()) && human == Human() &&
       human > 0 && human < kCivSlots && cities == Cities() && count >= 0 && count <= kCitySlots &&
       !(G()->map_flags & 0xa0)) {
 #if CIV2_REPORT_SCORE
@@ -172,8 +175,13 @@ std::string ReportsJson(Access allowed, int human, const City* cities, int count
         finance = FinanceJson(*f);
     }
 #endif
+#if CIV2_REPORT_ECONOMY || CIV2_REPORT_CITIZENS || CIV2_REPORT_STOCKS || CIV2_REPORT_WORKED || CIV2_REPORT_WONDERS
+    if (allowed.management())
+      management = ManagementJson(G()->turn, ManagementReport(allowed, human, cities, count));
+#endif
   }
-  return R"({"score":)" + score + R"(,"demographics":)" + demographics + R"(,"finance":)" + finance + "}";
+  return R"({"score":)" + score + R"(,"demographics":)" + demographics + R"(,"finance":)" + finance +
+         R"(,"city_management":)" + management + "}";
 }
 
 }  // namespace civ2::reports

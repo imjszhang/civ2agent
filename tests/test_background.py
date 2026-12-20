@@ -35,7 +35,7 @@ class Background(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:], ["--background-game", str(ROOT)])
             self.assertNotIn("CIV2AGENT_GAME", run.call_args.kwargs["env"])
             self.assertEqual(os.environ["CIV2AGENT_GAME"], "legacy")
-        self.assertEqual(pipe.PIPE, rf"\\.\pipe\civ2agent-v{pipe.PROTOCOL}-player1-reports1")
+        self.assertEqual(pipe.PIPE, rf"\\.\pipe\civ2agent-v{pipe.PROTOCOL}-player1-reports2")
         for file in ("dll/background.h", "dashboard/src/pipe.ts"):
             self.assertIn(pipe.PIPE.replace("\\", "\\\\"), (ROOT / file).read_text(encoding="utf8"))
 

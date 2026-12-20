@@ -17,6 +17,13 @@ struct Access {
   bool score = false;
   bool demographics = false;
   bool finance = false;
+  bool economy = false;
+  bool citizens = false;
+  bool stocks = false;
+  bool worked = false;
+  bool wonders = false;
+
+  bool management() const { return economy || citizens || stocks || worked || wonders; }
 };
 
 struct Resources {
@@ -28,7 +35,7 @@ struct Resources {
 template <typename ReadResources>
 Access Allowed(Access approved, const Resources& expected, bool stable, ReadResources read) {
   if (!stable || !(approved.output || approved.improvements || approved.techs || approved.progress ||
-                   approved.score || approved.demographics || approved.finance)) return {};
+                   approved.score || approved.demographics || approved.finance || approved.management())) return {};
   if (expected.exe.empty() || expected.rules.empty() || expected.labels.empty() || expected.uia.empty()) return {};
   const auto actual = read();
   if (actual.exe != expected.exe || actual.rules != expected.rules ||

@@ -2,7 +2,7 @@
 
 2026-12-18 更新。管道协议 6，玩家视角版本 `player_view=1`。字段名见 [protocol/schema.json](protocol/schema.json)。
 
-Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1-reports1` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部玩家程序通过[玩家 MCP](#玩家与管理员)执行游戏动作，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
+Windows 主机上的 `cli/civ2ctl.py` 经命名管道 `\\.\pipe\civ2agent-v6-player1-reports2` 调用注入游戏的 `civ2agent.dll`，命令在游戏的界面线程执行。本机 CLI 和管道供可信主机使用。外部玩家程序通过[玩家 MCP](#玩家与管理员)执行游戏动作，不要授予管理凭据、命令行或游戏目录访问权。下文 CLI 字段描述主机接口，玩家 MCP 会进一步限制工具、字段和操作引用。
 
 ## 三条规则
 
@@ -130,8 +130,15 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 | `score` | `reports.score` | F9 总分、人民、科技、和平、污染、蛮族。未出现的可选行保持空值。 |
 | `demographics` | `reports.demographics` | F11 本方 13 项 `{value,rank}`，家庭人口按十分之一个儿童记录。 |
 | `finance` | `reports.finance` | F5 本方城市、设施维护和全国合计。按城市坐标关联，暴动空列保留 `null`。 |
+| `economy` | `reports.city_management.cities[].economy` | 本方城市页粮食与消耗、支援和净盾、腐败和有效贸易、分配与暴动。与 F1 和 F5 分源。 |
+| `citizens` | `citizens` | 七类市民头像的互斥人数。 |
+| `stocks` | `grain`、`production` | 可数图标和满框状态。 |
+| `worked` | `worked_tiles`、`unworked_tiles` | 中心及已工作格的可见产出，未工作格只给坐标与画框。 |
+| `wonders` | `wonders` | 本城奇观名。 |
 
-完整玩家局面必须含上述三个 `reports` 键。服务端 `server_info.game_reports=1` 表明支持这个结构，具体启用情况由清单和当次局面决定。分组请求使用 `state(only="reports")`。未请求该组的部分读取可跳过报表计算，禁止拿省略组的局面代替完整归档或重载摘要。参见[报表口径与隔离核验](docs/national-reports.md)。
+后四行的字段与 `economy` 同级。`city_management` 为 `null` 或 `{turn,cities}`。逐城按当前己方城市顺序和 `x,y,size` 核对，不能按名称或上次载入的内部编号拼接。
+
+完整玩家局面必须含上述四个 `reports` 键。服务端 `server_info.game_reports=2` 表明支持这个结构，具体启用情况由清单和当次局面决定。分组请求使用 `state(only="reports")`。未请求该组的部分读取可跳过报表计算，禁止拿省略组的局面代替完整归档或重载摘要。参见[报表口径与隔离核验](docs/national-reports.md)。
 
 `recover_game` 内的 `state` 仅用于识别现场，可省略 `reports`。客户端对返回的报表一律校验。对局中的完整 `state` 及明确请求 `reports` 的局面均须包含该组。接续前仍须另查 `game_status`、`dialog` 和完整 `state`。
 

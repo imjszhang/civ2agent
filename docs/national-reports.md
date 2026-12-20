@@ -1,15 +1,15 @@
-# 玩家可见的全国报表
+# 玩家可见的全国报表与城市经营
 
-`server_info.game_reports=1` 声明支持以下契约。连接还要核对协议 6、玩家视角 1、执行记录 v2 和 `lifecycle_receipts=1`。Windows DLL、CLI 和网关使用同一条 `civ2agent-v6-player1-reports1` 管道。部署前关闭活动游戏并成套更新。同一台主机上新旧网关不能通过同一条管道轮询游戏。
+`server_info.game_reports=2` 声明支持以下契约。连接还要核对协议 6、玩家视角 1、执行记录 v2 和 `lifecycle_receipts=1`。Windows DLL、CLI 和网关使用同一条 `civ2agent-v6-player1-reports2` 管道。部署前关闭活动游戏并成套更新。同一台主机上新旧网关不能通过同一条管道轮询游戏。
 
 ## 读取和保存
 
 玩家在稳定单人回合调用 `state`，也可以仅取 `state(only="reports")`。Windows 本机的同等查询为 `python cli/civ2ctl.py state --only reports`。不增加操作报表的命令，也无需打开顾问窗口、抢焦点、发送鼠标消息或推进回合。
 
-每份完整玩家局面都含 `reports`，固定三个键。普通构建返回如下内容。
+每份完整玩家局面都含 `reports`，固定四个键。普通构建返回如下内容。
 
 ```json
-{"reports":{"score":null,"demographics":null,"finance":null}}
+{"reports":{"score":null,"demographics":null,"finance":null,"city_management":null}}
 ```
 
 各组独立放行。资源指纹、回合归属、单人模式、桌面安全、待处理动作和窗口条件须同时满足。未核验、计算失败或当前不可读时该组为 `null`，不沿用上次的数字。顾问、城市、税率窗口和其他阻挡画面均可能阻止读取。特殊场景和作弊计分未开放。空数组表示已知列表为空。已知的零必须保留。
@@ -63,13 +63,27 @@
 
 设施维护依据当前游戏的收费规则，不能由总收入反推。科研为零时也保留原生界面上的周期读数。财政组与 F6 进度独立，启用其中一个不会解锁另一个的字段。
 
+## 城市经营
+
+`city_management` 为 `null` 或 `{turn,cities}`。无城且可读时返回空列表。每次观察以当前己方城市顺序、坐标和规模核对。城市重名或读档后编号变化均不影响关联。每行只含 `x,y,size` 和下列可空字段。
+
+| 清单组 | 字段 | 对应原生城市页 |
+| --- | --- | --- |
+| `economy` | `economy` | 粮食 `food`，需求 `food_consumed`，余缺 `food_surplus`。缺粮时左列只画出已有的粮食，需求包含短缺数。盾产出 `shields`、支援 `support_shields`、净盾 `net_shields`。贸易 `trade`、腐败 `corruption`、有效贸易 `effective_trade`。税收 `tax`、奢侈 `luxuries`、科研 `science` 和暴动 `disorder`。 |
+| `citizens` | `citizens` | `happy,content,unhappy,very_unhappy,entertainers,taxmen,scientists` 互斥，合计等于规模。 |
+| `stocks` | `grain`、`production` | `{icons,full}`。空框为 0。满框或图标挤叠时不给精确数量，不公开溢出量、容量、隐藏进度或推算剩余回合。特殊生产项目可为空。 |
+| `worked` | `worked_tiles`、`unworked_tiles` | 本方已探索的城市区域。工作格给 `x,y,center,food,shields,trade`，包括中心。未工作格仅给 `x,y,outlined`，画框不保证能分配。没有候选产出、隐藏单位、归属或阻挡原因。 |
+| `wonders` | `wonders` | 本城列表所列奇观名，含已过期的奇观。设施仍用 `cities[].improvement_names`。 |
+
+用同一次观察的城市页数值相减得到粮食余缺、净盾、有效贸易。暴动时保留城市页读数，实际财政看 F5，不能据此累加实收。另有粮食运输标注、口径尚未核实时，整行的 `economy` 为空。打开城市页可能重算工人和产出，城市页、F1 的 `output` 和 F5 的 `finance` 保留各自读数。每城都从同一原始局面独立计算，绝不将一城刷新结果传到下一城。所有城市合用一次 3 秒计算预算，超时整组为空。
+
 ## 隔离计算与构建
 
-F9、F11 的原生窗口可能重算游戏中的城市状态。DLL 在内存中为每张表单独创建短时 32 位计算环境，固定使用已审核安装文件中的报表指令。只按需读取计算所需字节，写入落在私有副本中。没有把游戏的可写内存映射给计算环境。界面绘制、Windows API 和用户指定的入口均不开放。F11 让游戏自己的算法计算本方名次，只取本方最终的数值和名次。每张表的计算预算为 3 秒。异常、越界、超时或计分不完整时放弃该组。F5 读取本方可见列及游戏提供的设施费率和科研成本，无需额外的计算依赖。
+F9、F11 和城市的原生窗口可能重算游戏中的城市状态。DLL 在内存中为每张表单独创建短时 32 位计算环境，固定使用已审核安装文件中的报表指令。只按需读取计算所需字节，写入落在私有副本中。没有把游戏的可写内存映射给计算环境。界面绘制、Windows API 和用户指定的入口均不开放。F11 让游戏自己的算法计算本方名次，只取本方最终的数值和名次。每张表的计算预算为 3 秒。异常、越界、超时或计分不完整时放弃该组。F5 读取本方可见列及游戏提供的设施费率和科研成本，无需额外的计算依赖。
 
 1. 使用隔离副本，在打开任何顾问画面前保留相同输入的原始存档。每张原生页面使用独立副本，记录年份、回合、显示选项、全部分页、单位、原值与截图摘要。比较测试须覆盖前期无城、多城、暴动、科研为零、维护费为零及同名城市。
-2. 按[证据清单](../protocol.md#生成报告证据清单)独立放行 `score`、`demographics`、`finance`。每个键对应清单同目录的 `<清单文件名>.<组名>`。保留原有四个资源指纹和已经批准的其他组。清单、存档、游戏本体和截图留在仓库外。更换显示环境、游戏文件或模组后重新审核。
-3. 启用 F9 或 F11 时，从 [Unicorn 2.1.4 发行文件](https://pypi.org/project/unicorn/2.1.4/#files) 选取 `unicorn-2.1.4-cp37-abi3-win32.whl`，SHA-256 必须为 `9be89e69be5e2631299f39a7fb8e47b8d3bfaa70ae746e9c4c5f9476a2df9778`。用下列命令在干净目录验证并解包。构建还会核对静态库和整组 C 头文件。默认构建不需要该依赖。不要把依赖或生成的游戏 DLL 放入客户端 npm 包。
+2. 按[证据清单](../protocol.md#生成报告证据清单)独立放行 `score`、`demographics`、`finance` 和各城市组。每个键对应清单同目录的 `<清单文件名>.<组名>`。保留原有四个资源指纹和已经批准的其他组。清单、存档、游戏本体和截图留在仓库外。更换显示环境、游戏文件或模组后重新审核。
+3. 启用 F9、F11 或任一城市经营组时，从 [Unicorn 2.1.4 发行文件](https://pypi.org/project/unicorn/2.1.4/#files) 选取 `unicorn-2.1.4-cp37-abi3-win32.whl`，SHA-256 必须为 `9be89e69be5e2631299f39a7fb8e47b8d3bfaa70ae746e9c4c5f9476a2df9778`。用下列命令在干净目录验证并解包。构建还会核对静态库和整组 C 头文件。默认构建不需要该依赖。不要把依赖或生成的游戏 DLL 放入客户端 npm 包。
 
 ```powershell
 $ErrorActionPreference = 'Stop'

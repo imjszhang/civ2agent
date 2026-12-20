@@ -1,0 +1,36 @@
+{
+  "turn": 233,
+  "cities": [
+    {
+      "x": 2, "y": 2, "size": 2,
+      "economy": {
+        "food": 6, "food_consumed": 5, "food_surplus": 1,
+        "shields": 3, "support_shields": 3, "net_shields": 0,
+        "trade": 7, "corruption": 2, "effective_trade": 5,
+        "tax": 4, "luxuries": 0, "science": 4, "disorder": false
+      },
+      "citizens": {
+        "happy": 0, "content": 1, "unhappy": 0, "very_unhappy": 0,
+        "entertainers": 1, "taxmen": 0, "scientists": 0
+      },
+      "grain": {"icons": 26, "full": false}, "production": {"icons": 0, "full": false},
+      "worked_tiles": [
+        {"x": 2, "y": 2, "center": true, "food": 2, "shields": 1, "trade": 1},
+        {"x": 1, "y": 3, "center": false, "food": 4, "shields": 2, "trade": 2}
+      ],
+      "unworked_tiles": [{"x": 3, "y": 1, "outlined": true}],
+      "wonders": ["例子"]
+    },
+    {
+      "x": 4, "y": 2, "size": 2,
+      "economy": {
+        "food": 3, "food_consumed": 5, "food_surplus": -2,
+        "shields": 2, "support_shields": 3, "net_shields": -1,
+        "trade": 2, "corruption": 0, "effective_trade": 2,
+        "tax": 0, "luxuries": 1, "science": 1, "disorder": true
+      },
+      "citizens": null, "grain": {"icons": null, "full": true}, "production": null,
+      "worked_tiles": null, "unworked_tiles": null, "wonders": []
+    }
+  ]
+}

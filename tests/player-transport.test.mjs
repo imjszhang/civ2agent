@@ -10,7 +10,7 @@ import { inspectReceipt, openPlayer, verifySwitches } from 'civ2agent-client';
 import { createSwitches } from '../cli/switch-receipts.mjs';
 
 const sid = 'player-session';
-const info = {ok:true,tools:['settle_checkpoint'],protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:1,lease_timing:1,access:'player',record_mode:'managed'};
+const info = {ok:true,tools:['settle_checkpoint'],protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:2,lease_timing:1,access:'player',record_mode:'managed'};
 const packet = (id,result)=>JSON.stringify({jsonrpc:'2.0',id,result});
 const tool = data=>({content:[{type:'text',text:JSON.stringify(data)}],isError:!data.ok});
 
@@ -338,7 +338,7 @@ test('missing capability or journal prevents the first write',async t=>{
 });
 
 test('missing or incompatible report and lease capabilities stop the player at the handshake',async t=>{
-  for(const key of ['game_reports','lease_timing'])for(const version of [undefined,0,true,'1',2]){
+  for(const key of ['game_reports','lease_timing'])for(const version of [undefined,0,true,'1',key==='game_reports'?1:2]){
     const m=await gateway(t,null,{serverInfo:{...info,[key]:version}});
     const rpc=await openPlayer(m.args);
     await assert.rejects(rpc.call('server_info'),/wrong_player_role/);
@@ -349,7 +349,7 @@ test('missing or incompatible report and lease capabilities stop the player at t
 
 const partial = {ok:true,in_game:true,turn:1,player_view:1,game_pid:42,civ:{},cities:[],units:[],
   dialog:null,dialog_id:null,city_window:null,tax_window:null};
-const reports = {score:null,demographics:null,finance:null};
+const reports = {score:null,demographics:null,finance:null,city_management:null};
 const recovery = state=>({ok:true,id:'game',instance_id:'a'.repeat(32),turn:1,
   active:true,running:true,in_game:true,recovery_required:false,dialog:null,state});
 

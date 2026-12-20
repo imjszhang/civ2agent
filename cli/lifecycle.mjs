@@ -341,7 +341,9 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
 // Time limits use a soft gate stop followed by a separate hard cancellation.
 // The next executor cannot start before release, archive and revoke all agree.
 export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segmentMs,graceMs,attempt,verifyContinuation,
-    control,sync,execute,stateDigest,recordMode,verifyPrivate,yieldOnHandoff=false,progress=()=>{},clock=realClock}) {
+    control,sync,execute,stateDigest,recordMode,verifyPrivate,yieldOnHandoff=false,singleSession=false,progress=()=>{},clock=realClock}) {
+  checked(typeof singleSession==='boolean' && (!singleSession || (op==='new' && target!==undefined &&
+    timeMs===undefined && changeAt===undefined && (budget??9999)>=target-1)), 'invalid_single_session');
   const continuing = attempt!==undefined;
   checked(continuing ? op==='continue-interrupted' || op==='resume' : op!=='continue-interrupted','invalid_attempt');
   const files = location(dir,name,attempt);
@@ -434,6 +436,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
       const limit = Math.min(target ?? 9999,start+budget,changeAt ?? 9999);
       const finish = start===changeAt ? 'change' : limit===target || limit===9999 ? 'pause' : 'handoff';
       const segment = {recordMode,runId:'civ2-'+randomUUID(),segment:task.segments.length+1,mode,start,limit,finish,
+        ...(singleSession && {singleSession:true}),
         invocation:task.invocation,target,budget,deadline,...(reload && {continuedFrom:source.segments.length}),
         started:now(),status:'starting',protect,grant_request_id:randomUUID()};
       const {runId} = segment;
@@ -540,7 +543,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         segment.status = 'running';
         save();
         softTimer = clock.setTimeout(()=>{
-          timed = softMs < segmentMs || deadline<=clock.now() ? 'deadline' : 'rotation';
+          timed = singleSession || softMs < segmentMs || deadline<=clock.now() ? 'deadline' : 'rotation';
           stop(timed==='rotation');
         },softMs);
         const timeout = new Promise(resolve=>{
@@ -753,7 +756,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         segment.ended = now();
         save();
       }
-      if (task.status!=='active' || yieldOnHandoff || requested()) return task;
+      if (singleSession || task.status!=='active' || yieldOnHandoff || requested()) return task;
     }
   } catch (e) {
     if (task && e.lifecycle==='private_verification_failed' && task.status!=='recovery_required') {

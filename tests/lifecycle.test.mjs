@@ -1447,3 +1447,21 @@ test('consecutive user pauses then a protected model interruption preserve each 
   assert.equal(calls.filter(c=>c==='stop').length,2);
   assert.equal(calls.filter(c=>c==='grant').length,4);
 });
+
+test('single session pauses at segment expiry without rotating or adding a wall-clock goal', async t=>{
+  const {config,calls}=simulated(t);
+  const clock=fakeClock();
+  config.afterTurn=async()=>clock.tick(100);
+  const opts={...config,clock,singleSession:true,target:101,budget:100,changeAt:undefined,segmentMs:100};
+  for(const patch of [{budget:99},{timeMs:100},{changeAt:3}])
+    await assert.rejects(runTask({...opts,...patch}),/invalid_single_session/);
+  const task=await runTask(opts);
+  assert.equal(task.turn,2);
+  assert.equal(task.reason,'deadline');
+  assert.equal(task.status,'paused');
+  assert.equal(task.segments.length,1);
+  assert.equal(task.segments[0].singleSession,true);
+  assert.equal(task.timeMs,undefined);
+  assert.equal(task.deadline,undefined);
+  assert.deepEqual(calls.filter(k=>k!=='status'),['grant','stop','revoke']);
+});

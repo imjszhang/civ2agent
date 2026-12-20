@@ -224,3 +224,18 @@ class ArchiveTests(unittest.TestCase):
             alias = Path(tmp) / "alias"
             alias.symlink_to(self.root)
             self.assertEqual(archive.verify(alias, "example")["turn"], 1)
+
+
+class IndependentVersions(unittest.TestCase):
+    def test_clone_or_copy_is_independent_and_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp)/"first", Path(tmp)/"second"
+            data = b"x"*70000
+            archive._store_version_file(first, data)
+            archive._store_version_file(second, data, first)
+            self.assertFalse(first.samefile(second))
+            second.write_bytes(b"changed")
+            self.assertEqual(first.read_bytes(), data)
+            with self.assertRaises(FileExistsError):
+                archive._store_version_file(second, data, first)
+            self.assertEqual(second.read_bytes(), b"changed")

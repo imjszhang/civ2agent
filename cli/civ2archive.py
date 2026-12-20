@@ -107,6 +107,21 @@ def manifest(files):
     return {n: [len(b), hashlib.sha256(b).hexdigest()] for n, b in files.items()}
 
 
+def _store_version_file(path, data, previous=None):
+    # APFS copy-on-write keeps old evidence independent even if a file
+    # is later overwritten. Unsupported volumes use an ordinary write.
+    cloned = False
+    if previous is not None and sys.platform == "darwin":
+        import ctypes
+        clone = getattr(ctypes.CDLL(None), "clonefile", None)
+        if clone is not None:
+            cloned = clone(os.fsencode(previous), os.fsencode(path), 1) == 0  # CLONE_NOFOLLOW
+    if not cloned:
+        with path.open("xb") as out:
+            out.write(data)
+    require(not path.is_symlink() and path.read_bytes() == data, "local write failed")
+
+
 def read_version(root, gid):
     root = Path(root).resolve()
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", gid), "invalid id")
@@ -363,9 +378,8 @@ def sync(
                 for n, b in files.items():
                     p = stage / "data" / n
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    with p.open("xb") as f:
-                        f.write(b)
-                    require(p.read_bytes() == b, "local write failed")
+                    source_file = root / "games" / gid / n if old.get(n) == b and len(b) >= 65536 else None
+                    _store_version_file(p, b, source_file)
                 (stage / "manifest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
                 tmp.symlink_to(stage.relative_to(root / "games") / "data")
                 os.replace(tmp, root / "games" / gid)

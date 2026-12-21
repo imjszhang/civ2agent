@@ -429,7 +429,19 @@ class TurnRecords(unittest.TestCase):
             check_pending("open")
             attempt("blocked", "respond", 1, dispatched=False, effect="blocked")
             check_pending("open")
-            attempt("answer", "respond", 1, dispatched=True, effect="applied", window_resolved=True)
+            # A window closing does not settle the original write if the next
+            # prompt is already on top. A refusal cannot settle it either.
+            attempt("city", "close-city", 1, dispatched=True, effect="applied",
+                    requires_response=True, action_applied=True, window_resolved=True)
+            check_pending("open")
+            attempt("unsent", "respond", 1, dispatched=False, effect="blocked",
+                    requires_response=False, window_resolved=True)
+            check_pending("open")
+            attempt("missing", "respond", 1, dispatched=True, effect="applied", window_resolved=True)
+            check_pending("open")
+            attempt("answer", "respond", 1, dispatched=True, effect="applied",
+                    requires_response=False, action_applied=True, window_resolved=True)
+            self.assertEqual([r["evidence_request_id"] for r in log.rows if r["kind"] == "resolution"], ["answer"])
             check_pending()
             attempt("next", "end-turn", 1, dispatched=True, effect="unknown")
             check_pending("next")

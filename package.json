@@ -1,6 +1,6 @@
 {
   "name": "civ2agent-client",
-  "version": "2.15.0",
+  "version": "2.16.0",
   "description": "Civ2 v2 player transport, lifecycle and POSIX archive client",
   "private": true,
   "type": "module",
@@ -16,6 +16,7 @@
     "cli/switch-receipts.mjs",
     "cli/lifecycle.mjs",
     "cli/lifecycle-evidence.mjs",
+    "cli/window-follow.mjs",
     "cli/civ2lifecycle.py",
     "cli/civ2archive.py",
     "cli/civ2lib/__init__.py",

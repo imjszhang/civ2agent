@@ -458,7 +458,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,instance_id,phase,refusal}) {
+      function archive({id,turn,sequence,instance_id,phase,refusal,window_step}) {
         const pre = phase==='preflight';
         const boundary = pre || ['handoff','close_game','final'].includes(phase);
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
@@ -470,6 +470,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 'unverified_window_prefix');
               args.refusal={...refusal,prev:syncedHead.hash};
             }
+            if (window_step) {
+              checked(!refusal && phase===(window_step.final?'checkpoint':'record') && syncedHead?.pending===0 &&
+                syncedHead.seq===sequence-(window_step.final?3:2),'unverified_window_prefix');
+              args.window_step={...window_step,prev:syncedHead.hash};
+            }
             receipt = await sync(args);
             const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
@@ -479,6 +484,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
               (!refusal || (proof.pending===0 && proof.seq===sequence && receipt.turn===turn &&
                 receipt.status==='active' && receipt.verified_refusal===refusal.request_id)) &&
+              (!window_step || (receipt.verified_window===window_step.request_id && proof.pending===0 &&
+                proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
               (!boundary || (proof.pending===0 && proof.seq===sequence)) &&
               (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
                 receipt.status===mode)) &&

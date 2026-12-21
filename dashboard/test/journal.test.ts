@@ -151,7 +151,11 @@ test("a lost modal response can only be followed by an identified, verified wind
   assert.equal(inspection.pending_dialog, true);
   assert.equal((await submit("blind", noWrite)).error, "recovery_required");
   assert.equal((await submit("stale", noWrite, { ...ctx, dialog_id:"wrong" }, "respond")).error, "recovery_required");
-  await submit("answer", async () => ({ ok:true, action_applied:true, requires_response:false }), { ...ctx, dialog_id:"dialog-1" }, "respond");
+  await submit("incomplete", async () => ({ ok:true, action_applied:true, requires_response:false }),
+    { ...ctx, dialog_id:"dialog-1" }, "respond");
+  assert.equal(gate.writeStatus().recovery_required, true);
+  await submit("answer", async () => ({ ok:true, dispatched:true, acknowledgement:false, effect:"applied",
+    action_applied:true, requires_response:false }), { ...ctx, dialog_id:"dialog-1" }, "respond");
   assert.equal(host(dir).gate.writeStatus().recovery_required, false);
 });
 

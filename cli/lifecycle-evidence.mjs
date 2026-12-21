@@ -1,5 +1,6 @@
 // A player segment is accepted from native MCP receipts, never model prose.
 // Credentials and complete tool payloads must not enter the task or event log.
+import { followWindow, windowSample } from './window-follow.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -217,7 +218,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const {mode,start,limit,runId} = segment;
   if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
-  let pending, fence, answering;
+  let pending, fence, answering, sample, follow;
   let arriving, observedWindow, observedAction, confirmedWindow, discardedWindow, cityLock;
   let following, clearState, settleRequest, canSettle, needsSave;
   const currentTurn=()=>arriving??turn;
@@ -225,7 +226,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const mayCloseCity = () => fence?.windowKey && !fence.attempted &&
     fence.windowKey === windowKey && owned;
   function interrupt() {
-    if (segment.protect || fence || !ready() || !owned || pending || inflight || released || closed ||
+    if (follow || segment.protect || fence || !ready() || !owned || pending || inflight || released || closed ||
         windowKey===undefined || (windowKey===null && !freshBoard)) return fail('unsafe_interruption');
     fence = {turn,windowKey,board,attempted:false};
     // Require a second, independent observation after model cancellation.
@@ -235,6 +236,9 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   }
   function mayRegister({action,parameters,turn:expected,action_request_id:key}) {
     if (discardedWindow || cityLock || registrations.has(key)) return false;
+    if (follow && (!confirmedWindow || stopping || fence || !ready() || !needsSave ||
+        action!==follow.target.action || parameters?.dialog_id!==follow.target.id ||
+        expected!==arriving || sample?.signature!==follow.target.signature)) return false;
     if (segment.continuedFrom && !ready()) return false;
     return !fence || Boolean(!pending && !inflight && !released && action==='close-city' && mayCloseCity() && expected===fence.turn &&
       parameters?.dialog_id===JSON.parse(fence.windowKey)[0]);
@@ -242,7 +246,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   // The old window may expire before registration. Never synthesize a game
   // action or attach its ID to an unrelated, subsequently observed window.
   function refusedWindow({action_request_id:key,action,id:gid,instance_id:game,turn:expected,parameters}) {
-    if (task.recordMode!=='managed' || segment.protect || !(ready() || (mode==='new' && bound && lease && player)) ||
+    if (follow || task.recordMode!=='managed' || segment.protect || !(ready() || (mode==='new' && bound && lease && player)) ||
         fence || released || closed ||
         pending || inflight || !key || registrations.has(key) || gid!==id || game!==instance ||
         expected!==currentTurn() || expected>limit || !confirmedWindow || !observedWindow ||
@@ -279,7 +283,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     (mode === 'new' || (resumed && active && dialog));
   const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
-  const sync = (phase,refusal) => archive({...progress(),phase,...(refusal && {refusal})});
+  const sync = (phase,refusal,window_step) =>
+    archive({...progress(),phase,...(refusal && {refusal}),...(window_step && {window_step})});
   function onSession(mcpSessionId) {
     if (!mcpSessionId || typeof mcpSessionId !== 'string' || segment.session_sha256) return fail('invalid_session');
     segment.session_kind = 'mcp';
@@ -308,7 +313,10 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
             value.turn===currentTurn() && value.id===id && value.instance_id===instance &&
             value.lease_sha256===lease && value.request_id && /^[a-f0-9]{64}$/.test(value.action_digest) &&
             (task.recordMode==='generic' || (pending?.key===value.request_id && pending.digest===value.action_digest)))
-          answering = value;
+          answering = {...value,sample,needsSave};
+        if (follow && (!answering || name!==follow.target.action || !needsSave ||
+            sample?.signature!==follow.target.signature || value.dialog_id!==follow.target.id))
+          return fail('unverified_window_follow');
         if (name==='settle_checkpoint') {
           if (segment.protect || fence || !ready() || pending || !canSettle || arriving!==turn+1 ||
               !/^[a-f0-9-]{36}$/.test(value?.request_id) || registrations.has(value.request_id))
@@ -390,6 +398,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       observedWindow=local && observedAction && typeof value.dialog_id==='string' && value.dialog_id
         ? value.dialog_id : local && visibleWindow(value)===null ? '' : undefined;
       needsSave=local && value.checkpoint_pending===true && arriving===row.turn;
+      sample=local && value.window_actions?.length===1 && value.window_actions[0]===observedAction
+        ? windowSample(value,pid) : undefined;
       windowKey = row.turn===turn && row.game_pid===pid ? visibleWindow(value) : undefined;
       freshBoard = owned = false;
       if (fence && windowKey!==(fence.applied ? null : fence.windowKey)) fail('shutdown_window_changed');
@@ -401,11 +411,14 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       canSettle=confirmedWindow=false;
     }
     if (name==='read_game' && !closed && !released) {
-      confirmedWindow=Boolean((observedWindow || clearState) && row.ok && row.busy===false && row.recovery_required===false &&
-        value.pending_dialog===false && row.connected===true && row.inGame===true && !value.desktop_paused &&
+      const verifiedTarget=follow ? row.recovery_required===true && value.pending_dialog===true &&
+        !row.stopping && !value.rotating && needsSave && sample?.signature===follow.target.signature :
+        row.recovery_required===false && value.pending_dialog===false;
+      confirmedWindow=Boolean((observedWindow || clearState) && row.ok && row.busy===false && verifiedTarget &&
+        row.connected===true && row.inGame===true && !value.desktop_paused &&
         value.holder===runId && value.source==='mcp' && row.id===id && row.instance_id===instance &&
         (row.turn==null || row.turn===currentTurn()));
-      canSettle=confirmedWindow && clearState && needsSave && !row.stopping && !value.rotating;
+      canSettle=!follow && confirmedWindow && clearState && needsSave && !row.stopping && !value.rotating;
       const prior=discardedWindow??following;
       if (prior && confirmedWindow && !row.stopping && !value.rotating && observedWindow!==prior.id &&
           observedWindow!==prior.last) {
@@ -470,6 +483,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     }
     let refusal;
     if (actions.has(name) && value.expired_dialog_id!==undefined) {
+      if (follow) return fail('unverified_window_follow');
       const cp=value.checkpoint, expected=currentTurn();
       if (!answering || row.request_id!==answering.request_id || value.expired_dialog_id!==answering.dialog_id ||
           row.session_id!==id || row.instance_id!==instance || row.game_pid!==pid || row.admitted===false ||
@@ -517,7 +531,19 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       settleRequest=arriving=undefined;
     }
     const cp = name==='settle_checkpoint' ? value : value.checkpoint;
-    if (actions.has(name) && !refusal) {
+    let windowStep;
+    if (actions.has(name) && (follow || (arriving && (name==='close-city' || name==='rates') && row.effect==='unknown'))) {
+      const next=followWindow(follow,answering?.sample,name,value,pid,arriving);
+      if (next===undefined || !answering?.needsSave || !arriving || arriving!==turn+1 ||
+          row.session_id!==id || row.instance_id!==instance || row.request_id!==answering.request_id ||
+          row.record_seq!==old+(next?2:3) || (next===null && (cp.id!==id || cp.instance_id!==instance)))
+        return fail('unverified_window_follow');
+      windowStep={request_id:row.request_id,instance_id:instance,game_pid:pid,turn:arriving,command:name,
+        original:follow?.request??row.request_id,target:answering.dialog_id,dialog_id:value.dialog_id,
+        action_digest:answering.action_digest,final:next===null};
+      follow=next;
+      if (!follow) arriving=undefined;
+    } else if (actions.has(name) && !refusal) {
       const advanced=row.turn_before===turn && row.turn_advanced===true;
       const follow=arriving===turn+1 && row.turn_before===arriving && row.turn_advanced===false;
       arriving=(advanced || follow) && row.turn_after===turn+1 && row.ok===true && row.dispatched===true &&
@@ -583,13 +609,13 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       row.instance_id ??= instance;
     }
     event(row);
-    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record',refusal);
+    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record',refusal,windowStep);
   }
   function finish() {
     if (discardedWindow) fail('unverified_window_change');
     if (inflight) fail('missing_completion');
     if (pending) fail('unmatched_registration');
-    if (arriving || settleRequest || !ready() || !baseline || !board) fail('incomplete_evidence');
+    if (follow || arriving || settleRequest || !ready() || !baseline || !board) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
     if (!fence && segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');

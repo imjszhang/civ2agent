@@ -1,6 +1,7 @@
 /** A confirmed advance can precede its save while the game opens a series of
  * windows. Keep this evidence only for the lifetime of the originating grant.
  * Never change the journal's historical dialog_id to describe a later window. */
+import type { WindowFollow } from "../../cli/window-follow.mjs";
 import type { CliResult } from "./cli.js";
 import type { Gate } from "./gate.js";
 import type { Match, PlayerMemory } from "./player.js";
@@ -8,6 +9,9 @@ import type { Match, PlayerMemory } from "./player.js";
 export type CheckpointDialog = {
   arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
   observed?: WindowTarget;
+  // This cursor is independent of the latest observation. It cannot be
+  // advanced by a read, a refusal or a changed window generation.
+  follow?: WindowFollow;
   // The latest journal entry may describe a clear screen. The arrival
   // remains anchored to the original successful, durable advance.
   expired?: boolean;

@@ -1561,3 +1561,94 @@ test('single session pauses at segment expiry without rotating or adding a wall-
   assert.equal(task.deadline,undefined);
   assert.deepEqual(calls.filter(k=>k!=='status'),['grant','stop','revoke']);
 });
+
+function pendingArrival(t,recordMode,fault='',multi=false) {
+  const {config}=simulated(t);
+  const sync=config.sync, seen=[];
+  Object.assign(config,{recordMode,target:2,changeAt:undefined,
+    async sync(args){
+      const receipt=await sync(args);
+      const step=args.window_step;
+      if(step){
+        seen.push(step);
+        if(!step.final)receipt.turn=1;
+        receipt.verified_window=fault==='archive'?'other':step.request_id;
+        if(fault==='pending')receipt.executions.pending=1;
+      }
+      return receipt;
+    },
+    async interrupt({input,emit,r,state,identity,rid}){
+      const register=(action,parameters,action_request_id)=>
+        input.register?.({...identity(),action,parameters,action_request_id});
+      const advance=rid();
+      await register('end-turn',{},advance);
+      r.turn=2;
+      const cp={ok:false,verified:false,pending:true,error:'modal_open',turn:2};
+      const common={session_id:r.id,instance_id:r.instance_id,game_pid:r.game_pid,turn_after:2,
+        dispatched:true,acknowledgement:false};
+      r.seq+=3;
+      await emit('end-turn',{...common,request_id:advance,turn_before:1,turn_advanced:true,
+        action_applied:true,requires_response:true,record_seq:r.seq,recovery_required:false,
+        effect:'applied',checkpoint:cp});
+      const city=(i,city,name)=>({dialog_id:'1-'+i,city_window:{city,name,modal:true},dialog:null,tax_window:null});
+      const advisor=i=>({dialog_id:'1-'+i,dialog:{via:'game',kind:'list',title:'private advisor',
+        options:[{index:0,text:'inspect'},{index:1,text:'decline'}]},
+        city_window:{city:null,name:null,modal:true},tax_window:null});
+      const screens=[city(2,11,'A'),advisor(3),...(multi?[city(4,17,'B'),advisor(5)]:[]),
+        {dialog_id:null,dialog:null,city_window:null,tax_window:null}];
+      for(let i=0;i<screens.length-1;i++){
+        const first=i===0, done=i===screens.length-2;
+        const before={...screens[i]},next={...screens[i+1]};
+        const name=before.dialog?'respond':'close-city', key=rid();
+        if(first && fault==='regress')next.dialog_id='1-2';
+        if(first && fault==='mixed')next.tax_window={max_rate:6};
+        if(first && fault==='lock')next.dialog=null;
+        if(first && fault==='options')next.dialog={...next.dialog,options:[]};
+        if(!first && fault==='changed')before.dialog={...before.dialog,title:'changed'};
+        await emit('dialog',{...identity(),...before,in_game:true,checkpoint_pending:fault!=='checkpoint',
+          window_actions:!first && fault==='permissions'?['respond','close-city']:[name]});
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:!first,pending_dialog:!first && fault!=='gate'});
+        const params={dialog_id:before.dialog_id,...(name==='respond'&&{option:done?1:0})};
+        await register(name,params,key);
+        const actual=windowBinding(name,{id:r.id,instance_id:r.instance_id,turn:2,
+          ...params,request_id:key,lease:'secret-lease-1'});
+        if(fault==='lease')actual.lease_sha256=digest('other');
+        await input.onTool(name,'started',actual);
+        r.seq+=done?3:2;
+        if(done)r.latest_save='T0002.SAV';
+        await input.onTool(name,'completed',{...common,...next,request_id:key,turn_before:2,turn_advanced:false,
+          ok:!first,raw_ok:!first,raw_error:first?'modal_open':null,...(first&&{error:'modal_open',pending_action:name}),
+          ...(name==='close-city'&&{window_resolved:!first}),effect:first?'unknown':'applied',
+          requires_response:!done,recovery_required:!done,action_applied:first?null:true,
+          record_seq:r.seq-(fault==='seq'?1:0),dispatched:fault!=='sent',
+          checkpoint:done?{ok:true,verified:true,...identity(),latest_save:r.latest_save}:cp});
+      }
+      await state();
+    }});
+  return {config,seen};
+}
+for(const mode of ['managed','generic']){
+  test(mode+' pins the pending arrival and accepts only the linked final checkpoint',async t=>{
+    for(const multi of [false,true]){
+      const {config,seen}=pendingArrival(t,mode,'',multi);
+      const done=await runTask(config);
+      assert.equal(done.status,'paused',done.reason);
+      assert.equal(done.turn,2);
+      assert.equal(seen.length,multi?4:2);
+      assert.ok(seen.every((x,i)=>x.original===seen[0].request_id && x.prev===digest(String(3+2*i))));
+      const raw=readFileSync(join(config.dir,'A','events.jsonl'),'utf8');
+      assert.doesNotMatch(raw,/private advisor|decline|secret-lease|dialog_id/);
+      const rows=raw.trim().split('\n').map(JSON.parse);
+      assert.equal(rows.filter(r=>r.saved_turn===2).length,1);
+      assert.equal(rows.filter(r=>r.name==='settle_checkpoint').length,0);
+    }
+  });
+}
+test('unknown window evidence cannot be guessed from a new id, unsent write or missing local archive',async t=>{
+  for(const issue of ['seq','lease','regress','mixed','lock','options','changed','permissions','checkpoint','gate','sent','archive','pending']){
+    const {config}=pendingArrival(t,'managed',issue);
+    const done=await runTask(config);
+    assert.equal(done.status,'recovery_required',issue);
+  }
+});

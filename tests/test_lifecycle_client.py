@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from unittest.mock import patch
 
 from test_execution_archive import pack, append, encode, example
+from test_session import recording_board
 import civ2lifecycle as client
 from civ2archive import inspect
 
@@ -39,6 +40,43 @@ def paused(*, city=False):
 
 
 class TestLifecycleClient(unittest.TestCase):
+    def test_window_chain_needs_the_exact_local_prefix_and_final_save(self):
+        f = pack()
+        append(f, 1, "intent", "advance", command="end-turn", args={})
+        append(f, 1, "result", "advance", command="end-turn", effect="applied", dispatched=True)
+        append(f, 2, "arrival", "advance", from_turn=1)
+        state = dict(status="active", instance_id="run", game_pid=42, turn=1, saved_turn=1)
+        base = dict(turn_before=2, turn_after=2, turn_advanced=False, dispatched=True, acknowledgement=False)
+        steps = [("close-city", "old", "42-2", "42-3"), ("respond", "visit", "42-3", "42-4"),
+                 ("close-city", "new", "42-4", "42-5"), ("respond", "final", "42-5", None)]
+        for command, key, old, new in steps:
+            first, final = key == "old", not new
+            proof = dict(request_id=key, original="old", final=final, target=old, dialog_id=new,
+                         turn=2, instance_id="run", game_pid=42, command=command,
+                         prev=json.loads(f["executions/head.json"])["hash"])
+            append(f, 2, "intent", key, command=command, args=dict(dialog_id=old),
+                   snapshot=dict(recording_board(2), game_pid=42, dialog_id=old))
+            append(f, 2, "result", key, command=command, **base, ok=not first, raw_ok=not first,
+                   dialog_id=new, requires_response=not final, dialog=dict(title="choose", text="", window=12, via="game", kind="list",
+                   options=[dict(index=0, text="OK")]) if new else None,
+                   city_window=None, tax_window=None, error="modal_open" if first else None,
+                   raw_error="modal_open" if first else None, effect="unknown" if first else "applied",
+                   window_resolved=False, action_applied=None if first else True)
+            if final:
+                append(f, 2, "resolution", "old", effect="unknown", observed_turn=2, evidence_request_id=key)
+                head = json.loads(f["executions/head.json"])
+                state.update(turn=2, saved_turn=2, saved_seq=head["seq"], saved_hash=head["hash"], latest_save="T0002.SAV")
+            rows = client.archive.record_check.ordered_rows(f, "sample", mode="generic")
+            def verify(proof, session):
+                return client._verify_window_step(rows, proof, len(rows), "generic", session)
+            verify(proof, state)
+            for change in [dict(prev="other"), dict(request_id="none"), dict(target="42-8"), dict(original="wrong")]:
+                with self.assertRaises(ValueError):
+                    verify(dict(proof, **change), state)
+            if final:
+                with self.assertRaises(ValueError):
+                    verify(proof, dict(state, saved_hash="other"))
+
     def test_archive_digest_matches_player_digest_even_when_slot_spaces_overlap(self):
         board = dict(player_view=1, game_pid=42, background=True, desktop_paused=False,
                      cities=[dict(id=36, index=0, name="北京")], units=[dict(id=7, index=0, home=0)],

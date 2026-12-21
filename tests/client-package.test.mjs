@@ -44,7 +44,7 @@ test('offline tarball installs with just the trusted client, both handbooks and 
       {cwd:repo,encoding:'utf8'}));
     assert.equal(pack.name, 'civ2agent-client');
     assert.deepEqual(pack.files.map(f=>f.path).filter(f=>!/^README[.]/.test(f)).sort(), [
-      'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs',
+      'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs','cli/window-follow.mjs',
       'cli/switch-receipts.mjs',
       'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py',
       'cli/reports.mjs','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py',

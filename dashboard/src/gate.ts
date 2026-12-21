@@ -230,10 +230,27 @@ export class Gate {
   }
 
   /** Receipt inspection must never expire, renew, or transfer a lease. */
-  receiptLive(epoch: string, requestId: string): boolean {
-    return !this.current && !this.sideWrites && !this.recoveryRequired &&
+  private latestOwned(epoch: string, requestId: string): boolean {
+    return !this.current && !this.sideWrites && !this.broken && !this.desktopPaused &&
       this.holder?.source === "mcp" && this.now() - this.holder.touched < this.idleMs &&
       this.lastWrite?.request_id === requestId && epoch === this.revision + "/" + this.writes;
+  }
+
+  receiptLive(epoch: string, requestId: string): boolean {
+    return !this.recoveryRequired && this.latestOwned(epoch, requestId);
+  }
+
+  /** Narrow exception for an answer, never a clearance to play or save. */
+  pendingWindowLive(epoch: string, latest: string, original: string, target: string): boolean {
+    const item = this.history.get(original);
+    return this.latestOwned(epoch, latest) && this.pending.size === 1 && !!item && this.pending.has(item) &&
+      this.pendingLease.get(item) === this.revision && item.source === "mcp" && item.phase === "returned" &&
+      (item.command === "close-city" || item.command === "rates") && item.status === "unknown" &&
+      item.effect === "unknown" && item.error === "modal_open" && item.raw_error === "modal_open" &&
+      item.raw_ok === false && item.dispatched === true && item.acknowledgement === false &&
+      item.requires_response === true && item.action_applied === null && !item.resolved &&
+      item.dialog_id === target && item.turn_advanced === false && item.turn === item.turn_before &&
+      item.turn === item.turn_after && this.durableReceipt(original);
   }
 
   durableReceipt(requestId: string): boolean {
@@ -389,6 +406,8 @@ export class Gate {
         Object.assign(item, updated);
       }
       const answered = ACTIONS.has(item.command) && interaction &&
+        result.dispatched === true && !result.acknowledgement &&
+        (result.effect === "applied" || result.effect === "partial" || result.effect === "unchanged") &&
         item.requires_response === true && (result.action_applied === true || result.window_resolved === true) &&
         result.requires_response === false;
       const exited = command === "recover_exited" && sameGame && result.unlocked === true;

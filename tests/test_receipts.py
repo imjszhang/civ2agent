@@ -179,6 +179,21 @@ class Receipts(unittest.TestCase):
         result = self.run_action("respond", {"option": 0}, [board()], writes=0)
         self.assertEqual(result["error"], "no_dialog")
 
+    def test_window_progress_does_not_prove_a_business_effect(self):
+        old = board(city_window=dict(WINDOW, name="A"), dialog_id="101-1")
+        locked = dict(PROMPT, city_window=dict(modal=True, city=None, name=None))
+        for new, effect, closed in [(PROMPT, "applied", True), (locked, "unknown", False)]:
+            r = self.run_action("close-city", {"dialog_id": "101-1"}, [old, MODAL, new])
+            self.assertEqual((r["effect"], r["window_resolved"], r["requires_response"]),
+                             (effect, closed, True))
+            self.assertEqual((r["dialog_id"], r["dialog"]), ("101-2", DIALOG))
+        pre = board(civ=CIV, tax_window={"max_rate": 6}, dialog_id="101-1")
+        for reply, tax, outcome in [(OK, 4, "applied"), (OK, 5, "unchanged"), (MODAL, 5, "unknown")]:
+            args = dict(tax=tax, science=10-tax, dialog_id="101-1")
+            r = self.run_action("rates", args, [pre, reply, dict(PROMPT, civ=CIV)])
+            self.assertEqual((r["effect"], r["window_resolved"], r["requires_response"]),
+                             (outcome, True, True))
+
     def test_rates_refused_cannot_be_mistaken_for_an_unknown_write(self):
         pre = board(civ=CIV, tax_window={"max_rate": 6}, dialog_id="101-8")
         args = dict(tax=7, science=3, dialog_id="101-8")

@@ -210,7 +210,8 @@ def effect(name, request, reply, before, after):
             return "applied" if old["government"] != new["government"] else no_change
         rates = (new["tax_rate"], new["science_rate"])
         if rates == (old["tax_rate"], old["science_rate"]):
-            if before.get("tax_window") and "tax_window" in after and after["tax_window"] is None and reply.get("ok"):
+            if (before.get("tax_window") and "tax_window" in after and after["tax_window"] is None
+                    and reply.get("ok") and rates == (request["tax"], request["science"])):
                 return "applied"  # closed the game's mandatory prompt with the current split
             return no_change
         return "applied" if rates == (request["tax"], request["science"]) else "partial"

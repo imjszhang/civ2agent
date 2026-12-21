@@ -9,6 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
+- A verified turn advance can now stay pending across a city or mandatory tax prompt that opens a different dialog. The gateway and Mac client verify each new target and the final automatic save. The original effect stays unknown, and the player cannot repeat the unresolved command.
+
 - Add an opt-in Windows desktop visit with local approval, a return button, Ctrl+Alt+F11 and an independent watchdog. During a visit the gateway, CLI and DLL pause game writes. Resuming requires a new lease and a live readback. The experimental feature is disabled by default until attended verification.
 
 - The launcher runs Civ2UIA and Civ2 on a separate Win32 desktop. The DLL rejects writes if isolation cannot be verified. Upgrade the launcher, DLL, CLI and dashboard together. The v6 pipe is separate from older versions. Attaching to a manually started game is no longer supported.

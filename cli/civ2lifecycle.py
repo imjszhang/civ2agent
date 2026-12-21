@@ -159,6 +159,63 @@ def _verify_refusal(rows, proof, seq, mode):
             "window refusal mismatch")
 
 
+def _verify_window_step(rows, proof, seq, mode, session):
+    """Reconcile an outstanding effect against the exact local v2 suffix.
+    The final save only closes the interaction, never the original effect."""
+    final, turn, pid = proof["final"], proof["turn"], proof["game_pid"]
+    root, key = proof["original"], proof["request_id"]
+    n = 3 if final else 2
+    require(type(final) is bool and type(pid) is int and type(turn) is int and len(rows) == seq and seq >= n + 1
+            and session["status"] == "active" and session["instance_id"] == proof["instance_id"]
+            and session["game_pid"] == pid and session["turn"] == session["saved_turn"] == turn - int(not final),
+            "invalid window position")
+    intent, result = rows[-n:][:2]
+    snap = intent["snapshot"]
+    require(intent["kind"] == "intent" and result["kind"] == "result" and intent["prev"] == proof["prev"]
+            and intent["source"] == result["source"] == "mcp" and intent["request_id"] == result["request_id"] == key
+            and intent["turn"] == result["turn"] == turn and intent["instance_id"] == proof["instance_id"]
+            and intent["command"] == result["command"] == proof["command"]
+            and intent["args"]["dialog_id"] == proof["target"] == snap["dialog_id"]
+            and snap["turn"] == turn and snap["game_pid"] == pid and snap["in_game"] is True
+            and (mode != "managed" or intent["action_digest"] == proof["action_digest"])
+            and result["turn_before"] == result["turn_after"] == turn and result["turn_advanced"] is False
+            and result["dispatched"] is True and result["acknowledgement"] is False
+            and result["dialog_id"] == proof["dialog_id"] and result["requires_response"] is (not final)
+            and not result.get("expired_dialog_id"), "window step mismatch")
+    first = root == key
+    pending = archive.record_check.unresolved(rows[:-n])
+    if first:
+        require(not final and not pending and result["command"] in ("close-city", "rates")
+                and result["ok"] is False and result["raw_ok"] is False and result["effect"] == "unknown"
+                and result["error"] == result["raw_error"] == "modal_open" and result["action_applied"] is None
+                and result["window_resolved"] is (result["command"] == "rates") and result["dialog"],
+                "missing unknown window effect")
+    else:
+        require(len(pending) == 1 and pending[0]["request_id"] == root and pending[0]["kind"] == "result"
+                and pending[0]["effect"] == "unknown" and pending[0]["command"] in ("close-city", "rates")
+                and pending[0]["instance_id"] == session["instance_id"] and pending[0]["turn"] == turn
+                and result["command"] in ("respond", "close-city")
+                and result["ok"] is True and result["action_applied"] is True
+                and result["effect"] in ("applied", "partial") and rows[-n-1]["kind"] == "result"
+                and rows[-n-1]["dialog_id"] == proof["target"], "disconnected window reply")
+    if final:
+        end = rows[-1]
+        require(end["kind"] == "resolution" and end["request_id"] == root and end["source"] == "mcp"
+                and end["instance_id"] == session["instance_id"] and end["turn"] == end["observed_turn"] == turn
+                and end["effect"] == "unknown" and end["evidence_request_id"] == key
+                and all(result[k] is None for k in ("dialog", "dialog_id", "city_window", "tax_window"))
+                and session["saved_seq"] == seq and session["saved_hash"] == end["hash"]
+                and session["latest_save"] == f"T{turn:04}.SAV" and not archive.record_check.unresolved(rows),
+                "unverified window resolution")
+    else:
+        old, new = proof["target"], result["dialog_id"]
+        require(all(isinstance(x, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", x) for x in (old, new))
+                and int(old.split("-")[1]) < int(new.split("-")[1]) <= 2**53 - 1
+                and (result.get("dialog") or (result.get("city_window") or {}).get("modal") is True)
+                and [r["request_id"] for r in archive.record_check.unresolved(rows)] == [root],
+                "window did not progress")
+
+
 def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
@@ -174,6 +231,11 @@ def sync(url, token, payload, root, host):
             require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
                     and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
             _verify_refusal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode)
+        if "window_step" in payload:
+            step = payload["window_step"]
+            require("refusal" not in payload and payload.get("phase") == ("checkpoint" if step["final"] else "record")
+                    and s["turn"] == turn, "invalid window phase")
+            _verify_window_step(archive.record_check.ordered_rows(files, gid, mode=mode), step, seq, mode, s)
         # A result with an unknown effect cannot authorize handoff.
         if payload.get("phase") not in ("start_game", "record", "checkpoint"):
             rows = archive.record_check.ordered_rows(files, gid, mode=mode)
@@ -197,6 +259,8 @@ def sync(url, token, payload, root, host):
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
         if "refusal" in payload:
             receipt["verified_refusal"] = payload["refusal"]["request_id"]
+        if "window_step" in payload:
+            receipt["verified_window"] = payload["window_step"]["request_id"]
         if receipt["pause"]:
             receipt["pause_state_sha256"] = _pause_digest(archive.pause_snapshot(files, receipt["pause"]["snapshot"]))
         if session["status"] == "paused":

@@ -1,3 +1,4 @@
+import { followWindow, windowSample, type Sample, type WindowFollow } from "../../cli/window-follow.mjs";
 /** A pending operation may be followed by several replies. The last reply can
  * advance the game and open an unrelated prompt before the first save. Only a
  * linked execution resolution closes the earlier uncertainty in this case. */
@@ -173,4 +174,69 @@ export function provesArrival(root: string, old: Receipt, current: Receipt, resu
     }
     return true;
   } catch { return false; }
+}
+
+/** Match a single window write against its exact v2 prefix, native request,
+ * public authorization and journal. The last answer also needs the actual
+ * resolution and the saved head. A read alone cannot discharge the debt. */
+export function followWindowHead(dir: string, gate: Gate, prefix: CliResult, request: string, command: string,
+    args: CliResult, native: CliResult, managed: boolean, result: CliResult, sample: Sample, previous?: WindowFollow) {
+  try {
+    const last = gate.writeStatus().last_write;
+    const {id, instance_id, turn, dialog_id} = args;
+    const pid = result.game_pid;
+    check(typeof pid === "number" && typeof turn === "number" && sample.id === dialog_id &&
+      result.session_id === id && result.instance_id === instance_id && result.request_id === request &&
+      last?.request_id === request && last.id === id && last.instance_id === instance_id &&
+      last.turn === turn && last.phase === "returned" && last.command === command && last.source === "mcp" &&
+      last.digest === fingerprint("mcp", command, native) && gate.durableReceipt(request));
+    const follow = followWindow(previous, sample, command, result, pid, turn, true);
+    check(follow !== undefined && (previous ? last.ok === true && last.status === "completed" :
+      last.ok === null && last.status === "unknown"));
+    const head = JSON.parse(text(path.join(dir, "executions", "head.json")));
+    const seq = prefix.seq;
+    check(typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 && hex.test(String(prefix.hash)) &&
+      head.seq === seq + (follow ? 2 : 3) && head.seq === result.record_seq);
+    const suffix = rows(dir, turn, seq);
+    check(suffix.length === head.seq-seq);
+    let hash = prefix.hash;
+    for (const [i, r] of suffix.entries()) {
+      check(r.v === 2 && r.id === id && r.instance_id === instance_id && r.source === "mcp" &&
+        r.seq === seq+i+1 && r.prev === hash && r.hash === digest(r));
+      hash = r.hash;
+    }
+    check(hash === head.hash);
+    const [intent,row,resolution] = suffix;
+    const before = intent.snapshot as CliResult;
+    check(intent.kind === "intent" && row.kind === "result" && intent.command === command &&
+      row.command === command && intent.request_id === request && row.request_id === request &&
+      before.turn === turn && before.game_pid === pid && before.in_game === true &&
+      windowSample(before,pid,true)?.signature === sample.signature);
+    const {edits,...params} = intent.args as CliResult;
+    if (edits !== undefined) params.edit = edits;
+    check(params.dialog_id === dialog_id && fingerprint("mcp",command,{id,instance_id,turn,...params}) === last.digest &&
+      (managed ? intent.action_digest === fingerprint("mcp",command,args) : !("action_digest" in intent)));
+    for (const key of ["effect","raw_ok","raw_error","turn_before","turn_after","turn_advanced","dispatched",
+        "acknowledgement","action_applied","requires_response","dialog_id"])
+      check(row[key] === result[key] && (last as CliResult)[key] === row[key]);
+    check(row.ok === result.ok && row.error === result.error && row.window_resolved === result.window_resolved &&
+      !row.expired_dialog_id && !row.unidentified_modal);
+    if (follow) {
+      check(windowSample(row,pid,true)?.signature === follow.target.signature &&
+        gate.pendingWindowLive(gate.epoch(),request,follow.request,follow.target.id));
+    } else {
+      check(previous && row.dialog === null && row.city_window === null && row.tax_window === null &&
+        resolution.kind === "resolution" && resolution.request_id === previous.request &&
+        resolution.evidence_request_id === request && resolution.observed_turn === turn && resolution.effect === "unknown" &&
+        gate.receiptLive(gate.epoch(),request) && gate.durableReceipt(previous.request) &&
+        gate.writeStatus(previous.request).requested_write?.resolved === true);
+      const s = JSON.parse(text(path.join(dir,"session.json")));
+      const cp = result.checkpoint as CliResult;
+      check(s.id === id && s.instance_id === instance_id && s.game_pid === pid && s.status === "active" &&
+        !s.progress_gap && s.turn === turn && s.saved_turn === turn && s.saved_seq === head.seq && s.saved_hash === hash &&
+        cp.id === id && cp.instance_id === instance_id && cp.latest_save === s.latest_save &&
+        s.latest_save === "T"+String(turn).padStart(4,"0")+".SAV");
+    }
+    return {follow,seq:head.seq,hash:head.hash};
+  } catch { return; }
 }

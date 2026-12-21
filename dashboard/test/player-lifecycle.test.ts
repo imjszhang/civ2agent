@@ -1112,3 +1112,142 @@ test("an unsent command and a failed operation are distinct from an unknown host
     assert.equal(proof.outcome,type==="unsent"?"failed":"unknown");
   }
 });
+
+// A pending arrival, a known city, then a different advisor above an anonymous
+// city lock. Exercise the gateway, durable journal, v2 rows and real registration.
+const advisor41 = (serial: number) => ({
+  dialog_id:"42-"+serial, tax_window:null, city_window:{city:null,name:null,modal:true},
+  dialog:{via:"game",kind:"list",window:100+serial,title:"顾问",text:"当前选择",
+    options:[{index:0,text:"观察",id:1},{index:1,text:"不观察",id:0}]},
+});
+const city41 = (serial: number, city = 15) => ({dialog:null, tax_window:null, dialog_id:"42-"+serial,
+  city_window:{city,name:city===15?"甲城":"乙城",modal:true}});
+
+async function followFixture(t:TestContext, mode:"managed"|"generic"="managed", fault="", rates=false) {
+  const a = await managed(t, modal(1), {record_mode:mode});
+  let seq = 142, hash = sha("advance");
+  const file = path.join(a.dir,"executions","T0004.jsonl");
+  let data = "";
+  async function step(command:string, request_id:string, before:CliResult, after:CliResult, option=1) {
+    const first = request_id === "uncertain";
+    const done = after.dialog_id === null;
+    const params:CliResult = {dialog_id:before.dialog_id, ...(command==="respond" && {option}),
+      ...(command==="rates" && {tax:5,science:5})};
+    const n = Number(String(before.dialog_id).split("-")[1]);
+    const view = await a.observe(n,before);
+    assert.equal(view.checkpoint_pending,true);
+    assert.deepEqual(view.window_actions,[command]);
+    if (mode==="managed") {
+      const reg = await a.register(n,request_id,{action:command,parameters:params});
+      assert.equal(reg.registered,true,JSON.stringify(reg));
+    }
+    return a.mutate(a.p,command,a.lease,{...params,request_id,turn:4},async()=>{
+      const result:CliResult = {ok:!first, effect:first?"unknown":"applied", dispatched:true,
+        acknowledgement:false, raw_ok:!first, raw_error:first?"modal_open":null, action_applied:first?null:true,
+        requires_response:!done, turn_before:4,turn_after:4,turn_advanced:false,...after,
+        ...(command!=="respond" && {window_resolved:!first || rates}), ...(first && {error:"modal_open"})};
+      const intent:CliResult = {kind:"intent",args:params,command,request_id,snapshot:menu(n,before),
+        ...(mode==="managed" && {action_digest:fingerprint("mcp",command,{id,instance_id,turn:4,...params})})};
+      const row:CliResult = {kind:"result",command,request_id,...result};
+      const list:CliResult[] = [intent,row];
+      if (done) list.push({kind:"resolution",request_id:"uncertain",effect:"unknown",observed_turn:4,
+        evidence_request_id:fault==="link"?"other":request_id});
+      if (fault==="digest") intent.action_digest = sha("other");
+      if (fault==="argument") intent.args = {dialog_id:"42-1"};
+      if (fault==="before") intent.snapshot = menu(2,city41(2,7));
+      if (fault==="instance") row.instance_id = "9".repeat(32);
+      if (fault==="payload") row.dialog = advisor41(9).dialog;
+      if (fault==="not-sent") row.dispatched = false;
+      if (fault==="prefix") hash=sha("other");
+      for (const r of list) {
+        const item = {v:2, id, instance_id, turn:4, at:"now", seq:++seq, prev:hash, source:"mcp", ...r};
+        hash=sha(JSON.stringify(item,(_,v)=>v && typeof v==="object" && !Array.isArray(v)
+          ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v));
+        data+=JSON.stringify({...item,hash})+"\n";
+      }
+      writeFileSync(file,data);
+      write(a.head,{seq,hash:fault==="head"?sha("other"):hash});
+      const checkpoint=done ? {ok:true,verified:true,id,instance_id,turn:4,latest_save:"T0004.SAV"} :
+        modal(3).checkpoint;
+      if (done) write(a.session,{...a.active,turn:4,saved_turn:4,saved_seq:seq,
+        saved_hash:fault==="save"?sha("other"):hash,latest_save:"T0004.SAV"});
+      if (fault==="journal") write(path.join(path.dirname(a.file),".operations",sha("advance")+".json"),{});
+      return {...result,game_pid:42,record_seq:seq,checkpoint,pending_action:first?command:null};
+    });
+  }
+  const next = advisor41(3);
+  const reply = await step(rates?"rates":"close-city","uncertain",
+    rates ? {...taxView,dialog_id:"42-2"} : city41(2),next);
+  return {...a,step,next,reply};
+}
+
+for (const mode of ["managed","generic"] as const) {
+  test(mode+" retains one unknown, follows only the new prompt and clears once",async t=>{
+    const a=await followFixture(t,mode);
+    assert.equal(a.reply.record_error,undefined);
+    assert.equal(a.reply.effect,"unknown");
+    assert.equal(a.reply.recovery_required,true);
+    assert.equal(a.gate.receiptLive(a.gate.epoch(),"uncertain"),false);
+    assert.equal(JSON.stringify(a.reply).includes('"window"'),false);
+    const view=await a.observe(3,a.next);
+    assert.deepEqual(view.window_actions,["respond"]);
+    assert.equal(view.checkpoint_pending,true);
+    const done=await a.step("respond","skip",a.next,clear);
+    assert.equal(done.ok,true,JSON.stringify(done));
+    const old=a.gate.writeStatus("uncertain").requested_write!;
+    assert.equal(old.effect,"unknown");
+    assert.equal(old.resolved,true);
+    assert.equal(a.control("status").status,"active");
+    assert.equal((await a.observe(4,clear)).checkpoint_pending,false);
+    assert.equal((await a.mutate(a.p,"settle_checkpoint",a.lease,{request_id:"double",turn:4},
+      async()=>assert.fail("double save"))).dispatched,false);
+  });
+  test(mode+" chains an explicit advisor choice, a different city, and the next dialog",async t=>{
+    const a=await followFixture(t,mode);
+    const second=city41(4,7);
+    await a.step("respond","inspect",a.next,second,0);
+    assert.deepEqual((await a.observe(4,second)).window_actions,["close-city"]);
+    await a.step("close-city","second",second,advisor41(5));
+    assert.equal(a.gate.writeStatus("uncertain").requested_write?.resolved,false);
+    assert.deepEqual((await a.observe(5,advisor41(5))).window_actions,["respond"]);
+    assert.equal((await a.step("respond","answer",advisor41(5),clear)).ok,true);
+    assert.equal(a.gate.writeStatus("uncertain").requested_write?.resolved,true);
+  });
+}
+test("rates closing its target is not proof of the requested split", async t=>{
+  const a=await followFixture(t,"managed","",true);
+  assert.equal(a.reply.effect,"unknown");
+  assert.deepEqual((await a.observe(3,a.next)).window_actions,["respond"]);
+  assert.equal((await a.step("respond","answer",a.next,clear)).ok,true);
+});
+test("unknown follow requires matching pre-write and post-write evidence", async t=>{
+  for(const fault of ["digest","argument","before","instance","payload","not-sent","prefix","head","journal","link","save"]){
+    const a=await followFixture(t,"managed",fault);
+    const result=["link","save"].includes(fault)?await a.step("respond","answer",a.next,clear):a.reply;
+    assert.equal(result.record_error,"unverified_window",fault);
+    assert.notEqual((await a.register(3)).registered,true);
+  }
+});
+test("unknown follow cannot change a target, repeat a close, settle early, or outlive authorization",async t=>{
+  const a=await followFixture(t);
+  for(const change of [clear,city41(3),{dialog:null},advisor41(2),advisor41(4),{dialog:{...a.next.dialog,text:"变了"}},
+      {dialog:{...a.next.dialog,window:999}},{dialog:{}},{tax_window:{max_rate:8}}]){
+    assert.deepEqual((await a.observe(3,{...a.next,...change})).window_actions,[]);
+    assert.notEqual((await a.register(3)).registered,true);
+  }
+  const b=await followFixture(t);
+  await b.observe(3,b.next);
+  b.setMenu(raw(menu(3,{...b.next,dialog:{...b.next.dialog,window:888}})));
+  assert.notEqual((await b.register(3)).registered,true);
+  assert.notEqual((await b.register(2,"again",{action:"close-city",parameters:{dialog_id:"42-2"}})).registered,true);
+  assert.equal((await b.mutate(b.p,"settle_checkpoint",b.lease,{request_id:"early",turn:4},
+    async()=>assert.fail("early save"))).dispatched,false);
+  b.control("stop",{generation:b.g.generation});
+  assert.deepEqual((await b.observe(3,b.next)).window_actions,[]);
+  const c=await followFixture(t);
+  const repeated=await c.step("respond","same",c.next,city41(4),0);
+  assert.equal(repeated.record_error,"unverified_window");
+  const d=await followFixture(t);
+  d.advance(60001);
+  assert.deepEqual((await d.observe(3,d.next)).window_actions,[]);
+});

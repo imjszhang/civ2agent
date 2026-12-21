@@ -183,8 +183,14 @@ def _evidence(log, source, turn, rid, result):
         log.add("arrival", source, after, rid, from_turn=turn)
     # Advancing or answering a prompt permits continuation. It need not
     # establish the original action's effect.
-    if result.get("window_resolved") or result.get("turn_advanced") or (
-            result.get("action_applied") and result.get("requires_response") is False):
+    # Closing the target and reaching a clear board are independent. Keep
+    # the original unknown pending across intermediate windows, as Gate does.
+    answered = (result["command"] in ("respond", "close-city", "rates")
+                and result.get("dispatched") is True and not result.get("acknowledgement")
+                and result.get("effect") in ("applied", "partial", "unchanged")
+                and result.get("requires_response") is False
+                and (result.get("action_applied") is True or result.get("window_resolved") is True))
+    if result.get("turn_advanced") is True or answered:
         done = {r["request_id"] for r in log.rows if r["kind"] == "resolution"}
         for r in log.rows:
             if (r["kind"] == "result" and r.get("effect") == "unknown" and r["request_id"] not in done

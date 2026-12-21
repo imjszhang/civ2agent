@@ -6,14 +6,15 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, w
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { checkpointDialog, clearMenu, dialogTarget, retiredWindow, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
-import { windowRefusalHead } from "./arrival-proof.js";
+import { windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { followWindowHead, windowRefusalHead } from "./arrival-proof.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
 import { inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
 import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
-type WindowGuard = { target: WindowTarget; prefix: CliResult; native: CliResult; revision: number };
+type WindowGuard = { sample?: Sample; target: WindowTarget; prefix: CliResult; native: CliResult; revision: number };
 type Registration = {
   generation: number; request_id: string; action_digest: string; lease_revision: number;
   consumed: boolean;
@@ -37,7 +38,7 @@ type Grant = {
   claimedVia?: () => boolean;
   lastSwitch?: { request: SwitchRequest; epoch: string };
   checkpoint?: CheckpointDialog & { via?: () => boolean; hash: string };
-  observation?: { epoch: string; turn: number; target?: WindowTarget; clear: boolean; via?: () => boolean };
+  observation?: { epoch: string; turn: number; sample?: Sample; target?: WindowTarget; clear: boolean; via?: () => boolean };
   cursor?: { instance: string; latestWindow: number };
   unchanged?: Set<string>;
 };
@@ -280,7 +281,9 @@ export class PlayerLifecycle {
 
   private checkpointLive(g: Grant, p: NonNullable<Grant["checkpoint"]>) {
     return !this.broken && !g.stopping && this.now() < g.expires && g.scope.ownsLease() &&
-      g.claimedVia === p.via && (!p.via || p.via()) && this.deps.gate.receiptLive(p.epoch, p.request);
+      g.claimedVia === p.via && (!p.via || p.via()) && (p.follow
+        ? !g.rotating && !g.protect && this.deps.gate.pendingWindowLive(p.epoch, p.request, p.follow.request, p.follow.target.id)
+        : this.deps.gate.receiptLive(p.epoch, p.request));
   }
 
   private observationLive(g: Grant) {
@@ -295,6 +298,13 @@ export class PlayerLifecycle {
    * same window generation. Never pass a raw slot to the player. */
   private observedAction(g: Grant, name: string, args: CliResult) {
     const target = g.observation?.target;
+    const follow = g.checkpoint?.follow;
+    if (follow && (g.observation?.sample?.signature !== follow.target.signature ||
+        target?.id !== follow.target.id || name !== follow.target.action)) return false;
+    // Neither a new request ID nor a freshly observed copy of the old
+    // window authorizes repeating an unresolved close or rate change.
+    if (!follow && this.deps.gate.writeStatus().unresolved.some(w =>
+        w.command === "close-city" || w.command === "rates")) return false;
     // The unlocked city is ordinary play, never a shutdown/recovery exception.
     if (target?.modal === false && (g.stopping || g.protect || g.scope.verificationRequired() ||
         this.deps.gate.writeStatus().recovery_required || !g.scope.matchesCity(target.city, target.name))) return false;
@@ -495,6 +505,9 @@ export class PlayerLifecycle {
         return denied("recovery_required");
       const cursor = g.checkpoint ?? g.cursor!;
       const target = dialogTarget(menu, match, cursor, gate);
+      if (g.checkpoint?.follow &&
+          windowSample(menu, match.game_pid, true)?.signature !== g.checkpoint.follow.target.signature)
+        return denied("recovery_required");
       if (target?.id !== observed.id) {
         // A malformed, older, ambiguous or unowned sample cannot retire an
         // intent. In particular, an unresolved write cannot be replanned.
@@ -551,6 +564,8 @@ export class PlayerLifecycle {
     if (this.broken || this.current !== g || this.now() >= g.expires) return denied("forbidden");
     if (!writes.has(name) || name === "close_game") return;
     if (g.protect) return denied("protected");
+    if (g.checkpoint?.follow && (g.stopping || g.rotating || name !== g.checkpoint.follow.target.action ||
+        args.dialog_id !== g.checkpoint.follow.target.id)) return denied("recovery_required");
     if (g.stopping && g.observation?.target?.modal === false) return denied("segment_stopped");
     if ((name === "respond" || name === "close-city") && args.dialog_id) return;
     if (g.stopping) return denied("segment_stopped");
@@ -587,6 +602,8 @@ export class PlayerLifecycle {
       if (name === "release") return await authorize(run);
       let intent: SwitchRequest | undefined;
       let guard: WindowGuard | undefined;
+      let sample: Sample | undefined;
+      let nativeResult: CliResult | undefined;
       const result = await authorize(async input => {
         // Re-check after async identity checks, immediately before reserving the write.
         const refused = this.blocked(g, name, args);
@@ -613,7 +630,7 @@ export class PlayerLifecycle {
           }
           if (actions.has(name) && args.dialog_id && g.observation?.target && task.memory.match) {
             const dir = path.join(this.deps.gamesDir, task.memory.match.id);
-            guard = { target: g.observation.target, prefix: read(path.join(dir, "executions", "head.json")),
+            guard = { target: g.observation.target, sample: g.observation.sample, prefix: read(path.join(dir, "executions", "head.json")),
               native: input, revision: this.deps.gate.view().revision };
           }
           if (task.record_mode === "managed" && actions.has(name)) {
@@ -641,7 +658,11 @@ export class PlayerLifecycle {
             this.persist();
           }
         }
-        return run(input);
+        const response = await run(input);
+        if (guard) nativeResult = response;
+        if (name === "dialog" && task.memory.match)
+          sample = windowSample(response, task.memory.match.game_pid, true);
+        return response;
       });
       if (name === "claim" && result.ok) {
         // Renewing the same lease from another transport must not transfer
@@ -665,7 +686,7 @@ export class PlayerLifecycle {
           const cursor = checkpoint ?? (this.deps.gate.writeStatus().recovery_required ? {latestWindow: 0} : g.cursor);
           const target = dialogTarget(result, match, cursor);
           if (checkpoint && this.checkpointLive(g, checkpoint)) checkpoint.observed = target;
-          g.observation = { epoch: this.deps.gate.epoch(), turn: match.turn, target, clear, via: transportLive };
+          g.observation = { epoch: this.deps.gate.epoch(), turn: match.turn, target, sample, clear, via: transportLive };
           result.window_actions = this.windowActions(g);
         }
       }
@@ -701,7 +722,29 @@ export class PlayerLifecycle {
         }
         if (task.pending) {
           delete g.observation;
-          if (actions.has(name) && result.expired_dialog_id !== undefined) {
+          if (checkpoint && actions.has(name) && (checkpoint.follow ||
+              ((name === "close-city" || name === "rates") && result.effect === "unknown"))) {
+            // An unresolved effect may leave a different, verifiable prompt.
+            // Only retain the existing arrival, never manufacture a new one.
+            const { gate, gamesDir } = this.deps;
+            const [revision, count] = checkpoint.epoch.split("/").map(Number);
+            const request = task.pending.request_id;
+            const proof = match && guard?.sample && checkpoint.observed?.id === guard.target.id &&
+              guard.prefix.seq === checkpoint.sequence && guard.prefix.hash === checkpoint.hash &&
+              checkpoint.via === transportLive && (!transportLive || transportLive()) && g.claimedVia === transportLive &&
+              !g.protect && !g.stopping && !g.rotating && this.current === g && this.now() < g.expires && scope.ownsLease() &&
+              guard.revision === revision && gate.epoch() === revision+"/"+(count+1) &&
+              memory.requests.includes(request) && gate.durableReceipt(checkpoint.request) &&
+              gate.durableReceipt(checkpoint.arrival) && result.game_pid === match.game_pid &&
+              nativeResult && result.request_id === nativeResult.request_id && result.ok === nativeResult.ok &&
+              followWindowHead(path.join(gamesDir, match.id), gate, guard.prefix, request, name, args, guard.native,
+                task.record_mode === "managed", nativeResult, guard.sample, checkpoint.follow);
+            if (!proof || !match)
+              return { ...result, ok:false, record_error:"unverified_window", recovery_required:true };
+            g.checkpoint = proof.follow ? { arrival:checkpoint.arrival, request, epoch:gate.epoch(),
+              turn:match.turn, sequence:proof.seq, latestWindow:proof.follow.target.serial, via:transportLive,
+              hash:proof.hash, follow:proof.follow } : undefined;
+          } else if (actions.has(name) && result.expired_dialog_id !== undefined) {
             if (!guard || !this.retireWindow(g, guard, memory, task.pending.request_id, name, args, result, transportLive))
               return { ok: false, error: "recovery_required", record_error: "unverified_window",
                 request_id: task.pending.request_id, recovery_required: true };

@@ -31,6 +31,8 @@ def exit_code(response):
 
 def summarize(name, response):
     """What log.jsonl keeps of a response: state only in outline."""
+    if response.get("expired_dialog_id"):
+        return dict(response, refusal_stage="native" if "target_guard" in response else "cli")
     if name == "state" and response.get("ok") and response.get("in_game"):
         civ = response.get("civ") or {}
         return {"ok": True, "turn": response.get("turn"), "year": response.get("year"), "gold": civ.get("gold"),
@@ -141,7 +143,10 @@ def exchange(payload, connect_s):
         return fail("cli_fault", "游戏返回的不是 JSON")
     if not isinstance(response, dict):
         return fail("cli_fault", "游戏响应格式异常")
-    response.pop("id", None)
+    # The final target check must be correlated to this exact pipe call.
+    # receipts.send verifies its echo before trusting any of the proof.
+    if "target_guard" not in response:
+        response.pop("id", None)
     if not player_read(payload.get("op"), response):
         return fail("protocol_mismatch", "无法确认玩家视角，请配套更新 DLL")
     return response

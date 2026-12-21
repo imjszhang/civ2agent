@@ -464,7 +464,8 @@ def run(command, args, connect_s):
         else:
             def dispatch():
                 if command.answers_dialog:
-                    return choose(req, connect_s=connect_s)
+                    bound = {"expected_pid", "expected_turn", "dialog_id"} <= req.keys()
+                    return choose(req, connect_s=connect_s, window_action=bound)
                 return receipts.execute(command.name, req, connect_s, transact)
 
             response = (turn_records.act(command.name, req, dispatch, transact)
@@ -484,7 +485,7 @@ def run(command, args, connect_s):
     out = getattr(args, "out", None)
     if out:
         with open(out, "w", encoding="utf-8") as handle:
-            json.dump(response, handle, ensure_ascii=False, indent=2)
+            json.dump(public_response(response), handle, ensure_ascii=False, indent=2)
     return req, response
 
 
@@ -523,13 +524,20 @@ def replay(path, record, connect_s):
     return code
 
 
+def public_response(response):
+    """The pipe proof is diagnostic. Only log.jsonl retains it."""
+    return {k: v for k, v in response.items() if k != "target_guard"} if "target_guard" in response else response
+
+
 def emit(response, record=None, req=None, name=None):
+    logged = response
+    response = public_response(response)
     print(json.dumps(response, ensure_ascii=False))
     if record:
         with open(record, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"request": req, "response": response}, ensure_ascii=False) + "\n")
     if name:
-        log_session(name, req, response)
+        log_session(name, req, logged)
     return exit_code(response)
 
 

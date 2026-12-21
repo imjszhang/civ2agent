@@ -162,7 +162,8 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     return;
   }
   if (job->op == "act" || job->op == "end_turn") {
-    const auto guard = CheckGameTarget(job->expected_turn, job->dialog_id);
+    const auto guard = CheckGameTarget(job->expected_turn, job->dialog_id, job->id, job->expected_pid,
+                                       job->op == "act" && !job->act.windows ? job->act.name : "");
     if (!guard.empty()) {
       FinishJob(job, WithId(job->id, guard));
       return;

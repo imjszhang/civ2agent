@@ -1,6 +1,7 @@
 """Describe what a single command actually did. Never resend a write to collect evidence."""
 
 import re
+import secrets
 
 from civ2lib.pipe import fail
 
@@ -11,14 +12,40 @@ REFUSALS = frozenset(("illegal", "not_your_turn", "usage", "busy", "wrong_game",
                       "unsupported_limits", "not_in_game", "window_covered"))
 
 
-def send(transact, request, connect_s):
+def _bound_refusal(value, request, nonce):
+    proof = value["target_guard"]
+    return (nonce is not None and set(value) == {"ok", "error", "reason", "dispatched", "id", "target_guard"}
+            and type(value["id"]) is int and value["id"] == nonce
+            and value["ok"] is False and value["error"] == "stale_dialog"
+            and value["dispatched"] is False and isinstance(value["reason"], str)
+            and isinstance(proof, dict) and type(proof.get("v")) is int
+            and type(proof.get("game_pid")) is int and type(proof.get("turn")) is int
+            and proof == dict(v=1, stage="before_action", name=request["name"],
+                              game_pid=request.get("expected_pid"), turn=request.get("expected_turn"),
+                              target_id=request["dialog_id"], dialog_id=proof.get("dialog_id")))
+
+
+def send(transact, request, connect_s, *, window_action=False):
     try:
-        value = transact(request, connect_s=connect_s)
+        nonce = None
+        if (window_action and request.get("op") == "act" and request.get("dialog_id") and not request.get("windows")
+                and request.get("name") in ("respond", "close_city", "rates", "produce")):
+            nonce = 1 + secrets.randbelow(2147483647)
+        wire = dict(request, id=nonce) if nonce else request
+        value = transact(wire, connect_s=connect_s)
         if isinstance(value, dict) and type(value.get("ok")) is bool:
-            # Only the local guard, never a reply to an already sent write,
-            # may attest that the target expired before dispatch.
-            if "expired_dialog_id" in value:
+            # Only the CLI may normalize a refusal into a recoverable outcome.
+            if {"expired_dialog_id", "replaced_dialog_id", "refusal_stage"}.intersection(value):
                 return fail("cli_fault", "游戏回执包含保留字段，须复核执行结果")
+            if "target_guard" in value:
+                if not _bound_refusal(value, request, nonce):
+                    return fail("cli_fault", "游戏线程拒绝凭据不匹配，须复核执行结果")
+                value.pop("id")
+            elif value.get("error") == "stale_dialog":
+                # A later refusal cannot establish dispatch or close an earlier
+                # pending action. Ignore turn/receipt fields in this reply.
+                return fail("stale_dialog", "窗口已变化，操作结果未核实",
+                            dispatched=True if value.get("dispatched") is True else None)
             return value
     except OSError:
         return fail("not_connected", "与游戏的连接中断")
@@ -42,9 +69,11 @@ def expired_window(request, screen):
     old, new = request.get("dialog_id"), screen.get("dialog_id")
     if not (type(pid) is int and pid > 0 and type(turn) is int and turn > 0 and
             screen.get("ok") is True and screen.get("in_game") is True and
-            screen.get("game_pid") == pid and screen.get("turn") == turn and
+            type(screen.get("game_pid")) is int and screen["game_pid"] == pid and
+            type(screen.get("turn")) is int and screen["turn"] == turn and
             not screen.get("desktop_paused") and not screen.get("unidentified_modal") and
             isinstance(old, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", old) and
+            int(old.split("-")[1]) <= 2**53 - 1 and
             {"dialog_id", "dialog", "city_window", "tax_window"} <= screen.keys()):
         return False
     windows = [screen[k] for k in ("dialog", "city_window", "tax_window")]
@@ -53,6 +82,20 @@ def expired_window(request, screen):
     return (isinstance(new, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", new) is not None
             and int(old.split("-")[1]) < int(new.split("-")[1]) <= 2**53 - 1
             and any(isinstance(w, dict) and w for w in windows))
+
+
+def recheck_target(name, request, before, reply, transact, connect_s):
+    """The action handler never ran. Confirm the same replacement on a fresh read."""
+    proof = reply["target_guard"]
+    if (proof["name"] == name.replace("-", "_") and before.get("dialog_id") == proof["target_id"]
+            and before.get("turn") == proof["turn"] and before.get("game_pid") == proof["game_pid"]
+            and not before.get("desktop_paused") and not before.get("unidentified_modal")):
+        after = observe(transact, connect_s)
+        if (after.get("background") is True and after.get("desktop_paused") is False
+                and after.get("dialog_id") == proof["dialog_id"] and expired_window(request, after)):
+            return blocked(name, dict(reply, expired_dialog_id=proof["target_id"]), after)
+    # An unstable or unreadable screen cannot retire a registered window.
+    return blocked(name, reply)
 
 
 def guard(request, screen):
@@ -238,14 +281,18 @@ def execute(name, request, connect_s, transact):
             (city.get("modal") and name not in ("close-city", "produce"))):
         return blocked(name, fail("modal_open", "当前有窗口等待处理，未执行操作"), before)
 
-    reply = send(transact, request, connect_s)
+    reply = send(transact, request, connect_s, window_action=True)
+    if "target_guard" in reply:
+        return recheck_target(name, request, before, reply, transact, connect_s)
+    if reply.get("error") in ("cli_fault", "stale_dialog"):
+        return receipt(name, reply, before, {}, "unknown", reply.get("dispatched"))
     ack = reply.get("acknowledgement") is True and name == "end-turn"
     # Some refusals occur after opening production or manipulating sliders.
     late_refusal = reply.get("error") == "illegal" and ("tax_rate" in reply or "options" in reply)
     if refused(reply) and not ack and not late_refusal:
         if reply.get("error") == "modal_open":
             return receipt(name, reply, before, reply, "blocked", False)
-        return blocked(name, reply, {} if reply.get("error") in ("wrong_game", "stale_dialog") else before)
+        return blocked(name, reply, {} if reply.get("error") == "wrong_game" else before)
     sample = observe(transact, 0.3)
     after = sample if sample["ok"] and same_process(before, sample) else {}
     try:

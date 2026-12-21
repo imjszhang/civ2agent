@@ -436,6 +436,7 @@ async function managed(t: TestContext, arrival: CliResult = modal(1),
         turn_advanced: expected !== outcome.turn_after, record_seq: seq, ...outcome };
     });
     assert.ok(r.dispatched, JSON.stringify(r));
+    return r;
   }
   const observe = (n: number, changes: CliResult = {}) => {
     const read = raw(menu(n, changes));
@@ -456,6 +457,20 @@ const cityBoard = {...board, turn:4, cities:[{id:23, index:7, name:"上海"}, {i
 const unlocked = {dialog:null, city_window:openCity};
 
 for (const record_mode of ["managed", "generic"] as const) {
+  test(record_mode + " replacement receipts link the old and new target without exposing handles", async t => {
+    const a = await managed(t,modal(1),{record_mode});
+    const dialog = {title:"report",kind:"controls",text:"same",via:"game",
+      options:[{index:0,text:"A"},{index:1,text:"B"}]};
+    await a.observe(1,{dialog:{...dialog,window:31},city_window:null});
+    const reply = await a.page(1,{...modal(2),changed:true,raw_ok:true,raw_error:null,
+      replaced_dialog_id:"42-1",dialog:{...dialog,window:32},city_window:null,tax_window:null});
+    assert.equal(reply.replaced_dialog_id,"42-1");
+    assert.equal(reply.dialog_id,"42-2");
+    assert.deepEqual(reply.dialog,dialog);
+    assert.deepEqual((await a.observe(2,{dialog:{...dialog,window:32},city_window:null})).window_actions,["respond"]);
+    await a.page(2,{...answered(4),...clear});
+  });
+
   test(record_mode + " production confirmation can leave an unlocked city to be closed once", async t => {
     const a = await managed(t, answered(4), {record_mode});
     const state = await a.p.call("state", {}, raw(cityBoard));

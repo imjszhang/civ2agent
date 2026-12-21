@@ -300,7 +300,8 @@ class Sessions(unittest.TestCase):
         (self.session / "session.json").write_text(json.dumps(record), encoding="utf-8")
         answered = []
 
-        def answer(req, connect_s=10.0):
+        def answer(req, connect_s=10.0, *, window_action):
+            self.assertFalse(window_action)
             answered.append(req)
             return {"ok": True}
 

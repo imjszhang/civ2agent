@@ -38,6 +38,29 @@ def dialog_key(dialog):
             dialog.get("selected"), dialog.get("scene"), dialog.get("palace"))
 
 
+def _same_panel(old, new):
+    """Compare the game controls independently of their volatile window identifiers."""
+    def content(panel):
+        return {k: v for k, v in panel.items() if k not in ("window", "dialog_id")}
+    return (old.get("via") == "game" and old.get("kind") in ("controls", "list") and
+            new is not None and content(old) == content(new))
+
+
+def _replacement(request, shown, after, response):
+    """One completed choice on an old target, followed by a different native popup."""
+    old, new = shown.get("window"), after["dialog"].get("window")
+    if not (type(old) is int and old > 0 and type(new) is int and new > 0 and old != new
+            and request.get("dialog_id") == shown["dialog_id"] and receipts.expired_window(request, after)
+            and response.get("via") == "game" and type(response.get("index")) is int
+            and not response.get("error") and not response.get("selected") and "checked" not in response):
+        return False
+    index, text = response["index"], response.get("text")
+    return (("option" in request) != ("text" in request)
+            and request.get("option", index) == index and request.get("text", text) == text
+            and any(o.get("index") == index and o.get("text") == text and not o.get("disabled")
+                    for o in shown.get("options", [])))
+
+
 def target(dialog, **fields):
     request = {"op": "act", "name": "respond", **fields}
     if dialog and dialog.get("dialog_id"):
@@ -87,13 +110,17 @@ def answer_effect(response, shown, dialog, changed):
     return "applied" if changed else "unchanged"
 
 
-def choose(request, connect_s=10.0, settle_s=2.0):
+def choose(request, connect_s=10.0, settle_s=2.0, *, window_action=False):
     """Answer one observed dialog. Only a successful re-read proves a change."""
     before = read_menu(connect_s)
     if not before["ok"]:
         return receipts.blocked("respond", before)
     refused = receipts.guard(request, before)
     if refused:
+        # A failed confirmation inside save/load/quit does not describe
+        # the effect of that enclosing operation.
+        if not window_action and refused.get("error") == "stale_dialog":
+            return fail("stale_dialog", "确认窗口已变化，须核实操作结果")
         return receipts.blocked("respond", refused, before)
     shown = displayed(before)
     if not shown:
@@ -102,12 +129,16 @@ def choose(request, connect_s=10.0, settle_s=2.0):
         return receipts.blocked("respond", fail("unsupported", "未识别可后台操作的控件，未执行操作"), before)
     if shown.get("via") == "windows":
         request["windows"] = True
-    response = receipts.send(transact, request, connect_s)
+    response = receipts.send(transact, request, connect_s, window_action=window_action)
+    if "target_guard" in response:
+        return receipts.recheck_target("respond", request, before, response, transact, connect_s)
     if "click" in response or ("via" in response and response["via"] not in ("game", "windows")):
         return receipts.receipt("respond", fail("protocol_mismatch", "旧版点击请求已拒绝，请核实当前窗口"),
                                 before, {}, "unknown", response.get("dispatched"), changed=None)
+    if response.get("error") == "stale_dialog":
+        return receipts.receipt("respond", response, before, {}, "unknown", response.get("dispatched"), changed=None)
     if receipts.refused(response):
-        stale = response.get("error") in ("stale_dialog", "wrong_game", "no_dialog")
+        stale = response.get("error") in ("wrong_game", "no_dialog")
         return receipts.blocked("respond", response, None if stale else before)
     if not response["ok"]:
         return receipts.receipt("respond", response, before, {}, "unknown", response.get("dispatched"),
@@ -130,6 +161,11 @@ def choose(request, connect_s=10.0, settle_s=2.0):
                                     observation_error=after.get("error", "wrong_game"))
         dialog = displayed(after)
         changed = dialog_key(dialog) != key
+        replaced = False
+        if (changed and before.get("in_game") is True and type(before.get("turn")) is int
+                and before["turn"] > 0 and before["turn"] == after.get("turn") and _same_panel(shown, dialog)):
+            # A redraw can change the generation without completing the interaction.
+            replaced = changed = _replacement(request, shown, after, response)
         if not dialog and not closing and settle_s > 0:
             # A new prompt may open just after the previous one disappears.
             closing = True
@@ -139,6 +175,8 @@ def choose(request, connect_s=10.0, settle_s=2.0):
             break
         time.sleep(0.2)
     outcome = answer_effect(response, shown, dialog, changed)
+    if window_action and replaced and outcome == "applied":
+        response = dict(response, replaced_dialog_id=shown["dialog_id"])
     return receipts.receipt("respond", response, before, after, outcome, True, changed=changed, dialog=dialog)
 
 

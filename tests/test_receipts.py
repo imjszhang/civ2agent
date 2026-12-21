@@ -46,6 +46,18 @@ CASES = (
 )
 
 
+def check_writes(case, sent, request, count, *, window_action=True):
+    case.assertEqual(len(sent), count)
+    for wire in sent:
+        expected = dict(request)
+        if window_action and request.get("dialog_id") and not request.get("windows"):
+            case.assertIs(type(wire["id"]), int)
+            case.assertTrue(0 < wire["id"] <= 2147483647)
+            case.assertNotIn("id", request)
+            expected.update(id=wire["id"])
+        case.assertEqual(wire, expected)
+
+
 class Receipts(unittest.TestCase):
     def run_action(self, name, args, replies, writes=1):
         command, params = commands.call_args(name, json.dumps(args))
@@ -54,7 +66,8 @@ class Receipts(unittest.TestCase):
                 patch.object(commands, "live_lock", return_value=None), patch.object(dialogs.time, "sleep"):
             req, result = commands.run(command, params, 2)
         sent = [c.args[0] for c in pipe.call_args_list if c.args[0]["op"] not in ("snapshot", "menu")]
-        self.assertEqual(sent, [req] * writes)
+        # This unbound CLI has no match or registered respond intent.
+        check_writes(self, sent, req, writes, window_action=name != "respond")
         if sent:
             self.assertEqual(req["expected_pid"], 101)
             self.assertEqual(req["expected_turn"], 4)
@@ -207,9 +220,9 @@ class Responses(unittest.TestCase):
         pipe = Mock(side_effect=replies)
         request = dict(op="act", name="respond", option=0, dialog_id="101-2")
         with patch.object(dialogs, "transact", pipe), patch.object(dialogs.time, "sleep"):
-            result = dialogs.choose(request, settle_s=0.01)
+            result = dialogs.choose(request, settle_s=0.01, window_action=True)
         sent = [c.args[0] for c in pipe.call_args_list if c.args[0]["op"] != "menu"]
-        self.assertEqual(sent, [request] * writes)
+        check_writes(self, sent, request, writes)
         return result
 
     def test_before_and_after_read_failures(self):

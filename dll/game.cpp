@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "jsonutil.h"
 #include "lease.h"
+#include "target_guard.h"
 #include "types.h"
 
 #include <windows.h>
@@ -84,7 +85,24 @@ bool GameUnregisteredLock() {
 namespace {
 std::mutex window_mu;
 std::string last_window;
-unsigned long long window_generation = GetTickCount64();
+const auto window_seed = GetTickCount64();
+auto window_generation = window_seed;
+
+// Use both popup lifetime (even two identical consecutive prompts) and
+// contents. A changed selection/disabled option also invalidates old clicks.
+WindowSample ObserveWindow(const std::string& dialog, const std::string& city, const std::string& tax) {
+  std::lock_guard<std::mutex> lock(window_mu);
+  if (dialog == "null" && city == "null" && tax == "null") {
+    last_window.clear();
+  } else {
+    const auto window = dialog + "\n" + city + "\n" + tax;
+    if (window != last_window) {
+      ++window_generation;
+      last_window = window;
+    }
+  }
+  return {GetCurrentProcessId(), window_seed, window_generation, last_window.empty()};
+}
 }  // namespace
 
 void InvalidateWindowId() {
@@ -92,20 +110,8 @@ void InvalidateWindowId() {
   last_window.clear();
 }
 
-// Use both popup lifetime (even two identical consecutive prompts) and
-// contents. A changed selection/disabled option also invalidates old clicks.
 std::string GameWindowId(const std::string& dialog, const std::string& city, const std::string& tax) {
-  std::lock_guard<std::mutex> lock(window_mu);
-  if (dialog == "null" && city == "null" && tax == "null") {
-    last_window.clear();
-    return {};
-  }
-  const auto window = dialog + "\n" + city + "\n" + tax;
-  if (window != last_window) {
-    ++window_generation;
-    last_window = window;
-  }
-  return std::to_string(GetCurrentProcessId()) + "-" + std::to_string(window_generation);
+  return ObserveWindow(dialog, city, tax).Id();
 }
 
 std::string GameWindowFields(const std::string& dialog, const std::string& city, const std::string& tax) {
@@ -114,16 +120,22 @@ std::string GameWindowFields(const std::string& dialog, const std::string& city,
          ",\"dialog_id\":" + (id.empty() ? "null" : JsonString(id));
 }
 
-std::string CheckGameTarget(int turn, const std::string& dialog_id) {
+std::string CheckGameTarget(int turn, const std::string& dialog_id, int request_id,
+                            int expected_pid, const std::string& action) {
   if (turn < 0 && dialog_id.empty()) return {};
   std::string err;
   if (Blocked(err)) return err;
   const bool live = MatchLive();
   if (turn >= 0 && (!live || G()->turn != turn))
     return ErrJson("wrong_game", "回合已变化，请重新核对");
-  if (!dialog_id.empty() &&
-      GameWindowId(DialogJson(), live ? CityWindowJson() : "null", live ? TaxWindowJson() : "null") != dialog_id)
-    return ErrJson("stale_dialog", "窗口已变化，请重新读取");
+  if (dialog_id.empty()) return {};
+  const auto sample = ObserveWindow(DialogJson(), live ? CityWindowJson() : "null", live ? TaxWindowJson() : "null");
+  if (sample.Id() != dialog_id) {
+    err = ErrJson("stale_dialog", "窗口已变化，请重新读取");
+    if (live && !GameUnregisteredLock())
+      err.insert(err.size() - 1, TargetGuardFields(sample, request_id, expected_pid, turn, dialog_id, action));
+    return err;
+  }
   return {};
 }
 

@@ -20,7 +20,8 @@ void Expect(bool ok, const char* what) {
 // function or a running game. Exercise the same entry points as the DLL.
 void TestPlayerGates() {
   using namespace civ2::detail;
-  std::vector<std::uint8_t> image(kVaHumanCiv - kImageBase + 4096, 0);
+  // The final target check also inspects the movie-window slot.
+  std::vector<std::uint8_t> image(kVaMovieWindow - kImageBase + 4096, 0);
   g_base = image.data();
   g_hash_ok = g_limits_ok = true;
   auto* game = G();
@@ -65,6 +66,28 @@ void TestPlayerGates() {
          "a lock is not proof the city is visible");
   *At<int>(kVaCityWindow + kCityWinHidden) = 0;
   Expect(CityWindowJson().find("Allowed") != std::string::npos, "visible own city name");
+  {
+    const int pid = static_cast<int>(GetCurrentProcessId());
+    const auto city = GameWindowId("null", CityWindowJson(), "null");
+    auto check = [&](int turn, int id) { return CheckGameTarget(turn, city, id, pid, "close_city"); };
+    Expect(check(10, 1).empty(), "current window passes the final guard");
+    *At<int>(kVaCityWindow + kCityWinHidden) = 1;
+    *At<int>(kVaLockCityWindow) = 0;
+    Expect(check(9, 1).find("wrong_game") != std::string::npos, "turn mismatch precedes window check");
+    const auto unbound = check(10, 0);
+    Expect(unbound.find("stale_dialog") != std::string::npos && unbound.find("target_guard") == std::string::npos,
+           "an uncorrelated refusal stays unproven");
+    const auto clear = check(10, 1);
+    Expect(clear.find("\"target_id\":\"" + city + "\",\"dialog_id\":null") != std::string::npos &&
+           clear.find("\"dispatched\":false") != std::string::npos && clear.find("expired_dialog_id") == std::string::npos,
+           "the game thread attests only to its own refusal before dispatch");
+    *At<int>(kVaCityWindow + kCityWinHidden) = 0;
+    *At<int>(kVaLockCityWindow) = 1;
+    const auto replaced = check(10, 2);
+    const auto reopened = GameWindowId("null", CityWindowJson(), "null");
+    Expect(reopened != city && replaced.find("\"dialog_id\":\"" + reopened + "\"") != std::string::npos,
+           "even an identical city window has a new generation after closing");
+  }
   *At<int>(kVaCityWindow + kCityWinCityIndex) = 1;
   Expect(CityWindowJson() == hidden, "no foreign city via window");
   auto report = ViewJson();

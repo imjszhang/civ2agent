@@ -89,6 +89,11 @@ target_compile_options(logic_test PRIVATE /W3 /EHa /utf-8)
 target_link_libraries(logic_test PRIVATE advapi32 user32 kernel32)
 add_test(NAME logic COMMAND logic_test)
 
+add_executable(target_guard_test tests/cpp/target_guard_test.cpp)
+target_include_directories(target_guard_test PRIVATE dll)
+target_compile_options(target_guard_test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME target_guard COMMAND target_guard_test)
+
 add_executable(player_view_test tests/cpp/player_view_test.cpp)
 target_include_directories(player_view_test PRIVATE dll)
 target_compile_options(player_view_test PRIVATE /W3 /utf-8 /EHsc)

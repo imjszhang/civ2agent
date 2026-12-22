@@ -1,6 +1,6 @@
 // A player segment is accepted from native MCP receipts, never model prose.
 // Credentials and complete tool payloads must not enter the task or event log.
-import { followWindow, windowSample } from './window-follow.mjs';
+import { currentPrompt, modalOrigin, responsePrompt, followWindow, windowSample } from './window-follow.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -218,7 +218,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   const {mode,start,limit,runId} = segment;
   if (!['managed','generic'].includes(task.recordMode)) throw Error('invalid_record_mode');
   const registrations = new Set();
-  let pending, fence, answering, sample, follow;
+  let pending, fence, answering, sample, follow, modal, registeredDigest;
   let arriving, observedWindow, observedAction, confirmedWindow, discardedWindow, cityLock;
   let following, clearState, settleRequest, canSettle, needsSave;
   const currentTurn=()=>arriving??turn;
@@ -236,6 +236,9 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
   }
   function mayRegister({action,parameters,turn:expected,action_request_id:key}) {
     if (discardedWindow || cityLock || registrations.has(key)) return false;
+    if (modal && (!confirmedWindow || stopping || fence || !ready() || needsSave ||
+        action!=='respond' || parameters?.dialog_id!==modal.target.id ||
+        expected!==turn || sample?.signature!==modal.target.signature)) return false;
     if (follow && (!confirmedWindow || stopping || fence || !ready() || !needsSave ||
         action!==follow.target.action || parameters?.dialog_id!==follow.target.id ||
         expected!==arriving || sample?.signature!==follow.target.signature)) return false;
@@ -283,8 +286,8 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
     (mode === 'new' || (resumed && active && dialog));
   const progress = () => ({id,game_pid:pid,instance_id:instance,turn,sequence,
     latest_save:latest,state_sha256:board,continuity_sha256:continuity,changed:Boolean(changed),closed:Boolean(closed)});
-  const sync = (phase,refusal,window_step) =>
-    archive({...progress(),phase,...(refusal && {refusal}),...(window_step && {window_step})});
+  const sync = (phase,refusal,window_step,modal_step) =>
+    archive({...progress(),phase,...(refusal && {refusal}),...(window_step && {window_step}),...(modal_step && {modal_step})});
   function onSession(mcpSessionId) {
     if (!mcpSessionId || typeof mcpSessionId !== 'string' || segment.session_sha256) return fail('invalid_session');
     segment.session_kind = 'mcp';
@@ -314,6 +317,9 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
             value.lease_sha256===lease && value.request_id && /^[a-f0-9]{64}$/.test(value.action_digest) &&
             (task.recordMode==='generic' || (pending?.key===value.request_id && pending.digest===value.action_digest)))
           answering = {...value,sample,needsSave};
+        if (modal && (!answering || name!=='respond' || needsSave ||
+            !sample || sample.signature!==modal.target.signature || value.dialog_id!==modal.target.id))
+          return fail('unverified_modal');
         if (follow && (!answering || name!==follow.target.action || !needsSave ||
             sample?.signature!==follow.target.signature || value.dialog_id!==follow.target.id))
           return fail('unverified_window_follow');
@@ -400,6 +406,14 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       needsSave=local && value.checkpoint_pending===true && arriving===row.turn;
       sample=local && value.window_actions?.length===1 && value.window_actions[0]===observedAction
         ? windowSample(value,pid) : undefined;
+      if (modal) {
+        if (!local || !sample || needsSave || value.pending_window_request!==modal.request ||
+            !currentPrompt(modal.target,sample) || segment.protect || fence || stopping)
+          return fail('unverified_modal');
+        row.pending_window_request=modal.request;
+        row.prompt_sha256=digest(sample.id);
+        modal.target=sample;
+      } else if(value.pending_window_request!==undefined) return fail('unverified_modal');
       windowKey = row.turn===turn && row.game_pid===pid ? visibleWindow(value) : undefined;
       freshBoard = owned = false;
       if (fence && windowKey!==(fence.applied ? null : fence.windowKey)) fail('shutdown_window_changed');
@@ -411,14 +425,17 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       canSettle=confirmedWindow=false;
     }
     if (name==='read_game' && !closed && !released) {
-      const verifiedTarget=follow ? row.recovery_required===true && value.pending_dialog===true &&
+      const verifiedTarget=modal ? row.recovery_required===true && value.pending_dialog===true &&
+        !row.stopping && !value.rotating && !needsSave && sample?.signature===modal.target.signature :
+        follow ? row.recovery_required===true && value.pending_dialog===true &&
         !row.stopping && !value.rotating && needsSave && sample?.signature===follow.target.signature :
         row.recovery_required===false && value.pending_dialog===false;
       confirmedWindow=Boolean((observedWindow || clearState) && row.ok && row.busy===false && verifiedTarget &&
         row.connected===true && row.inGame===true && !value.desktop_paused &&
         value.holder===runId && value.source==='mcp' && row.id===id && row.instance_id===instance &&
         (row.turn==null || row.turn===currentTurn()));
-      canSettle=!follow && confirmedWindow && clearState && needsSave && !row.stopping && !value.rotating;
+      if (modal && confirmedWindow) row.pending_window_request=modal.request;
+      canSettle=!modal && !follow && confirmedWindow && clearState && needsSave && !row.stopping && !value.rotating;
       const prior=discardedWindow??following;
       if (prior && confirmedWindow && !row.stopping && !value.rotating && observedWindow!==prior.id &&
           observedWindow!==prior.last) {
@@ -490,7 +507,7 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
           row.turn_before!==expected || row.turn_after!==expected || row.turn_advanced!==false ||
           row.ok!==false || row.raw_ok!==false || row.error!=='stale_dialog' || row.raw_error!=='stale_dialog' ||
           row.effect!=='blocked' || row.dispatched!==false || row.action_applied!==false || row.acknowledgement!==false ||
-          row.recovery_required!==false || value.record_error || value.pending_action || value.unidentified_modal ||
+          row.recovery_required!==Boolean(modal) || value.record_error || value.pending_action || value.unidentified_modal ||
           value.window_resolved || typeof value.requires_response!=='boolean' || row.record_seq!==sequence+2 ||
           (value.dialog_id!==null && (typeof value.dialog_id!=='string' || value.dialog_id===answering.dialog_id)) ||
           (cp && !(arriving && cp.turn===arriving && cp.error==='modal_open' &&
@@ -510,7 +527,10 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       else if (row.admitted===false || value.record_error || typeof row.dispatched!=='boolean' ||
           !Number.isSafeInteger(row.record_seq) || row.record_seq<=sequence ||
           (row.turn_before!=null && row.turn_before!==pending.expected)) fail('unconfirmed_action');
-      else pending=undefined;
+      else {
+        registeredDigest=pending.digest;
+        pending=undefined;
+      }
     }
     if (actions.has(name) && row.dispatched) {
       if (row.turn_after > limit || row.turn_after > turn+1 && turn > 0) fail('turn_out_of_range');
@@ -531,7 +551,40 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       settleRequest=arriving=undefined;
     }
     const cp = name==='settle_checkpoint' ? value : value.checkpoint;
-    let windowStep;
+    let windowStep, modalStep;
+    if (actions.has(name) && (modal || value.pending_window_request!==undefined)) {
+      const first = !modal;
+      if (follow || arriving || task.recordMode!=='managed' || segment.protect || fence ||
+          row.game_pid!==pid || row.session_id!==id || row.instance_id!==instance || !registeredDigest ||
+          !ready() || value.record_error || row.admitted===false || row.turn_before!==turn)
+        return fail('unverified_modal');
+      if (first) {
+        const target=modalOrigin(name,value,pid,turn);
+        if (!target || value.pending_window_request!==row.request_id || row.record_seq!==old+2 ||
+            row.recovery_required!==true || answering) return fail('unverified_modal');
+        modal={request:row.request_id,seq:sequence,action:registeredDigest,target};
+      } else if (!answering || answering.sample?.signature!==modal.target.signature ||
+          name!=='respond' || row.request_id!==answering.request_id ||
+          !refusal && !(row.ok===true && row.dispatched===true && row.action_applied===true &&
+          row.acknowledgement===false && (row.effect==='applied' || row.effect==='partial')))
+        return fail('unverified_modal');
+      const advanced=row.turn_advanced===true, final=advanced || row.requires_response===false;
+      if (row.turn_after!==turn+Number(advanced) || row.turn_advanced!==advanced ||
+          row.recovery_required!==!final || sequence!==old+2+Number(final)+Number(advanced) ||
+          advanced && !(cp?.turn===turn+1 && (cp.verified===true || cp.pending===true && cp.error==='modal_open')))
+        return fail('unverified_modal');
+      const {target,...origin}=modal;
+      modalStep={...origin,id,instance_id:instance,turn,game_pid:pid,request_id:row.request_id,
+        action_digest:registeredDigest,advanced,final,prompt:final && row.requires_response===true,
+        ...(!first && {reply:target.id}),dialog_id:value.dialog_id};
+      row.pending_window_request=modal.request;
+      if (final) modal=undefined;
+      else if (!first) {
+        const next=windowSample(value,pid);
+        if (!responsePrompt(target,next,value)) return fail('unverified_modal');
+        modal.target=next;
+      }
+    }
     if (actions.has(name) && (follow || (arriving && (name==='close-city' || name==='rates') && row.effect==='unknown'))) {
       const next=followWindow(follow,answering?.sample,name,value,pid,arriving);
       if (next===undefined || !answering?.needsSave || !arriving || arriving!==turn+1 ||
@@ -609,17 +662,17 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       row.instance_id ??= instance;
     }
     event(row);
-    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record',refusal,windowStep);
+    if (phaseToSync || (sequence > old && turn)) sync(phaseToSync ?? 'record',refusal,windowStep,modalStep);
   }
   function finish() {
     if (discardedWindow) fail('unverified_window_change');
     if (inflight) fail('missing_completion');
     if (pending) fail('unmatched_registration');
-    if (follow || arriving || settleRequest || !ready() || !baseline || !board) fail('incomplete_evidence');
+    if (modal || follow || arriving || settleRequest || !ready() || !baseline || !board) fail('incomplete_evidence');
     if (!released || !idle) fail('missing_release');
     if (closed && (!exitRead || !exitStatus)) fail('exit_unverified');
     if (!fence && segment.finish === 'change' && (!changed || continuity === baseline || !latest?.startsWith('P'))) fail('missing_change');
     return {...progress(),stopping:Boolean(stopping)};
   }
-  return {onSession,onTool,finish,progress,registered,refusedWindow,interrupt,mayRegister};
+  return {onSession,onTool,finish,progress,registered,refusedWindow,interrupt,mayRegister,pendingWindow:()=>modal?.request};
 }

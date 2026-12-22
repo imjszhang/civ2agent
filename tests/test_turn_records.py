@@ -7,10 +7,87 @@ import unittest
 from unittest.mock import patch, Mock
 
 import test_session as fixture
-from civ2lib import commands, dialogs, record_check, receipts, saves, store, turn_records
+from civ2lib import commands, dialogs, modal, record_check, receipts, saves, store, turn_records
 
 
 class TurnRecords(unittest.TestCase):
+    def new_prompt(self, n):
+        return dict(fixture.recording_board(1), dialog=dict(fixture.dialog("通知"+str(n)), window=100+n),
+                    dialog_id=f"4242-{n}")
+
+    def make_debt(self):
+        self.session["record_mode"] = "managed"
+        fixture.session.save(self.path, self.session)
+        def unknown():
+            before, self.board = self.board, self.new_prompt(1)
+            return receipts.receipt("end-turn", {"ok": False, "error": "modal_open"},
+                                    before, self.board, "unknown", True)
+        with patch.dict(os.environ, CIV2_ACTION_DIGEST="a"*64):
+            self.assertEqual(self.act("original", unknown)["record_seq"], 2)
+        with turn_records.locked(self.path, self.session) as log:
+            row = log.rows[-1]
+        return dict(id=self.session["id"], instance_id=self.session["instance_id"], game_pid=4242, turn=1,
+                    request="original", seq=2, hash=row["hash"], action="a"*64, latest="original",
+                    head=2, tail=row["hash"], reply="notice", source="mcp", target=modal.prompt(self.new_prompt(3),4242))
+
+    def respond(self, proof, dispatch, **options):
+        source = proof.get("source", "mcp")
+        req = dict(expected_turn=1, expected_pid=4242, dialog_id="4242-3", option=0, **options)
+        with patch.dict(os.environ, CIV2_REQUEST_ID="notice", CIV2_ACTION_SOURCE=source,
+                        CIV2_ACTION_DIGEST="b"*64, CIV2_WINDOW_PROOF=json.dumps(proof)):
+            return turn_records.act("respond", req, dispatch, lambda *a, **kw: self.board.copy())
+
+    def test_saved_turn_superseded_notification_requires_both_witnesses(self):
+        proof = self.make_debt()
+        self.board = self.new_prompt(3)
+        advance = Mock(side_effect=self.advance)
+        for edit in (dict(tail="f"*64),dict(head=3),dict(seq=1),dict(turn=2),dict(game_pid=1),dict(action="f"*64),
+                     dict(instance_id="f"*32),dict(request="other"),dict(latest="other"),dict(reply="other"),
+                     dict(target=modal.prompt(self.new_prompt(2),4242)),dict(source="page",option=1)):
+            result = self.respond(dict(proof, **edit), advance)
+            self.assertFalse(result["dispatched"], edit)
+            self.assertNotIn("record_seq", result)
+        self.board["dialog"]["text"] = "不同"
+        self.assertFalse(self.respond(proof, advance)["dispatched"])
+        self.board = self.new_prompt(3)
+        self.board["dialog"]["options"].append(dict(index=1,text="取消"))
+        page = dict(proof, source="page",option=0,target=modal.prompt(self.board,4242))
+        self.assertFalse(self.respond(page, advance)["dispatched"])
+        advance.assert_not_called()
+        self.board = self.new_prompt(3)
+        def acknowledge():
+            before = self.board.copy()
+            self.board.update(fixture.recording_board(2))
+            return receipts.receipt("respond", {"ok":True}, before, self.board, "applied", True)
+        sent = Mock(side_effect=acknowledge)
+        with self.game():
+            result = self.respond(dict(proof,source="page",option=0), sent)
+        self.assertEqual(result["record_seq"],6,result)
+        self.assertTrue(result["checkpoint"]["verified"],result["checkpoint"])
+        sent.assert_called_once()
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual([r["kind"] for r in log.rows],["intent","result","intent","result","arrival","resolution"])
+            self.assertFalse(record_check.unresolved(log.rows))
+            self.assertEqual(log.rows[1]["effect"], "unknown")
+            self.assertEqual(log.rows[-1]["effect"], "unknown")
+            self.assertEqual(modal.replay(log.rows, proof, final_turn=2)[1:], ("notice",True))
+        self.assertFalse(self.respond(proof, sent)["dispatched"])
+        sent.assert_called_once()
+
+    def test_saved_turn_guard_retains_debt_after_an_expired_reply(self):
+        proof = self.make_debt()
+        self.board = self.new_prompt(4)
+        dispatch = Mock()
+        result = self.respond(proof, dispatch)
+        self.assertEqual(result.get("expired_dialog_id"), "4242-3",result)
+        self.assertFalse(result["dispatched"])
+        dispatch.assert_not_called()
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual(len(log.rows),4)
+            self.assertEqual(record_check.unresolved(log.rows),[log.rows[1]])
+            floor,last,page = modal.replay(log.rows,proof)
+            self.assertEqual((floor["id"],last,page),("4242-4","notice",False))
+
     def test_pending_window_follows_only_confirmed_pages_in_one_instance(self):
         def step(kind, rid, **fields):
             return dict(instance_id="mine", request_id=rid, kind=kind, command="respond", **fields)

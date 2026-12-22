@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
+import { fingerprint } from "./journal.js";
 import { isStoredGame } from "./format.js";
 import type { Gate } from "./gate.js";
 import type { Match, RecordMode } from "./player.js";
@@ -94,10 +95,7 @@ function currentGame(root: string, owner: Owner) {
 
 function checkSave(dir: string, row: CliResult, result: CliResult, q: SwitchRequest) {
   const { latest_save: save, turn } = row;
-  check(positive(turn) && validSave(save, turn) && lstatSync(path.join(dir, "saves")).isDirectory());
-  const native = bytes(path.join(dir, "saves", save));
-  const receipt = object(object(row.save_receipts)[save]);
-  check(receipt.bytes === native.length && receipt.sha256 === hash(native));
+  verifiedSave(dir,row);
   const head = read(path.join(dir, "executions/head.json"));
   check(head.seq === (q.command === "start_game" ? 0 : result.record_seq) &&
     (head.seq === 0 ? head.hash === "" : /^[0-9a-f]{64}$/.test(head.hash)));
@@ -147,4 +145,37 @@ export function inspectSwitch(root: string, gate: Gate, owner: Owner, q: SwitchR
   } catch {
     return { ...base, outcome: "conflict" };
   }
+}
+
+/** A trusted operator may already have closed this protected game. Verify
+ * that actual administration request and snapshot. No player switch, receipt
+ * or grant is created for a close that the player did not perform. */
+export function administrativePause(root: string, gate: Gate, owner: Owner, key: string) {
+  const game = currentGame(root,owner);
+  check(game && game.row.status === "paused" && gate.durableReceipt(key));
+  const {dir,row} = game;
+  const w = gate.writeStatus(key).requested_write;
+  const {id,instance_id,turn} = row;
+  check(w?.command === "close_game" && w.source === "mcp" && w.id === id && w.instance_id === instance_id &&
+    w.turn === turn && w.status === "completed" && w.phase === "returned" && w.ok === true && !w.resolved &&
+    [{},{status:"paused"},{keep_running:false},{status:"paused",keep_running:false}]
+      .some(opts=>fingerprint("mcp","close_game",{id,instance_id,turn,...opts})===w.digest));
+  const records = bytes(path.join(dir,"log.jsonl")).toString("utf8").trimEnd().split("\n")
+    .map(line=>JSON.parse(line)).filter(x=>x.request_id===key);
+  check(records.length===1 && records[0].command==="session close" &&
+    records[0].session_id===id && records[0].instance_id===instance_id);
+  const q: SwitchRequest = {command:"close_game",request_id:key,digest:w.digest,generation:0,grant_request_id:""};
+  const result = project(q,records[0].response,true);
+  check(result.id===id && result.instance_id===instance_id && result.turn===turn && result.game_pid===row.game_pid);
+  checkSave(dir,row,result,q);
+  return key;
+}
+
+export function verifiedSave(dir: string, row: CliResult) {
+  const name = row.latest_save;
+  check(positive(row.turn) && validSave(name,row.turn) && lstatSync(path.join(dir,"saves")).isDirectory());
+  const data = bytes(path.join(dir,"saves",name));
+  const receipt = object(object(row.save_receipts)[name]);
+  check(data.length > 0 && receipt.bytes === data.length && receipt.sha256 === hash(data));
+  return name;
 }

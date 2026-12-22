@@ -1652,3 +1652,105 @@ test('unknown window evidence cannot be guessed from a new id, unsent write or m
     assert.equal(done.status,'recovery_required',issue);
   }
 });
+
+function naturalChange(t, fault, protect=false, admin=false) {
+  const {config,tasks,calls}=simulated(t);
+  const seen=[],sync=config.sync;
+  const panel=i=>({dialog_id:'1-'+i,dialog:{title:'notice '+i,via:'game',kind:'controls',
+    options:[{index:0,text:'confirm'}]},city_window:null,tax_window:null});
+  Object.assign(config,{recordMode:'managed',target:2,changeAt:undefined,async sync(args){
+    const result=await sync(args);
+    if(args.modal_step) {
+      seen.push(args.modal_step);
+      if(args.refusal) result.verified_refusal=args.refusal.request_id;
+      result.verified_modal=fault==='archive'?'wrong':args.modal_step.request_id;
+    }
+    if(args.protection) result.verified_protection=args.protection.reply;
+    return result;
+  },async interrupt({input,emit,r,state,identity,rid}){
+    if(input.segment.protect)return;
+    const register=(action,parameters,action_request_id)=>
+      input.register({...identity(),action,parameters,action_request_id});
+    const key=rid();
+    const reg=await register('end-turn',{},key);
+    const common={session_id:r.id,instance_id:r.instance_id,game_pid:r.game_pid,turn_before:1,acknowledgement:false};
+    r.seq=2;
+    r.recovery_required=true;
+    await emit('end-turn',{...common,ok:false,request_id:key,raw_error:'modal_open',raw_ok:false,error:'modal_open',
+      effect:'unknown',turn_after:1,turn_advanced:false,action_applied:null,dispatched:true,requires_response:true,
+      pending_action:'end-turn',pending_window_request:key,record_seq:2,recovery_required:true,...panel(1)});
+    if(protect) {
+      r.origin={...identity(),seq:2,hash:digest('2'),action:reg.action_digest,request:key};
+      throw Error('simulated stop before page recovery');
+    }
+    const observe=async n=>{
+      await emit('dialog',{...identity(),...panel(n),window_actions:['respond'],in_game:true,
+        checkpoint_pending:false,pending_window_request:fault==='wrong'?'wrong':key});
+      await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,connected:true,
+        inGame:true,busy:false,recovery_required:true,pending_dialog:fault!=='missing'});
+    };
+    const respond=async(n,stale)=>{
+      const params={dialog_id:'1-'+n,option:0},reply=rid();
+      await register('respond',params,reply);
+      const actual=windowBinding('respond',{id:r.id,instance_id:r.instance_id,turn:r.turn,
+        ...params,request_id:reply,lease:'secret-lease-1'});
+      await input.onTool('respond','started',actual);
+      if(!stale)Object.assign(r,{seq:r.seq+4,turn:2,latest_save:'T0002.SAV',recovery_required:false});
+      else r.seq+=2;
+      await input.onTool('respond','completed',{...common,request_id:reply,record_seq:r.seq,
+        turn_after:r.turn,turn_advanced:!stale,ok:!stale,raw_ok:!stale,dispatched:!stale||fault==='dispatched',
+        requires_response:stale,action_applied:!stale,recovery_required:stale,...(stale?{...panel(3),
+          effect:'blocked',error:'stale_dialog',raw_error:'stale_dialog',expired_dialog_id:params.dialog_id}:
+          {dialog:null,dialog_id:null,city_window:null,tax_window:null,effect:'applied',raw_error:null,
+           checkpoint:{ok:true,verified:true,...identity(),latest_save:r.latest_save}})});
+    };
+    await observe(2);
+    await respond(2,true);
+    await observe(4);
+    await respond(4,false);
+    await state();
+  }});
+  function recover(first){
+    const s=first.segments[0], r=tasks.get(first.task_id);
+    Object.assign(r,{recovery_required:false,protection_only:true,status:admin?'paused':'active',
+      turn:2,seq:6,latest_save:'T0002.SAV',protection:{origin:r.origin,generation:s.generation,
+        grant:s.grant_request_id,revoked:s.revoke_request_id,reply:'page',turn:2,seq:6,hash:digest('6'),
+        ...(admin && {close:'administrative'})}});
+    return r;
+  }
+  return {config,seen,recover,calls};
+}
+
+test('a saved-turn modal retains the original unknown through pre-dispatch refusal and one arrival',async t=>{
+  const {config,seen}=naturalChange(t);
+  const task=await runTask(config);
+  assert.equal(task.reason,'target',task.reason);
+  assert.equal(task.turn,2);
+  assert.deepEqual(seen.map(s=>[s.final,s.dialog_id]),[[false,'1-1'],[false,'1-3'],[true,null]]);
+  assert.equal(new Set(seen.map(s=>s.request)).size,1);
+  for(const fault of ['wrong','missing','dispatched','archive']) {
+    const {config}=naturalChange(t,fault);
+    const out=await runTask(config);
+    assert.equal(out.status,'recovery_required',fault);
+  }
+});
+for(const admin of [false,true])test('page arrival can only close the failed task, admin close='+admin,async t=>{
+  const {config,recover,calls}=naturalChange(t,'',true,admin);
+  const first=await runTask(config);
+  assert.equal(first.status,'recovery_required');
+  const r=recover(first), count=calls.filter(x=>x==='grant').length;
+  await assert.rejects(runTask({...config,op:'reconcile'}),/protection_only/);
+  const original=r.protection.origin;
+  r.protection.origin={...original,hash:digest('other')};
+  await assert.rejects(runTask({...config,op:'protect'}),/unverified_protection_prefix/);
+  r.protection.origin=original;
+  const settled=await runTask({...config,op:'protect'});
+  assert.equal(settled.reason,'protected');
+  assert.equal(settled.status,'paused');
+  assert.equal(settled.turn,2);
+  assert.equal(settled.target,2);
+  assert.equal(settled.segments.length,admin?1:2);
+  assert.deepEqual(JSON.parse(JSON.stringify(first.segments[0])),settled.segments[0]);
+  assert.equal(calls.filter(x=>x==='grant').length,count+Number(!admin));
+  await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
+});

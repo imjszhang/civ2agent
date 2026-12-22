@@ -1,4 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
+import { currentPrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { genericAnchor, onlyConfirmation, traceModal, type Anchor, type Prompt } from "./modal-proof.js";
 import { corroborate } from "./proof.js";
 import { provesArrival } from "./arrival-proof.js";
 import { fingerprint, Journal } from "./journal.js";
@@ -96,6 +98,10 @@ export class Gate {
   private broken = false;
   private readonly pending = new Set<Receipt>();
   private readonly pendingLease = new WeakMap<Receipt, number>();
+  // A modal debt is about the original write. Its current target is
+  // process-local, scoped to a single lease epoch and never a new grant.
+  private modal?: {origin: Anchor; page:boolean; floor?:Sample; observedAt?:string; offer?:Prompt; epoch?:string};
+  private answering?: Prompt;
   private desktop?: DesktopView;
   private readback?: Readback;
   private sideWrites = 0;
@@ -253,6 +259,71 @@ export class Gate {
       item.turn === item.turn_after && this.durableReceipt(original);
   }
 
+  trackModal(origin: Anchor, page = false) {
+    const item = this.history.get(origin.request);
+    if (this.pending.size !== 1 || !item || !this.pending.has(item) || !this.journalDir ||
+        !this.durableReceipt(origin.request) || (!page && this.pendingLease.get(item) !== this.revision)) return false;
+    if (this.modal && JSON.stringify(this.modal.origin) !== JSON.stringify(origin)) return false;
+    this.modal = {origin,page,floor:this.modal?.floor,observedAt:this.modal?.observedAt};
+    return true;
+  }
+
+  modalRequest() { return this.modal?.origin.request; }
+
+  /** Retain the read separately from the immutable result. The page can
+   * inspect after explicit revocation, but cannot use the old player's lease. */
+  observeModal(sample?: Sample, page?: CliResult) {
+    const debt = this.modal;
+    if (!debt) return;
+    delete debt.offer;
+    if (!sample || sample.action !== "respond" || !!page !== debt.page || this.current || this.sideWrites ||
+        this.broken || this.desktopPaused || !this.journalDir || this.pending.size !== 1 ||
+        !this.holder || this.holder.source !== (page ? "page" : "mcp")) return;
+    try {
+      const origin = debt.origin;
+      const old = this.history.get(origin.request);
+      if (!old || !this.pending.has(old) || (!page && this.pendingLease.get(old) !== this.revision)) return;
+      const trace = traceModal(this.journalDir,this,origin);
+      if (this.lastWrite?.request_id !== trace.latest || !currentPrompt(trace.target,sample,true) ||
+          (debt.observedAt === trace.latest && debt.floor && !currentPrompt(debt.floor,sample,true)) || (!page && trace.page)) return;
+      const option = page && onlyConfirmation(page);
+      if (page && option === undefined) return;
+      debt.floor = sample;
+      debt.observedAt = trace.latest;
+      debt.epoch = this.epoch();
+      debt.offer = {...origin,latest:trace.latest,head:trace.head,tail:trace.tail,target:sample,option};
+      return origin.request;
+    } catch { return; }
+  }
+
+  modalTarget(id: unknown, source: GateSource = "mcp") {
+    const d = this.modal, p = d?.offer;
+    if (!d || !p || d.page !== (source === "page") || id !== p.target.id || d.epoch !== this.epoch() ||
+        this.lastWrite?.request_id !== p.latest || this.pending.size !== 1 || this.broken || this.desktopPaused ||
+        this.holder?.source !== source || !this.durableReceipt(p.request) || !this.durableReceipt(p.latest)) return;
+    return p;
+  }
+
+  modalRefusal(epoch: string, request: string) {
+    const d = this.modal;
+    const old = d && this.history.get(d.origin.request);
+    return !!d && !d.page && !!old && this.pending.has(old) && this.pending.size === 1 &&
+      this.pendingLease.get(old) === this.revision && this.latestOwned(epoch,request) &&
+      this.durableReceipt(d.origin.request);
+  }
+
+  // Only the gateway sets this variable, after reservation and DLL lease
+  // synchronization. The writer rechecks the head and live screen under lock.
+  modalEnv(): NodeJS.ProcessEnv {
+    const p = this.answering, w = this.currentWrite;
+    if (!p || !w) return {};
+    if (w.phase !== "dispatching" || this.current?.command !== "respond" ||
+        this.modal?.epoch !== this.revision+"/"+(this.writes-1) || this.sideWrites ||
+        this.desktopPaused || !this.durableReceipt(p.request) || !this.durableReceipt(p.latest))
+      throw Error("unverified_modal");
+    return {CIV2_WINDOW_PROOF:JSON.stringify({...p,source:w.source,reply:w.request_id})};
+  }
+
   durableReceipt(requestId: string): boolean {
     const proof = this.history.get(requestId);
     return !this.broken && !!proof && !!this.journal?.matches(proof);
@@ -360,7 +431,14 @@ export class Gate {
             (command === "respond" && !args.dialog_id))
           return { ok: false, error: "usage", reason: "需要预期对局、实例和适用的回合及窗口编号" };
       }
-      if (this.recoveryRequired && ![...this.pending].every(w => w.id === args.id && w.instance_id === args.instance_id &&
+      const answer = command === "respond" && this.modalTarget(args.dialog_id,source);
+      if (this.modal && command !== "recover_exited") {
+        const reply = args.args as CliResult | undefined;
+        if (!answer || answer.id !== args.id || answer.instance_id !== args.instance_id || answer.turn !== args.turn ||
+            source === "page" && (!reply || Object.keys(reply).length !== 2 ||
+              reply.dialog_id !== args.dialog_id || reply.option !== answer.option))
+          return {ok:false,error:"recovery_required",reason:"需要重新核对当前对话框"};
+      } else if (this.recoveryRequired && ![...this.pending].every(w => w.id === args.id && w.instance_id === args.instance_id &&
           (command === "recover_exited" || (["respond", "close-city", "rates"].includes(command) &&
            args.dialog_id && w.requires_response === true && (!w.dialog_id || w.dialog_id === args.dialog_id)))))
         return { ok: false, error: "recovery_required", reason: "上次操作结果不确定，请核对现场及未决编号" };
@@ -368,6 +446,7 @@ export class Gate {
       try { this.journal?.save(item, true); }
       catch { this.broken = true; return journalError; }
       this.currentWrite = item;
+      this.answering = answer || undefined;
     }
     this.holder.touched = this.now();
     this.writes++;
@@ -394,7 +473,41 @@ export class Gate {
       // Neither a restart nor a new lease can claim that earlier transition.
       const crossing = interaction && result.requires_response === true &&
         (result.turn_advanced === true || advanced);
-      if (crossing) {
+      if (!this.modal && observed && this.journalDir && state && item.source==="mcp" &&
+          this.holder?.source==="mcp" && this.pendingLease.get(item)===this.revision &&
+          typeof result.game_pid==="number" && result.turn===args.turn && item===this.lastWrite &&
+          typeof result.dialog_id==="string" && item.dialog_id!==result.dialog_id) {
+        const origin = genericAnchor(this.journalDir,this,item,result.game_pid);
+        if (origin) this.trackModal(origin);
+      }
+      if (this.modal?.origin.request === item.request_id && this.modal) {
+        // Recovery reads cannot turn an unknown action into a success.
+        if (observed && this.modal.page && this.holder?.source === "page" && state &&
+            result.game_pid === this.modal.origin.game_pid && result.turn === args.turn && !result.unidentified_modal)
+          this.observeModal(windowSample(state,this.modal.origin.game_pid,true),state);
+        if (observed && this.modal.origin.generic && this.holder?.source === "mcp" && state &&
+            result.game_pid === this.modal.origin.game_pid && result.turn === args.turn && !result.unidentified_modal)
+          this.observeModal(windowSample(state,this.modal.origin.game_pid,true));
+        if (command === "recover_game" || (interaction && !crossing && result.requires_response !== false)) continue;
+        if (interaction) {
+          const p = this.answering;
+          if (!p || !this.journalDir || p.request !== item.request_id || !this.lastWrite ||
+              result.game_pid !== p.game_pid || result.ok !== true || result.record_error ||
+              result.unidentified_modal || (crossing && this.modal.page)) continue;
+          const end = Number(result.turn_after);
+          try {
+            const proof = traceModal(this.journalDir,this,this.modal.origin,
+              {source:this.lastWrite.source,turn:end,active:true,prompt:crossing});
+            const cp = result.checkpoint as CliResult;
+            if (proof.latest !== result.request_id || proof.head !== result.record_seq ||
+                proof.head !== p.head+3+Number(end>p.turn) ||
+                crossing && !(cp?.turn === end && cp.ok === false && cp.pending === true &&
+                  cp.verified === false && cp.error === "modal_open") ||
+                end>p.turn && !crossing && !(cp?.turn === end && cp.ok === true && cp.verified === true &&
+                  cp.id === p.id && cp.instance_id === p.instance_id)) continue;
+          } catch { continue; }
+        }
+      } else if (crossing) {
         if (!ACTIONS.has(item.command) || this.pending.size !== 1 || !this.journalDir || !this.lastWrite ||
             this.pendingLease.get(item) !== this.revision ||
             !provesArrival(this.journalDir, item, this.lastWrite, result, args,
@@ -418,6 +531,7 @@ export class Gate {
       this.journal?.save(resolution);
       Object.assign(item, resolution);
       this.pending.delete(item);
+      if (this.modal?.origin.request === item.request_id) this.modal = undefined;
     }
   }
 
@@ -447,6 +561,7 @@ export class Gate {
       this.broken = true;
       Object.assign(result, journalError);
     }
+    this.answering = undefined;
     if (command === "recover_game") {
       result.recovery_required = this.recoveryRequired;
       result.pending_dialog = this.pendingDialog;

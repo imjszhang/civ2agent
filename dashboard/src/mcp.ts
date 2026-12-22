@@ -451,7 +451,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       const timeout = tool.kind === "act" ? actTimeoutMs(args) + CHECKPOINT_MS : 8000;
       const connect = tool.kind === "act" ? 10 : 2;
       return mutate(tool.name, args, lease => {
-        const actionEnv = sessionEnv(deps.gamesDir, lease, args, "mcp");
+        const actionEnv = Object.assign(sessionEnv(deps.gamesDir, lease, args, "mcp"),deps.gate.modalEnv());
         if (player) {
           // The lease synchronization can yield. Recheck before launching the worker.
           const auth = lifecycle?.dispatchAuthorization(player, tool.name, args);

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import civ2archive as archive
 from civ2archive import require
+from civ2lib import modal
 
 
 @contextmanager
@@ -143,10 +144,11 @@ def _pause_digest(state):
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def _verify_refusal(rows, proof, seq, mode):
+def _verify_refusal(rows, proof, seq, mode, original=None):
     """Verify the new pair against the last synchronized prefix, including
     the registered digest when opaque player references were used."""
-    require(len(rows) == seq and seq >= 2 and not archive.record_check.unresolved(rows),
+    pending = archive.record_check.unresolved(rows)
+    require(len(rows) == seq and seq >= 2 and ([r["request_id"] for r in pending] == ([original] if original else [])),
             "unexpected execution prefix")
     intent, result = rows[-2:]
     require(intent["kind"] == "intent" and result["kind"] == "result"
@@ -216,6 +218,71 @@ def _verify_window_step(rows, proof, seq, mode, session):
                 "window did not progress")
 
 
+def _verify_modal(rows, step, seq, mode, session):
+    turn = step["turn"]
+    final, advanced = step["final"], step["advanced"]
+    stop = seq-int(final)-int(advanced)
+    require(mode == "managed" and len(rows) == seq and stop >= step["seq"] >= 2
+            and session["id"] == step["id"] and session["status"] == "active"
+            and session["instance_id"] == step["instance_id"] and session["game_pid"] == step["game_pid"]
+            and session["turn"] == turn+int(advanced and not step["prompt"]), "wrong modal session")
+    proof = dict(step, hash=rows[step["seq"]-1]["hash"])
+    _, latest, page = modal.replay(rows, proof, final_turn=turn+int(advanced) if final else None,
+                                   arrival_prompt=step["prompt"])
+    intent, row = rows[stop-2:stop]
+    require(not page and latest == step["request_id"] and intent["prev"] == step["prev"]
+            and intent["action_digest"] == step["action_digest"] and row["dialog_id"] == step["dialog_id"]
+            and intent["args"].get("dialog_id") == step.get("reply")
+            and [r["request_id"] for r in archive.record_check.unresolved(rows)] == ([] if final else [step["request"]]),
+            "modal response mismatch")
+    if final:
+        resolution = rows[-1]
+        require(resolution["kind"] == "resolution" and resolution["request_id"] == step["request"]
+                and resolution["evidence_request_id"] == latest and resolution["effect"] == "unknown"
+                and resolution["source"] == "mcp" and resolution["observed_turn"] == turn+int(advanced),
+                "missing modal resolution")
+        if advanced:
+            arrive = rows[-2]
+            require(arrive["kind"] == "arrival" and arrive["source"] == "mcp" and arrive["request_id"] == latest
+                    and arrive["turn"] == turn+1 and arrive["from_turn"] == turn and (step["prompt"] or
+                    session["saved_seq"] == seq and session["saved_hash"] == resolution["hash"]), "wrong arrival")
+
+
+def _verify_protection(rows, mark, session, files):
+    """Validate the page evidence independently. It never becomes a player decision."""
+    proof, turn = mark["origin"], session["turn"]
+    require(session["record_mode"] == "managed" and not session.get("progress_gap")
+            and proof["id"] == session["id"] and proof["instance_id"] == session["instance_id"]
+            and proof["game_pid"] == session["game_pid"] and mark["turn"] == turn
+            and turn in (proof["turn"], proof["turn"]+1) and session["saved_turn"] == turn
+            and len(rows) == mark["seq"] and mark["hash"] == rows[-1]["hash"]
+            and not archive.record_check.unresolved(rows), "unverified protection position")
+    _, last, page = modal.replay(rows, proof, final_turn=turn)
+    end = rows[-1]
+    require(page and last == mark["reply"] and end["source"] == "page" and end["kind"] == "resolution"
+            and end["request_id"] == proof["request"] and end["evidence_request_id"] == last
+            and end["turn"] == proof["turn"] and end["effect"] == "unknown" and end["observed_turn"] == turn,
+            "unverified protection resolution")
+    if turn != proof["turn"]:
+        arrival = rows[-2]
+        require(arrival["kind"] == "arrival" and arrival["source"] == "page" and arrival["request_id"] == last
+                and arrival["from_turn"] == proof["turn"] and arrival["turn"] == turn
+                and session["saved_seq"] == len(rows) and session["saved_hash"] == end["hash"]
+                and session["latest_save"] == f"T{turn:04d}.SAV", "unverified protection arrival")
+    if "close" in mark:
+        records = [x for x in map(json.loads, files["log.jsonl"].splitlines()) if x.get("request_id") == mark["close"]]
+        require(len(records) == 1 and session["status"] == "paused" and records[0]["command"] == "session close"
+                and session["restored_instance"] == session["instance_id"] == records[0]["instance_id"]
+                and session["id"] == records[0]["session_id"], "unverified administration close")
+        result = records[0]["response"]
+        require(result["active"] is False and result["record_seq"] == len(rows) and result["files"]["verified"] is True
+                and result["quit"]["exited"] is True and not result["files"].get("warning") and not result["files"].get("note")
+                and all(result[k] is True for k in ("ok","saved","exited","restored","unlocked","pause_verified"))
+                and not any(result.get(k) for k in ("warning","warnings","record_error","save_error","checkpoint_error"))
+                and all(result[k] == session[k] for k in ("id","instance_id","game_pid","turn","latest_save")),
+                "unverified administration receipt")
+
+
 def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
@@ -227,10 +294,19 @@ def sync(url, token, payload, root, host):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
+        if "protection" in payload:
+            require(payload["phase"] in ("protect", "close_game", "final") and s["turn"] == turn,
+                    "invalid protection phase")
+            _verify_protection(archive.record_check.ordered_rows(files, gid, mode=mode), payload["protection"], s, files)
         if "refusal" in payload:
             require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
                     and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
-            _verify_refusal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode)
+            _verify_refusal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode,
+                            payload.get("modal_step", {}).get("request"))
+        if "modal_step" in payload:
+            require("window_step" not in payload and payload.get("phase") in ("record", "checkpoint")
+                    and s["turn"] == turn, "invalid modal phase")
+            _verify_modal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["modal_step"], seq, mode, s)
         if "window_step" in payload:
             step = payload["window_step"]
             require("refusal" not in payload and payload.get("phase") == ("checkpoint" if step["final"] else "record")
@@ -261,8 +337,15 @@ def sync(url, token, payload, root, host):
             receipt["verified_refusal"] = payload["refusal"]["request_id"]
         if "window_step" in payload:
             receipt["verified_window"] = payload["window_step"]["request_id"]
+        if "modal_step" in payload:
+            receipt["verified_modal"] = payload["modal_step"]["request_id"]
         if receipt["pause"]:
-            receipt["pause_state_sha256"] = _pause_digest(archive.pause_snapshot(files, receipt["pause"]["snapshot"]))
+            snapshot = archive.pause_snapshot(files, receipt["pause"]["snapshot"])
+            receipt["pause_state_sha256"] = _pause_digest(snapshot)
+            if "protection" in payload:
+                receipt["pause_continuity_sha256"] = _pause_digest({k: v for k, v in snapshot.items() if k != "notice"})
+        if "protection" in payload:
+            receipt["verified_protection"] = payload["protection"]["reply"]
         if session["status"] == "paused":
             receipt["save_sha256"] = hashlib.sha256(files["saves/" + session["latest_save"]]).hexdigest()
         return receipt
@@ -335,6 +418,9 @@ def verify_local(root, payload, host):
         stable = {k: v for k, v in board.items() if k != "notice"}
         result.update(pause=point, pause_state_sha256=digest, pause_continuity_sha256=_pause_digest(stable),
                       save_sha256=hashlib.sha256(files["saves/" + point["save"]]).hexdigest())
+    if "protection" in payload:
+        _verify_protection(rows, payload["protection"], session, files)
+        result["verified_protection"] = payload["protection"]["reply"]
     if "shutdown" in payload:
         require(meta["status"] == "paused", "shutdown is not paused")
         _check_shutdown(rows, session, payload["shutdown"])

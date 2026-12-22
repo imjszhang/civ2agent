@@ -49,6 +49,7 @@ export function sessionEnv(gamesDir: string, lease?: string | null, expected?: R
   // Only the CLI may bind a process ID from the validated active session.
   delete env.CIV2_EXPECTED_PID;
   delete env.CIV2_ACTION_DIGEST;
+  delete env.CIV2_WINDOW_PROOF;
   delete env.CIV2_DECISION;
   // No expected context may leak into the next read or a different game.
   for (const [key, value] of Object.entries({

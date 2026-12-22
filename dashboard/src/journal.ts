@@ -71,14 +71,16 @@ export class Journal<T extends { request_id: string | null }> {
         files.some(file => !expected.has(file))) throw Error("写入索引与回执不一致");
     this.indexBytes = index.length;
     const rows = [];
-    for (const file of files) {
+    // Updating the earlier unknown with a resolution is not a new write.
+    // The append-only reservation index retains the actual dispatch order.
+    for (const file of expected) {
       const { seq, receipt, checksum } = JSON.parse(readFileSync(path.join(this.dir, file), "utf8"));
       if (!Number.isSafeInteger(seq) || !receipt?.request_id || file !== hash(receipt.request_id) + ".json"
           || checksum !== hash(JSON.stringify([seq, receipt]))) throw Error("无法核实写入历史");
       this.sequence = Math.max(seq, this.sequence);
       rows.push({ seq, receipt });
     }
-    return rows.sort((a,b) => a.seq - b.seq).map(row => row.receipt);
+    return rows.map(row => row.receipt);
   }
 
   save(receipt: T, reserve = false): void {

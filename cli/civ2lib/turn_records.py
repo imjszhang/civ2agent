@@ -5,7 +5,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager, nullcontext
 
-from civ2lib import receipts, record_check
+from civ2lib import modal, receipts, record_check
 from civ2lib.board import without_lease
 from civ2lib.pipe import fail
 from civ2lib.store import SessionError, now, require_active
@@ -256,7 +256,10 @@ def act(name, req, dispatch, transact, *, refused=None):
             turn = before["turn"]
             session = log.session
             _, _, pending = check_position(log.rows, session, turn)
-            if pending and (bad or not (name in ("respond", "close-city", "rates", "produce")
+            witness = os.environ.get("CIV2_WINDOW_PROOF")
+            if witness is not None:
+                modal.permit(log.rows, pending, session, json.loads(witness), name, req, before, source, rid, bad)
+            elif pending and (bad or not (name in ("respond", "close-city", "rates", "produce")
                                 and (before.get("dialog") or before.get("city_window") or before.get("tax_window"))
                                 and before.get("dialog_id") and pending_window(
                                     log.rows, pending, session["instance_id"]) == before["dialog_id"])):
@@ -289,7 +292,7 @@ def act(name, req, dispatch, transact, *, refused=None):
                               effect="unknown", dispatched=None, turn_before=turn)
             try:
                 if result.get("expired_dialog_id") and (
-                        source != "mcp" or pending or name not in ("respond", "close-city", "rates", "produce") or
+                        source != "mcp" or (pending and witness is None) or name not in ("respond", "close-city", "rates", "produce") or
                         req.get("expected_pid") != session.get("game_pid") or
                         result.get("game_pid") != session.get("game_pid") or
                         result.get("expired_dialog_id") != fields["args"].get("dialog_id")):

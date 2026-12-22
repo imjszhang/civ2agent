@@ -1251,3 +1251,261 @@ test("unknown follow cannot change a target, repeat a close, settle early, or ou
   d.advance(60001);
   assert.deepEqual((await d.observe(3,d.next)).window_actions,[]);
 });
+
+// The saved turn has not advanced yet. A real v2 intent/result pair and
+// journal own the pending operation, unlike a checkpoint arrival.
+const prompt = (n:number, changes:CliResult={}) => ({
+  ...clear,dialog_id:"42-"+n,dialog:{title:"通知"+n,text:"消息"+n,kind:"controls",via:"game",
+    window:100+n,options:[{index:0,text:"确定"}],...changes},
+});
+async function changing(t: TestContext, command="end-turn") {
+  const f=fixture(t), a=f.gateway();
+  const active = {...base,record_mode:"managed",saved_turn:turn,saved_seq:0,saved_hash:""};
+  const g=a.grant("test",{record_mode:"managed"});
+  const p=a.player("test"), lease=await a.claim(p);
+  const r=await a.mutate(p,"start_game",lease,{request_id:"start"},async()=>{
+    createGame(f.dir);
+    write(f.session,active);
+    write(f.lock,{id,instance_id,dir:f.dir});
+    return {ok:true,...active};
+  });
+  assert.equal(r.ok,true);
+  await p.call("state",{},raw(board));
+  const head=path.join(f.dir,"executions","head.json");
+  let hash="";
+  const records:CliResult[]=[];
+  const append=(item:CliResult)=>{
+    const data={v:2,id,instance_id,turn,at:"now",seq:records.length+1,prev:hash,source:"mcp",...item};
+    hash=sha(JSON.stringify(data,(_,v)=>v && typeof v==="object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v));
+    records.push({...data,hash});
+    for(const n of [turn,turn+1])
+      writeFileSync(path.join(f.dir,"executions","T000"+n+".jsonl"),
+        records.filter(x=>x.turn===n).map(x=>JSON.stringify(x)+"\n").join(""));
+    write(head,{seq:records.length,hash});
+  };
+  const register=(key:string,parameters:CliResult,action="respond")=>a.lifecycle.controlLive({
+    op:"register",task_id:"a",request_id:randomUUID(),generation:g.generation,grant_request_id:g.grant_request_id,
+    id,instance_id,turn,action_request_id:key,action,parameters});
+  const initial={ok:false,error:"modal_open",raw_ok:false,raw_error:"modal_open",effect:"unknown",
+    dispatched:true,action_applied:null,acknowledgement:false,requires_response:true,
+    turn_before:turn,turn_after:turn,turn_advanced:false,...prompt(1)};
+  const params=command==="produce"?{city:1}:{};
+  assert.equal((await register("advance",params,command)).registered,true);
+  const start=await a.mutate(p,command,lease,{...params,request_id:"advance"},async()=>{
+    append({kind:"intent",command,args:params,request_id:"advance",context:{},
+      action_digest:fingerprint("mcp",command,{...params,id,instance_id,turn})});
+    append({kind:"result",command,request_id:"advance",...initial});
+    return {...initial,game_pid:42,record_seq:2,pending_action:command};
+  });
+  assert.equal(start.pending_window_request,"advance",JSON.stringify(start));
+  const screen=(n:number,changes:CliResult={})=>({ok:true,game_pid:42,in_game:true,turn,lease:{client:"client"},
+    ...prompt(n),...changes});
+  const observe=(n:number,changes:CliResult={})=>{
+    const fn=raw(screen(n,changes));
+    a.setMenu(fn);
+    return p.call("dialog",{},fn);
+  };
+  const answer=(n:number)=>({dialog_id:"42-"+n,option:0});
+  const reply=async (key:string,n:number,end:number,next=0,stale=false,page?:string)=>{
+    const args=answer(n),source=page?"page":"mcp";
+    const run=async()=>{
+      const env=JSON.parse(a.gate.modalEnv().CIV2_WINDOW_PROOF!);
+      assert.equal(env.reply,key);
+      assert.equal(env.target.id,args.dialog_id);
+      assert.equal(env.tail,hash);
+      const common={source,request_id:key,command:"respond"};
+      append({kind:"intent",...common,context:{dialog:prompt(n).dialog},args,...(!page && {
+        action_digest:fingerprint("mcp","respond",{...args,id,instance_id,turn})})});
+      const row={ok:!stale,dispatched:!stale,action_applied:!stale,acknowledgement:false,raw_ok:!stale,
+        requires_response:!!next,turn_before:turn,turn_after:end,turn_advanced:end>turn,
+        ...(stale?{error:"stale_dialog",raw_error:"stale_dialog",effect:"blocked",expired_dialog_id:args.dialog_id}:
+          {raw_error:null,effect:"applied"}),...(next?prompt(next):clear)};
+      append({kind:"result",...common,...row});
+      if(end>turn)append({kind:"arrival",source,turn:end,from_turn:turn,request_id:key});
+      if(!next || end>turn)append({kind:"resolution",source,request_id:"advance",observed_turn:end,
+        evidence_request_id:key,effect:"unknown"});
+      if(end>turn && !next)write(f.session,{...active,turn:end,saved_turn:end,saved_seq:records.length,
+        saved_hash:hash,latest_save:"T0004.SAV"});
+      return {...row,game_pid:42,record_seq:records.length,...(end>turn && {
+        checkpoint:next?modal(next,end).checkpoint:{ok:true,verified:true,id,instance_id,turn:end,latest_save:"T0004.SAV"}})};
+    };
+    return page?runMutation(a.gate,"respond",page,"page",run,undefined,key,
+      {op:"act",tool:"respond",id,instance_id,turn,args,dialog_id:args.dialog_id}):
+      a.mutate(p,"respond",lease,{...args,request_id:key},run);
+  };
+  return {...f,...a,active,head,g,p,lease,records,answer,observe,reply,register,screen};
+}
+
+test("pending action keeps its first dialog when a fresh observation supersedes A and B",async t=>{
+  const a=await changing(t);
+  for (const n of [1,2,3]) {
+    const view=await a.observe(n);
+    assert.deepEqual(view.window_actions,["respond"]);
+    assert.equal(view.pending_window_request,"advance");
+    assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id,"42-1");
+  }
+  assert.equal((await a.register("old",a.answer(1))).ok,false);
+  assert.equal((await a.register("again",{},"end-turn")).ok,false);
+  assert.equal((await a.register("last",a.answer(3))).registered,true);
+  const r=await a.reply("last",3,4);
+  assert.equal(r.recovery_required,false,JSON.stringify(r));
+  const old=a.gate.writeStatus("advance").requested_write!;
+  assert.equal(old.resolved,true);
+  assert.equal(old.effect,"unknown");
+  assert.equal(old.dialog_id,"42-1");
+  assert.equal(a.control("status").turn,4);
+  assert.equal(a.records.length,6);
+  assert.equal(a.records.filter(r=>r.kind==="arrival").length,1);
+});
+
+test("pending dialog replacement during registration and again after registration never replays",async t=>{
+  const a=await changing(t);
+  await a.observe(1);
+  a.setMenu(raw(a.screen(2)));
+  const stale=await a.register("stale",a.answer(1));
+  assert.equal(stale.error,"stale_dialog");
+  assert.equal(stale.registered,false);
+  assert.equal(a.records.length,2);
+  assert.equal(a.gate.writeStatus("stale").requested_write,null);
+  assert.deepEqual((await a.observe(2)).window_actions,["respond"]);
+  assert.equal((await a.register("blocked",a.answer(2))).registered,true);
+  const r=await a.reply("blocked",2,3,3,true);
+  assert.equal(r.expired_dialog_id,"42-2",JSON.stringify(r));
+  assert.equal(r.dispatched,false);
+  assert.equal(r.recovery_required,true);
+  assert.deepEqual((await a.observe(2)).window_actions,[]);
+  assert.deepEqual((await a.observe(4)).window_actions,["respond"]);
+  assert.equal((await a.register("blocked",a.answer(4))).ok,false);
+  assert.equal((await a.register("fresh",a.answer(4))).registered,true);
+  assert.equal((await a.reply("fresh",4,3,5)).recovery_required,true);
+  assert.deepEqual((await a.observe(6)).window_actions,["respond"]);
+  assert.equal((await a.register("final",a.answer(6))).registered,true);
+  assert.equal((await a.reply("final",6,4,7)).recovery_required,false);
+  assert.equal(a.records.filter(r=>r.kind==="resolution").length,1);
+  assert.equal(a.gate.writeStatus("advance").requested_write?.status,"unknown");
+  assert.equal(a.control("status").status,"recovery_required"); // new arrival still needs a save
+});
+
+test("a different transport cannot renew the lease of an unresolved action",async t=>{
+  const a=await changing(t);
+  await a.observe(1);
+  const result=await a.p.call("claim",{client:"client",lease:a.lease},
+    async()=>{throw Error("unexpected renewal");},()=>true);
+  assert.equal(result.error,"recovery_required");
+  assert.equal(result.dispatched,false);
+  assert.deepEqual((await a.observe(2)).window_actions,["respond"]);
+  assert.equal(a.records.length,2);
+});
+
+test("a different saved prefix never grants a response",async t=>{
+  const a=await changing(t);
+  write(a.session,{...a.active,saved_hash:sha("fork"),saved_seq:1});
+  assert.deepEqual((await a.observe(2)).window_actions,[]);
+  assert.equal(a.records.length,2);
+});
+
+test("pending reads never authorize ambiguous, rolled back, foreign or unjournaled prompts",async t=>{
+  const a=await changing(t);
+  assert.deepEqual((await a.observe(3)).window_actions,["respond"]);
+  for(const change of [clear,prompt(2),prompt(3,{text:"modified"}),prompt(4,{window:103}),prompt(4,{options:[]}),
+      prompt(4,{via:"other"}),{unidentified_modal:true},{tax_window:{max_rate:10}},{dialog_id:"7-4"}])
+    assert.deepEqual((await a.observe(4,change)).window_actions,[]);
+  await a.observe(4);
+  a.setMenu(raw(a.screen(4,prompt(4,{text:"modified"}))));
+  assert.equal((await a.register("same",a.answer(4))).registered,undefined);
+  write(a.head,{seq:2,hash:sha("bad")});
+  assert.deepEqual((await a.observe(5)).window_actions,[]);
+  assert.equal(a.records.length,2);
+});
+
+
+async function protectedNotice(t:TestContext,end:number) {
+  const a=await changing(t);
+  assert.deepEqual((await a.observe(2)).window_actions,["respond"]);
+  assert.equal(a.control("revoke",{request_id:"rev",generation:a.g.generation}).granted,false);
+  const page = a.gate.claim("operator","page").lease as string;
+  const inspect=(n:number,change:CliResult={})=>runMutation(a.gate,"recover_game",page,"page",
+    raw({ok:true,id,instance_id,turn,in_game:true,game_pid:42,...prompt(n,change),state:a.screen(n,prompt(n,change))}),
+    undefined,undefined,{id,instance_id,turn});
+  await inspect(3,{options:[{index:0,text:"确定"},{index:1,text:"取消"}]});
+  assert.equal(a.gate.begin("respond",page,"page","choice",{id,instance_id,turn,dialog_id:"42-3",args:a.answer(3)}).ok,false);
+  await inspect(3);
+  assert.equal(a.gate.begin("respond",page,"page","wrong",{id,instance_id,turn,dialog_id:"42-3",
+    args:{...a.answer(3),option:1}}).ok,false);
+  const r=await a.reply("protected",3,end,0,false,page);
+  assert.equal(r.recovery_required,false,JSON.stringify(r));
+  assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id,"42-1");
+  assert.equal(a.gate.release(page,"page").ok,true);
+  const dir=path.join(a.dir,"saves");
+  mkdirSync(dir,{recursive:true});
+  const row=JSON.parse(readFileSync(a.session,"utf8"));
+  writeFileSync(path.join(dir,row.latest_save),"save");
+  write(a.session,{...row,save_receipts:{[row.latest_save]:{bytes:4,sha256:sha("save")}}});
+  return a;
+}
+
+for (const end of [turn,turn+1]) {
+  test("revoked page protection reconciles only the verified position on turn "+end,async t=>{
+    const a=await protectedNotice(t,end);
+    const b=a.gateway();
+    assert.equal(b.gate.writeStatus().last_write?.request_id,"protected");
+    const state=b.control("status");
+    assert.equal(state.status,"active",JSON.stringify(state));
+    assert.equal(state.turn,end);
+    assert.equal(state.protection_only,true);
+    assert.equal((state.protection as CliResult).reply,"protected");
+    assert.deepEqual(b.control("status"),state);
+    const options={record_mode:"managed",id,generation:state.generation};
+    assert.equal(b.grant("denied",options).ok,false);
+    assert.equal(b.grant("old",{...options,generation:0,protect:true}).ok,false);
+    assert.equal(b.grant("protect",{...options,protect:true}).turn,end);
+    const p=b.player("protect");
+    const lease=await b.claim(p);
+    const r=await p.call("end-turn",{id,instance_id,lease,turn:end},raw({ok:true}));
+    assert.equal(r.error,"protected");
+  });
+}
+
+test("page protection fails closed on a missing save or corrupted resolution",async t=>{
+  const a=await protectedNotice(t,4);
+  const file=path.join(a.dir,"saves","T0004.SAV");
+  writeFileSync(file,"wrong");
+  assert.equal(a.control("status").status,"recovery_required");
+  writeFileSync(file,"save");
+  write(a.head,{seq:6,hash:sha("wrong")});
+  assert.equal(a.control("status").status,"recovery_required");
+  assert.equal(a.grant("new",{task_id:"b"}).ok,false);
+});
+
+test("an administrator's verified close never creates a player switch or a second close",async t=>{
+  const a=await protectedNotice(t,4);
+  const lease=a.gate.claim("operator","mcp").lease as string;
+  const latest_save="T0004.SAV", turn=4;
+  const close={...JSON.parse(readFileSync(a.session,"utf8")),status:"paused",restored_instance:instance_id};
+  const snapshot="pauses/"+instance_id+".json.gz";
+  mkdirSync(path.join(a.dir,"pauses"));
+  writeFileSync(path.join(a.dir,snapshot),"pause");
+  const {seq,hash}=JSON.parse(readFileSync(a.head,"utf8"));
+  const response={ok:true,active:false,id,instance_id,turn,game_pid:42,latest_save,record_seq:seq,
+    saved:true,unlocked:true,restored:true,exited:true,quit:{exited:true},pause_verified:true,files:{verified:true}};
+  await runMutation(a.gate,"close_game",lease,"mcp",async()=>{
+    rmSync(a.lock);
+    write(a.session,{...close,pause:{turn,instance_id,save:latest_save,seq,hash,snapshot,sha256:sha("pause")}});
+    writeFileSync(path.join(a.dir,"log.jsonl"),JSON.stringify({command:"session close",request_id:"manual",
+      session_id:id,instance_id,response})+"\n");
+    return response;
+  },undefined,"manual",{id,instance_id,turn,status:"paused",keep_running:false});
+  a.gate.release(lease,"mcp");
+  assert.equal(a.grant("after-close",{task_id:"b"}).ok,true);
+  assert.equal(a.control("status",{task_id:"b"}).status,"new");
+  const b=a.gateway(), status=b.control("status");
+  assert.equal(status.status,"paused",JSON.stringify(status));
+  assert.equal((status.protection as CliResult).close,"manual");
+  assert.equal(status.protection_only,true);
+  assert.deepEqual(b.control("status"),status);
+  assert.equal(b.grant("deny",{record_mode:"managed",id,generation:status.generation,protect:true}).ok,false);
+  assert.equal(b.grant("deny2",{record_mode:"managed",id,generation:status.generation}).ok,false);
+  assert.equal(b.grant("next",{task_id:"b"}).ok,true);
+  assert.equal(b.gate.writeStatus().last_write?.request_id,"manual");
+});

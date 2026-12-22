@@ -6,12 +6,13 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, w
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { checkpointDialog, clearMenu, dialogTarget, retiredWindow, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
-import { windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { modalAnchor, traceModal, type Anchor } from "./modal-proof.js";
+import { currentPrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
 import { followWindowHead, windowRefusalHead } from "./arrival-proof.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
-import { inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
+import { administrativePause, verifiedSave, inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
 import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
 type WindowGuard = { sample?: Sample; target: WindowTarget; prefix: CliResult; native: CliResult; revision: number };
@@ -19,9 +20,14 @@ type Registration = {
   generation: number; request_id: string; action_digest: string; lease_revision: number;
   consumed: boolean;
 };
+type Debt = {origin: Anchor; generation: number; grant: string; revoked?: string};
+type Protection = Debt & {reply:string; turn:number; seq:number; hash:string; close?:string};
 type Task = {
   record_mode: RecordMode;
   registrations?: Registration[];
+  debt?: Debt;
+  protection?: Protection;
+  protection_only?: boolean;
   switches?: SwitchRequest[];
   task_id: string;
   generation: number;
@@ -75,7 +81,10 @@ export class PlayerLifecycle {
         if (!Array.isArray(registry.tasks) || registry.tasks.some((task: Task) =>
           !["managed","generic"].includes(task.record_mode))) throw Error();
         this.db = registry;
-        for (const task of this.db.tasks) this.reconcileIfIdle(task);
+        for (const task of this.db.tasks) {
+          this.reconcileIfIdle(task);
+          if (task.debt?.revoked) this.deps.gate.trackModal(task.debt.origin,true);
+        }
       }
     } catch { this.broken = true; }
   }
@@ -99,8 +108,54 @@ export class PlayerLifecycle {
   /** A crash between the journal write and updating this registry can be
    * reconciled only with the exact reserved request and its verified outcome. */
   private reconcileIfIdle(task: Task) {
-    if (!task.pending || this.current || this.busy || this.deps.gate.activity()) return;
-    try { this.reconcile(task); } catch { /* Missing or invalid evidence keeps the reservation. */ }
+    if (this.current || this.busy || this.deps.gate.activity()) return;
+    try {
+      if (task.pending) this.reconcile(task);
+      if (!task.pending && (task.debt?.revoked || task.protection && !task.memory.match?.pausedSave))
+        this.reconcileProtection(task);
+    } catch { /* Missing or invalid evidence keeps the reservation. */ }
+  }
+
+  /** A page confirmation is not a player action. Reconcile only against a
+   * revoked owner, one recorded resolution and the verified same-game save.
+   * Only a protection grant may ever use the resulting active position. */
+  private reconcileProtection(task: Task) {
+    const {gate,gamesDir} = this.deps;
+    const debt = task.debt ?? task.protection;
+    const m = task.memory.match;
+    const last = gate.writeStatus().last_write;
+    if (!m || m.pausedSave || !debt?.revoked || !last || gate.holderName() ||
+        gate.writeStatus().recovery_required || task.generation !== debt.generation ||
+        task.grant_request_id !== debt.grant || !this.db.controls.includes(debt.revoked)) return;
+    const {origin} = debt;
+    const reg = task.registrations?.filter(r=>r.request_id===origin.request);
+    if (m.id!==origin.id || m.instance_id!==origin.instance_id || m.game_pid!==origin.game_pid ||
+        m.turn!==(task.protection?.turn ?? origin.turn) || reg?.length!==1 || !reg[0].consumed ||
+        reg[0].generation!==debt.generation || reg[0].action_digest!==origin.action ||
+        !task.memory.requests.includes(origin.request) ||
+        task.registrations?.some(r=>r.generation===debt.generation && !r.consumed)) return;
+    const dir = path.join(gamesDir,m.id);
+    const row = read(path.join(dir,"session.json"));
+    const active = row.status==="active";
+    if (!active && row.status!=="paused" || row.title!==m.title || row.created!==task.created ||
+        !matchesFormat(dir,row,task.record_mode) || !positive(row.turn)) return;
+    const proof = traceModal(gamesDir,gate,origin,{turn:row.turn,source:"page",active,resolved:true});
+    const latest = verifiedSave(dir,row);
+    const match = {...m,turn:row.turn,...(!active && {pausedSave:latest})};
+    const marker: Protection = {origin,generation:debt.generation,grant:debt.grant,revoked:debt.revoked,
+      reply:proof.latest,turn:row.turn,seq:proof.head,hash:proof.tail};
+    if (task.protection && JSON.stringify(task.protection)!==JSON.stringify(marker)) return;
+    if (active) {
+      if (task.protection || last.request_id!==proof.latest) return;
+    } else {
+      if (!last.request_id || task.memory.requests.includes(last.request_id)) return;
+      marker.close = administrativePause(gamesDir,gate,{...task,memory:{match}},last.request_id);
+    }
+    task.memory.match = match;
+    task.protection = marker;
+    task.protection_only = true;
+    delete task.debt;
+    this.persist();
   }
 
   private reconcile(task: Task) {
@@ -173,7 +228,9 @@ export class PlayerLifecycle {
 
   private protectedActive() {
     return this.db.tasks.some(t => {
-      if (t.pending) return true;
+      // A completed administrator close may precede the next status poll.
+      if (t.debt?.revoked || t.protection && !t.memory.match?.pausedSave) this.reconcileIfIdle(t);
+      if (this.broken || t.pending) return true;
       if (!t.memory.match || t.memory.match.pausedSave) return false;
       const state = this.status(t.task_id, t);
       return state.status !== "ended" || !state.restored;
@@ -188,6 +245,7 @@ export class PlayerLifecycle {
     const result: CliResult = { ok: true, task_id: taskId, generation: task?.generation ?? 0,
       grant_request_id: task?.grant_request_id,
       ...(task?.record_mode && { record_mode: task.record_mode }),
+      ...(task?.protection_only && { protection_only:true,protection:task.protection }),
       granted: !!grant && this.now() < grant.expires, stopping: grant?.stopping ?? false,
       held: !!view.holder, busy: !!this.busy || !!view.command, recovery_required: view.recovery_required,
       status: task ? "new" : "absent", ...(grant && this.budget(grant)) };
@@ -200,6 +258,13 @@ export class PlayerLifecycle {
         if (row.id !== id || row.instance_id !== instance_id || row.game_pid !== game_pid ||
             row.created !== task?.created || row.title !== title || !matchesFormat(dir, row, task.record_mode) ||
             row.progress_gap || row.turn !== turn) throw Error();
+        if (task?.debt?.revoked && !view.recovery_required && !grant) throw Error();
+        if (task?.protection && !match.pausedSave) {
+          const mark = task.protection;
+          const proof = traceModal(this.deps.gamesDir,gate,mark.origin,{turn,source:"page",active:true,resolved:true});
+          if (proof.head!==mark.seq || proof.tail!==mark.hash || proof.latest!==mark.reply ||
+              mark.turn!==turn || mark.close || !verifiedSave(dir,row)) throw Error();
+        }
         if (save(row.latest_save, turn)) result.latest_save = row.latest_save;
         const active = path.join(this.deps.gamesDir, ".active");
         if (row.status === "ended" && ["victory", "defeat"].includes(row.outcome)) {
@@ -361,6 +426,15 @@ export class PlayerLifecycle {
     return !this.checkpointError(g);
   }
 
+  private modalLive(g: Grant, id: unknown) {
+    const debt = g.task.debt;
+    const p = this.deps.gate.modalTarget(id);
+    return !!p && !!debt && !debt.revoked && !g.stopping && !g.rotating && !g.protect &&
+      !g.checkpoint && !g.scope.verificationRequired() && debt.generation === g.task.generation &&
+      debt.grant === g.task.grant_request_id && debt.origin.request === p.request &&
+      g.observation?.sample?.signature === p.target.signature;
+  }
+
   private windowActions(g: Grant) {
     const target = g.observation?.target;
     const match = g.task.memory.match;
@@ -368,7 +442,8 @@ export class PlayerLifecycle {
         (g.checkpoint ? !!this.checkpointError(g) : this.status(g.task.task_id, g.task).status !== "active")) return [];
     const args = { dialog_id: target.id, city: target.city };
     const journal = this.deps.gate.writeStatus();
-    if (journal.journal_error || journal.unresolved.some(w => w.id !== match.id ||
+    if (g.task.debt && !this.modalLive(g,target.id)) return [];
+    if (journal.journal_error || !g.task.debt && journal.unresolved.some(w => w.id !== match.id ||
         w.instance_id !== match.instance_id || !w.requires_response || (w.dialog_id && w.dialog_id !== target.id))) return [];
     return [target.action, "produce"].filter(name => this.observedAction(g, name, args) &&
       g.scope.canVerifyWith(name, args) && !this.blocked(g, name, args) &&
@@ -412,6 +487,9 @@ export class PlayerLifecycle {
         if (this.current && this.now() >= this.current.expires && !status.busy &&
             this.current.scope.releaseOwnedLease()) this.current = undefined;
         if (this.current || status.busy || this.deps.gate.holderName()) return denied("busy");
+        if (task?.debt || task?.protection_only && (args.protect!==true || args.generation!==task.generation ||
+            status.status!=="active" || task.protection && this.deps.gate.writeStatus().last_write?.request_id!==task.protection.reply))
+          return denied("recovery_required");
         if (args.id !== status.id || status.status === "ended") return denied("wrong_game");
         if (args.protect === true && status.status !== "active") return denied("wrong_game");
         const journal = this.deps.gate.writeStatus();
@@ -426,6 +504,7 @@ export class PlayerLifecycle {
           task = { task_id, record_mode: mode, generation: 0, memory: { requests: [] } };
           this.db.tasks.push(task);
         }
+        if (args.protect === true) task.protection_only = true;
         task.generation = this.db.used.push(token_sha256);
         task.grant_request_id = request_id;
         this.current = { scope: new PlayerScope(this.deps, this, task.generation, task.memory, task.record_mode),
@@ -449,6 +528,10 @@ export class PlayerLifecycle {
         }
         else if (op === "revoke") {
           if (status.busy || !this.current.scope.releaseOwnedLease()) return denied("busy");
+          if (task.debt) {
+            task.debt.revoked = request_id;
+            this.deps.gate.trackModal(task.debt.origin,true);
+          }
           this.current = undefined;
         } else return denied("usage");
       }
@@ -483,7 +566,9 @@ export class PlayerLifecycle {
       return denied("verification_required");
     const gate = this.deps.gate;
     const journal = gate.writeStatus(request);
-    if (journal.journal_error || (journal.recovery_required && !(answer && journal.unresolved.every(w =>
+    const modal = task.debt && action === "respond" && this.modalLive(g,payload.dialog_id);
+    if (task.debt && !modal) return denied("recovery_required");
+    if (journal.journal_error || (!modal && journal.recovery_required && !(answer && journal.unresolved.every(w =>
       w.id === id && w.instance_id === instance_id && w.requires_response === true &&
       (!w.dialog_id || w.dialog_id === payload.dialog_id))))) return denied("recovery_required");
     if (journal.requested_write || this.db.controls.includes(request) ||
@@ -505,13 +590,18 @@ export class PlayerLifecycle {
         return denied("recovery_required");
       const cursor = g.checkpoint ?? g.cursor!;
       const target = dialogTarget(menu, match, cursor, gate);
+      if (modal) {
+        const next = windowSample(menu,match.game_pid,true);
+        if (!target || !currentPrompt(g.observation?.sample,next,true)) return denied("recovery_required");
+        if (target.id !== observed.id && !gate.observeModal(next)) return denied("recovery_required");
+      }
       if (g.checkpoint?.follow &&
           windowSample(menu, match.game_pid, true)?.signature !== g.checkpoint.follow.target.signature)
         return denied("recovery_required");
       if (target?.id !== observed.id) {
         // A malformed, older, ambiguous or unowned sample cannot retire an
         // intent. In particular, an unresolved write cannot be replanned.
-        if (journal.recovery_required || g.stopping || (!target && !clearMenu(menu, match, gate)))
+        if (journal.recovery_required && !modal || g.stopping || (!target && !clearMenu(menu, match, gate)))
           return denied("recovery_required");
         if (!target) cursor.latestWindow++;
         delete g.observation;
@@ -585,6 +675,10 @@ export class PlayerLifecycle {
     const refused = this.blocked(g, name, args);
     if (refused) return refused;
     if (name === "read_game") return { ...await authorize(run), ...this.budget(g) };
+    // A renewal can keep the original transport alive. It cannot transfer a
+    // pending decision to a different connection, even with the same token.
+    if (name === "claim" && g.task.debt && (g.claimedVia !== transportLive ||
+        transportLive && !transportLive())) return denied("recovery_required");
     const checkpoint = g.checkpoint;
     const exclusive = writes.has(name) || ["claim", "release", "recover_game", "dialog"].includes(name) || !!checkpoint;
     if (this.exclusive || (exclusive && this.busy)) return denied("busy");
@@ -683,10 +777,13 @@ export class PlayerLifecycle {
           const clear = clearMenu(result, match);
           // A journal conflict must not consume a new generation which may
           // belong to a different, as yet unverified interaction.
-          const cursor = checkpoint ?? (this.deps.gate.writeStatus().recovery_required ? {latestWindow: 0} : g.cursor);
+          const cursor = checkpoint ?? (this.deps.gate.writeStatus().recovery_required && !task.debt ? {latestWindow: 0} : g.cursor);
           const target = dialogTarget(result, match, cursor);
           if (checkpoint && this.checkpointLive(g, checkpoint)) checkpoint.observed = target;
           g.observation = { epoch: this.deps.gate.epoch(), turn: match.turn, target, sample, clear, via: transportLive };
+          if (task.debt && !task.debt.revoked && !g.stopping && !g.rotating && !g.protect && !checkpoint &&
+              this.deps.gate.observeModal(sample) === task.debt.origin.request && this.modalLive(g,target?.id))
+            result.pending_window_request = task.debt.origin.request;
           result.window_actions = this.windowActions(g);
         }
       }
@@ -721,6 +818,27 @@ export class PlayerLifecycle {
             g.lastSwitch = { request: intent, epoch: this.deps.gate.epoch() };
         }
         if (task.pending) {
+          const {gate,gamesDir} = this.deps;
+          if (!checkpoint && actions.has(name) && task.record_mode === "managed" && match) {
+            const reg = task.registrations?.at(-1);
+            if (task.debt && gate.modalRequest() !== task.debt.origin.request) {
+              if (name !== "respond" || result.recovery_required !== false || result.ok !== true ||
+                  !gate.writeStatus(task.debt.origin.request).requested_write?.resolved)
+                return {...result,ok:false,record_error:"unverified_window",recovery_required:true};
+              delete task.debt;
+            } else if (!task.debt && result.effect === "unknown" && !args.dialog_id && !g.protect &&
+                reg?.request_id === task.pending.request_id && reg.consumed && reg.generation === task.generation &&
+                reg.lease_revision === gate.view().revision && task.grant_request_id && scope.ownsLease() &&
+                g.claimedVia === transportLive && (!transportLive || transportLive()) &&
+                memory.requests.includes(reg.request_id)) {
+              const origin = modalAnchor(gamesDir,gate,result,reg.action_digest);
+              if (origin && origin.id === match.id && origin.instance_id === match.instance_id &&
+                  origin.game_pid === match.game_pid && origin.turn === match.turn && gate.trackModal(origin)) {
+                task.debt = {origin,generation:task.generation,grant:task.grant_request_id};
+                result.pending_window_request = origin.request;
+              }
+            }
+          }
           delete g.observation;
           if (checkpoint && actions.has(name) && (checkpoint.follow ||
               ((name === "close-city" || name === "rates") && result.effect === "unknown"))) {

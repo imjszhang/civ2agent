@@ -244,6 +244,40 @@ function continuationPoint(files, task, name, op) {
   return final;
 }
 
+// Match the server's protection-only claim against the original Mac
+// registration and the last verified public prefix. Never upgrade a failed
+// player segment or use a page answer as evidence of an AI decision.
+function protectionSource(files,task,last,known,remote) {
+  const mark=remote.protection, origin=mark?.origin;
+  const traced=last.protect ? task.segments.at(-2) : last;
+  checked(remote.protection_only===true && task.recordMode==='managed' && mark && origin && traced &&
+    traced.status==='unverified' && traced.revoked && mark.revoked===traced.revoke_request_id &&
+    mark.generation===traced.generation && mark.grant===traced.grant_request_id &&
+    origin.id===remote.id && origin.instance_id===remote.instance_id && origin.game_pid===remote.game_pid &&
+    origin.turn===traced.observed?.turn && remote.turn===mark.turn &&
+    (remote.turn===origin.turn || remote.turn===origin.turn+1) && remote.turn<=traced.limit &&
+    typeof mark.reply==='string' && mark.reply && mark.reply!==origin.request &&
+    (!mark.close || typeof mark.close==='string' && mark.close!==mark.reply && mark.close!==origin.request) &&
+    known.id===origin.id && known.game_pid===origin.game_pid && known.instance_id===origin.instance_id &&
+    Number.isSafeInteger(origin.seq) && origin.seq>=2 && traced.observed.sequence>=origin.seq &&
+    Number.isSafeInteger(mark.seq) && mark.seq>=traced.observed.sequence+3 &&
+    /^[0-9a-f]{64}$/.test(origin.hash) && /^[0-9a-f]{64}$/.test(mark.hash),'unverified_protection');
+  const rows=name=>readFileSync(join(files.root,name+'.jsonl'),'utf8').trimEnd().split('\n')
+    .map(line=>JSON.parse(line)).filter(r=>r.runId===traced.runId && r.segment===traced.segment);
+  const reg=rows('registrations').filter(r=>r.action_request_id===origin.request);
+  const events=rows('events').filter(r=>r.phase==='completed' && r.request_id===origin.request);
+  const archives=rows('archive').filter(r=>r.verified_modal===origin.request);
+  const a=archives[0], e=events[0], r=reg[0];
+  checked(reg.length===1 && events.length===1 && archives.length===1 && r.id===origin.id &&
+    r.instance_id===origin.instance_id && r.generation===traced.generation && r.turn===origin.turn &&
+    r.action_digest===origin.action && r.action===e.name && e.session_id===origin.id &&
+    e.instance_id===origin.instance_id && e.game_pid===origin.game_pid && e.pending_window_request===origin.request &&
+    e.dispatched===true && e.effect==='unknown' && e.record_seq===origin.seq && e.turn_after===origin.turn &&
+    a.id===origin.id && a.instance_id===origin.instance_id && a.ok===true && a.executions?.seq===origin.seq &&
+    a.executions.hash===origin.hash && a.executions.pending===0,'unverified_protection_prefix');
+  return mark;
+}
+
 // A later inspection can authorize a new segment, never rewrite a failed
 // verdict. Inspect only the game bound by the gateway to the original task.
 async function reconcile(files, task, control, sync, protect, verifyPrivate) {
@@ -271,7 +305,11 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
     checked(remote.title===task.title && remote.id &&
       remote.created && (!task.created || task.created===remote.created) &&
       (!known.id || known.id===remote.id) && (!task.id || task.id===remote.id),'unknown_game');
-    checked(remote.status==='active' || (!protect && ['paused','ended'].includes(remote.status)),'not_recoverable');
+    checked(protect || !remote.protection_only,'protection_only');
+    const mark=remote.protection ? protectionSource(files,task,last,known,remote) : undefined;
+    const external=protect && remote.status==='paused' && !!mark?.close;
+    checked(remote.status==='active' || external || (!protect && ['paused','ended'].includes(remote.status)),'not_recoverable');
+    checked(!mark || external===Boolean(mark.close),'unverified_protection');
     checked(!remote.busy && !remote.recovery_required,'remote_not_ready');
     if (remote.granted || remote.expires_at) {
       // Only the matching generation's own lease can be released by revoke.
@@ -286,12 +324,17 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
     const identity = {recordMode:task.recordMode,id,turn,game_pid,instance_id,created,status,latest_save,title:task.title,generation,grant_request_id};
     const observed = known.instance_id===instance_id && known.turn===turn && known.game_pid===game_pid;
     const proof = await sync({id,title:task.title,turn,sequence:observed?known.sequence:0,
-      record_mode:task.recordMode,phase:report.op,runId:last.runId});
+      record_mode:task.recordMode,phase:report.op,runId:last.runId,...(mark && {protection:mark})});
     const head = proof.executions;
     checked(!Object.hasOwn(proof,'decisions') && proof.id===id && proof.created===created && proof.status===status && proof.instance_id===instance_id &&
       proof.turn===turn && proof.latest_save===latest_save && proof.version && proof.record_mode===task.recordMode && head?.format==='v2' &&
       Number.isSafeInteger(head.seq) && head.seq>=task.sequence && head.pending===0 &&
       (head.seq===0 ? head.hash==='' : /^[a-f0-9]{64}$/.test(head.hash)),'unconfirmed_archive');
+    if(mark) checked(proof.verified_protection===mark.reply && head.seq===mark.seq && head.hash===mark.hash &&
+      (!external || (proof.pause?.instance_id===instance_id && proof.pause.save===latest_save &&
+        proof.pause.turn===turn && proof.pause.seq===head.seq && proof.pause.hash===head.hash &&
+        [proof.save_sha256,proof.pause_state_sha256,proof.pause_continuity_sha256].every(h=>/^[a-f0-9]{64}$/.test(h)))),
+      'unverified_protection_archive');
     const initial = turn===1 && head.seq===0 && status==='active' && latest_save==='T0001.SAV';
     // A lost close reply can leave the last local observation pointing at a T
     // save. Only the exact paused player snapshot can attest a new P save.
@@ -311,15 +354,22 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
     }
     const after = await command(control,task,'status');
     verifyRemote(after,identity,status);
+    if(mark) checked(after.protection_only===true && isDeepStrictEqual(after.protection,mark),'unverified_protection');
     checked(!after.granted && after.generation===generation,'grant_outstanding');
     if (status==='ended') checked(after.outcome===identity.outcome && after.restored===true,'outcome_unconfirmed');
     const evidence = {...identity,generation,hash:head.hash,sequence:head.seq,version:proof.version,
       state_sha256:complete?known.state_sha256:undefined,continuity_sha256:complete?known.continuity_sha256:undefined,
       closed:status==='paused' || status==='ended',stopping:false,
-      reason:'reconciled'};
+      ...(mark && {protection:mark}),
+      reason:external?'protected':'reconciled'};
     if (!protect) await verifyPlayer({...task,...evidence},verifyPrivate);
     Object.assign(report,{ok:true,id,turn,version:proof.version,sequence:head.seq,generation,initial,
-      baseline:Boolean(complete),outcome:identity.outcome});
+      baseline:Boolean(complete),outcome:identity.outcome,...(mark && {protection:mark})});
+    if(external) {
+      Object.assign(report,{administrative_pause:true,archive:proof});
+      Object.assign(evidence,{state_sha256:proof.pause_state_sha256,continuity_sha256:proof.pause_continuity_sha256,
+        pause_verified:true,administrative_pause:digest(JSON.stringify(report))});
+    }
     return evidence;
   } catch (e) {
     report.error = e.lifecycle || 'inspection_failed';
@@ -384,7 +434,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
     if (op==='reconcile' || protect) {
       const evidence = await reconcile(files,task,control,sync,protect,verifyPrivate);
       Object.assign(task,evidence,{updated:new Date(clock.now()).toISOString()});
-      if (!protect || evidence.status==='not_started') {
+      if (!protect || evidence.status==='not_started' || evidence.administrative_pause) {
         atomic(files.file,task);
         return task;
       }
@@ -393,7 +443,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
       budget = 1;
     }
     if (op==='resume' && !continuing) {
-      checked(task.id && ['active','paused'].includes(task.status),'reconciliation_required');
+      checked(task.id && !task.protection && task.reason!=='protected' &&
+        ['active','paused'].includes(task.status),'reconciliation_required');
       // A later protect or rewritten summary cannot make an interrupted
       // history eligible for ordinary resume. Check under the task lock.
       checked(!task.segments.some(s=>s.status==='interrupted' || s.runtime==='interrupted' ||
@@ -458,10 +509,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,instance_id,phase,refusal,window_step}) {
+      function archive({id,turn,sequence,instance_id,phase,refusal,window_step,modal_step}) {
         const pre = phase==='preflight';
         const boundary = pre || ['handoff','close_game','final'].includes(phase);
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
+        if(protect && task.protection && (phase==='close_game' || phase==='final'))args.protection=task.protection;
         queue = queue.then(async () => {
           let receipt, valid = false;
           try {
@@ -475,6 +527,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 syncedHead.seq===sequence-(window_step.final?3:2),'unverified_window_prefix');
               args.window_step={...window_step,prev:syncedHead.hash};
             }
+            if (modal_step) {
+              checked(!window_step && ['record','checkpoint'].includes(phase) && syncedHead?.pending===0 &&
+                syncedHead.seq===sequence-2-Number(modal_step.final)-Number(modal_step.advanced),'unverified_modal_prefix');
+              args.modal_step={...modal_step,prev:syncedHead.hash};
+            }
             receipt = await sync(args);
             const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
@@ -484,8 +541,12 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
               (!refusal || (proof.pending===0 && proof.seq===sequence && receipt.turn===turn &&
                 receipt.status==='active' && receipt.verified_refusal===refusal.request_id)) &&
+              (!modal_step || (receipt.verified_modal===modal_step.request_id && proof.pending===0 &&
+                proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
               (!window_step || (receipt.verified_window===window_step.request_id && proof.pending===0 &&
                 proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
+              (!args.protection || (receipt.verified_protection===task.protection.reply &&
+                proof.seq===task.protection.seq && proof.hash===task.protection.hash)) &&
               (!boundary || (proof.pending===0 && proof.seq===sequence)) &&
               (!pre || (proof.hash===previous.hash && receipt.latest_save===previous.latest_save &&
                 receipt.status===mode)) &&
@@ -523,6 +584,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         const remote = await command(control,task,'status');
         verifyRemote(remote,task,mode==='new'?'absent':mode);
         checked(!remote.granted,'grant_outstanding');
+        if(task.protection)checked(protect && remote.protection_only===true &&
+          isDeepStrictEqual(task.protection,remote.protection),'unverified_protection');
         if (reload) checked(remote.game_pid===task.game_pid && !remote.pending_request_id &&
           !remote.pending_command && !remote.verification_required,'remote_not_ready');
         if (mode!=='new' && !protect) await archive({...task,phase:'preflight'});
@@ -630,7 +693,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 // completed action. A missing response never enters this path.
                 checked(matched && ack.admitted===false && ack.registered===false && ack.dispatched===false &&
                   (turn===audit.progress().turn
-                    ? ack.status==='active' && !ack.recovery_required
+                    ? ack.status==='active' && ack.recovery_required===Boolean(audit.pendingWindow())
                     : ack.status==='recovery_required' && ack.recovery_required) && !interruption &&
                   !ack.pending_request_id && !ack.pending_command &&
                   syncedHead?.pending===0 && syncedHead.seq===audit.progress().sequence &&
@@ -734,7 +797,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           segment.reason = request?.op || timed || (protect?'protected':finish==='change'?'changed':evidence.closed?'target':'turn_budget');
           segment.status = 'verified';
         }
-        Object.assign(task,next,{reason:segment.reason});
+        Object.assign(task,next,{reason:segment.reason},protect?{pause_verified:true}:{});
       } catch (e) {
         fail(e.lifecycle || 'operation_interrupted');
         await queue;

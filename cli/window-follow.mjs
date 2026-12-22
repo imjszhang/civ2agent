@@ -37,7 +37,41 @@ export function windowSample(value, pid, native = false) {
   const screen = [id, dialog && {...dialog,dialog_id:id}, city, tax];
   const signature = createHash('sha256').update(JSON.stringify(screen, (_,v) => object(v)
     ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest('hex');
-  return {id, serial, action, name, slot, signature};
+  return {id, serial, action, name, slot, signature,
+    ...(native && action === 'respond' && {handle:dialog.window})};
+}
+
+// The game can supersede a prompt before anyone answers it. Keep the
+// unknown write separate from the latest observed target. A read is never
+// proof of a write, a clear board, a save or a turn transition.
+export function modalOrigin(command, value, pid, turn, native = false) {
+  if (!['end-turn','activate','produce','found-city','move','goto','order','revolt'].includes(command) ||
+      value.dispatched !== true || value.acknowledgement !== false || value.ok !== false ||
+      value.raw_ok !== false || value.error !== 'modal_open' || value.raw_error !== 'modal_open' ||
+      value.effect !== 'unknown' || value.action_applied !== null || value.requires_response !== true ||
+      value.turn_before !== turn || value.turn_after !== turn || value.turn_advanced !== false ||
+      value.expired_dialog_id || value.record_error || value.observation_error || value.window_resolved ||
+      (value.game_pid !== undefined && value.game_pid !== pid) || !value.request_id) return;
+  const target = windowSample(value,pid,native);
+  if (target?.action === 'respond') return target;
+}
+
+export function currentPrompt(previous, next, native = false) {
+  return !!previous && !!next && previous.action === 'respond' && next.action === 'respond' &&
+    (next.id === previous.id ? next.signature === previous.signature :
+      next.serial > previous.serial && next.id.split('-')[0] === previous.id.split('-')[0] &&
+      (!native || !!previous.handle && !!next.handle && previous.handle !== next.handle));
+}
+
+// A recorded list selection is a different operation from confirming the
+// selection. The game may keep the same window and even the same selection.
+export function responsePrompt(before, next, value, native = false) {
+  if (!before || !next || before.action !== 'respond' || next.action !== 'respond') return false;
+  if (value.effect === 'partial' && value.dialog?.kind === 'list' && value.action_applied === true &&
+      value.ok === true && value.raw_ok === true && value.dispatched === true &&
+      (!native || before.handle === next.handle) && next.serial >= before.serial)
+    return next.id !== before.id || next.signature === before.signature;
+  return next.id !== before.id && currentPrompt(before,next,native);
 }
 
 // undefined = insufficient evidence, null = terminal clear board, object =

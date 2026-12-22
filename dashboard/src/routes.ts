@@ -129,7 +129,7 @@ export function createRouter(deps: RouteDeps) {
         return runSession(options.python, options.session, options.gamesDir, ["checkpoint", ...expectedArgs(body)], CHECKPOINT_MS, lease, { request_id: body.request_id });
       }
       return runCli(options.python, options.ctl, callArgs(tool, args, 10), actTimeoutMs(args) + CHECKPOINT_MS,
-        sessionEnv(options.gamesDir, lease, body, "page"));
+        Object.assign(sessionEnv(options.gamesDir, lease, body, "page"),gate.modalEnv()));
     }, deps.markWrite, body.request_id, { ...body, dialog_id: args.dialog_id });
     sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
   }

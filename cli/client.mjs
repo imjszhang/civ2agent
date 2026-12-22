@@ -78,9 +78,9 @@ export function createClient({url, credential, root, hostId}) {
     });
   }
 
-  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256}, shutdown, historical=false) {
+  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256, protection}, shutdown, historical=false) {
     return invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version,
-      record_mode:recordMode, state_sha256, shutdown, historical});
+      record_mode:recordMode, state_sha256, protection, shutdown, historical});
   }
 
   return Object.freeze({

@@ -1,0 +1,187 @@
+/** A result with an unknown effect owns the debt. The target of a reply
+ * belongs to a fresh observation, never to a mutation of that result. */
+import path from "node:path";
+import { currentPrompt, modalOrigin, responsePrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { digest, rows, text } from "./arrival-proof.js";
+import type { CliResult } from "./cli.js";
+import { isStoredGame } from "./format.js";
+import type { Gate, GateSource } from "./gate.js";
+import { fingerprint } from "./journal.js";
+
+export type Anchor = {
+  id: string; instance_id: string; game_pid: number; turn: number;
+  request: string; seq: number; hash: string; action: string; generic?:true;
+};
+export type Prompt = Anchor & {
+  latest: string; head: number; tail: string; target: Sample; option?: number;
+};
+type Receipt = NonNullable<ReturnType<Gate["writeStatus"]>["last_write"]>;
+
+function requireProof(ok: unknown): asserts ok {
+  if (!ok) throw Error("unverified_modal");
+}
+
+function at(root: string, origin: Anchor, active: boolean) {
+  const { id, instance_id, game_pid } = origin;
+  requireProof(/^[a-zA-Z0-9_-]{1,80}$/.test(id) && /^[a-f0-9]{32}$/.test(instance_id) &&
+    Number.isSafeInteger(game_pid) && game_pid > 0);
+  const dir = path.join(root, id);
+  const s = JSON.parse(text(path.join(dir,"session.json")));
+  requireProof(isStoredGame(dir,s) && s.id === id && s.instance_id === instance_id && s.game_pid === game_pid &&
+    !s.progress_gap && s.record_mode === (origin.generic ? "generic" : "managed"));
+  if (active) {
+    const lock = JSON.parse(text(path.join(root,".active")));
+    requireProof(s.status === "active" && lock.id === id && lock.instance_id === instance_id &&
+      path.resolve(lock.dir) === path.resolve(dir));
+  }
+  return {dir,s,head:JSON.parse(text(path.join(dir,"executions","head.json")))};
+}
+
+function pair(gate: Gate, origin: Anchor, intent: CliResult, row: CliResult, source: GateSource): Receipt {
+  const {id,instance_id,turn} = origin;
+  const key = intent.request_id;
+  requireProof(typeof key === "string" && gate.durableReceipt(key));
+  const receipt = gate.writeStatus(key).requested_write;
+  requireProof(receipt?.id === id && receipt.instance_id === instance_id && receipt.turn === turn &&
+    receipt.source === source && receipt.phase === "returned" && receipt.command === row.command &&
+    intent.kind === "intent" && row.kind === "result" && row.request_id === key &&
+    row.command === intent.command && intent.source === source && row.source === source &&
+    intent.turn === turn && row.turn === turn && row.turn_before === turn && !row.observation_error);
+  const {edits,...args} = intent.args as CliResult;
+  if (edits !== undefined) args.edit = edits;
+  const body = source === "mcp" ? {id,instance_id,turn,...args} :
+    {op:"act",tool:"respond",id,instance_id,turn,args,dialog_id:args.dialog_id};
+  requireProof(fingerprint(source,receipt.command,body) === receipt.digest);
+  for (const k of ["effect","raw_ok","raw_error","dispatched","acknowledgement","action_applied",
+      "requires_response","turn_before","turn_after","turn_advanced","dialog_id","error"])
+    requireProof((row[k] ?? null) === (receipt as CliResult)[k]);
+  return receipt;
+}
+
+// Verify just the contiguous suffix from the original action, including
+// every refusal and intermediate reply, against the immutable v2 head.
+export function traceModal(root: string, gate: Gate, origin: Anchor,
+    finish?: {source:GateSource; turn:number; active:boolean; prompt?:boolean; resolved?:boolean}) {
+  const {turn,game_pid:pid,request,seq} = origin;
+  const {dir,s,head} = at(root,origin,finish?.active ?? true);
+  const end = finish?.turn ?? turn;
+  requireProof(Number.isSafeInteger(seq) && seq >= 2 && Number.isSafeInteger(turn) && turn > 0 &&
+    turn <= 9999 && (end === turn || end === turn+1 && end <= 9999) &&
+    s.turn === (finish?.prompt ? turn : end) && s.saved_turn === s.turn &&
+    typeof s.saved_seq === "number" && Number.isSafeInteger(s.saved_seq) && s.saved_seq >= 0 && typeof s.saved_hash === "string" &&
+    (s.saved_seq === 0 ? s.saved_hash === "" : /^[0-9a-f]{64}$/.test(s.saved_hash)));
+  const list = rows(dir,turn,seq-2);
+  if (end > turn) list.push(...rows(dir,end,seq-2));
+  list.sort((a,b)=>Number(a.seq)-Number(b.seq));
+  const [intent,first] = list;
+  let prev = intent.prev;
+  for (const [i,item] of list.entries()) {
+    requireProof(item.v === 2 && item.id === origin.id && item.instance_id === origin.instance_id &&
+      item.seq === seq-1+i && item.prev === prev && item.hash === digest(item));
+    prev = item.hash;
+  }
+  requireProof(head.seq === seq-2+list.length && head.hash === prev && first.hash === origin.hash &&
+    first.request_id === request && !(intent.args as CliResult).dialog_id &&
+    (origin.generic ? !("action_digest" in intent) : intent.action_digest === origin.action) &&
+    /^[0-9a-f]{64}$/.test(origin.action) &&
+    (s.saved_seq !== seq-2 || s.saved_hash === intent.prev) &&
+    (finish || s.saved_seq <= seq-2));
+  const old = pair(gate,origin,intent,first,"mcp");
+  let target = modalOrigin(old.command,first,pid,turn,true);
+  requireProof((!origin.generic || old.digest === origin.action) && target && old.dialog_id === target.id && old.status === "unknown" && old.ok === null &&
+    old.resolved === !!finish?.resolved);
+  let latest = request, page = false;
+  const seen = new Set([request]);
+  const length = list.length - (finish ? 1+end-turn : 0);
+  requireProof(length >= (finish ? 4 : 2) && length%2 === 0);
+  for (let i=2;i<length;i+=2) {
+    const [a,r] = [list[i],list[i+1]];
+    const key = a.request_id, src = a.source;
+    const final = !!finish && i+2 === length;
+    requireProof(typeof key === "string" && !seen.has(key) && a.command === "respond" &&
+      (src === "page" || !page && src === "mcp") && (!final || src === finish?.source));
+    seen.add(key);
+    page ||= src === "page";
+    const proof = pair(gate,origin,a,r,src);
+    const args = a.args as CliResult;
+    const ctx = {city_window:null,tax_window:null,...a.context as CliResult,dialog_id:args.dialog_id};
+    const before = windowSample(ctx,pid,true);
+    requireProof(proof.status === "completed" && r.ok === proof.ok &&
+      (src === "mcp" && !origin.generic ? a.action_digest === proof.digest : !("action_digest" in a)) &&
+      r.turn_after === (final ? end : turn) && r.turn_advanced === (final && end > turn) &&
+      r.acknowledgement === false && r.requires_response === (!final || !!finish?.prompt));
+    latest = key;
+    if (r.expired_dialog_id) {
+      const next = windowSample(r,pid,true);
+      requireProof(!final && src === "mcp" && r.expired_dialog_id === args.dialog_id &&
+        r.dispatched === false && r.error === "stale_dialog" && r.raw_error === r.error &&
+        r.ok === false && r.raw_ok === false && r.effect === "blocked" && r.action_applied === false &&
+        next && next.serial > Number(String(args.dialog_id).split("-")[1]) && currentPrompt(target,next,true));
+      target = next;
+      continue;
+    }
+    requireProof(before && currentPrompt(target,before,true) && r.ok === true && r.dispatched === true &&
+      r.action_applied === true && (r.effect === "applied" || !final && r.effect === "partial") &&
+      (r.raw_ok === true && r.raw_error === null || r.raw_ok === false && r.raw_error === "modal_open"));
+    if (src === "page") requireProof(onlyConfirmation(ctx) === args.option &&
+      Object.keys(args).length === 2 && Number.isSafeInteger(args.option));
+    if (!final) {
+      const next = windowSample(r,pid,true);
+      requireProof(next && responsePrompt(before,next,r,true));
+      target = next;
+    } else if (!finish?.prompt) {
+      requireProof(r.dialog_id === null && r.dialog === null && r.city_window === null && r.tax_window === null);
+    }
+  }
+  if (finish) {
+    const resolution = list.at(-1)!;
+    requireProof(resolution.kind === "resolution" && resolution.turn === turn && resolution.request_id === request &&
+      resolution.source === finish.source && resolution.observed_turn === end && resolution.effect === "unknown" &&
+      resolution.evidence_request_id === latest);
+    if (end !== turn) {
+      const arrival = list.at(-2)!;
+      requireProof(arrival.kind === "arrival" && arrival.from_turn === turn && arrival.turn === end &&
+        arrival.source === finish.source && arrival.request_id === latest);
+      if (!finish.prompt) requireProof(s.saved_seq === head.seq && s.saved_hash === head.hash &&
+        s.latest_save === "T"+String(end).padStart(4,"0")+".SAV");
+    }
+  }
+  return {latest,head:head.seq as number,tail:head.hash as string,target,page};
+}
+
+export function onlyConfirmation(menu: CliResult) {
+  const dialog = menu.dialog as CliResult;
+  const options = dialog?.options as CliResult[];
+  if (dialog?.kind === "controls" && options?.length === 1 && options[0].text === "确定" &&
+      !options[0].disabled && !dialog.edits && !dialog.input && Number.isSafeInteger(options[0].index))
+    return Number(options[0].index);
+}
+
+/** An imported or generic game has no registered private intent. Accept
+ * only the original MCP holder's explicit inspection, never a takeover. */
+export function genericAnchor(root: string, gate: Gate, old: Receipt, pid: number): Anchor | undefined {
+  try {
+    const {id,instance_id,turn,request_id} = old;
+    requireProof(id && /^[a-zA-Z0-9_-]{1,80}$/.test(id) && instance_id && turn && request_id);
+    const head = JSON.parse(text(path.join(root,id,"executions","head.json")));
+    const anchor:Anchor = {id,instance_id,game_pid:pid,turn,request:request_id,seq:head.seq,hash:head.hash,
+      generic:true,action:old.digest};
+    const proof = traceModal(root,gate,anchor);
+    requireProof(proof.latest===request_id);
+    return anchor;
+  } catch { return; }
+}
+
+export function modalAnchor(root: string, gate: Gate, result: CliResult, action: string): Anchor | undefined {
+  try {
+    const id = result.session_id, key = result.request_id;
+    requireProof(typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id) && typeof key === "string");
+    const head = JSON.parse(text(path.join(root,id,"executions","head.json")));
+    requireProof(head.seq === result.record_seq && !result.record_error && result.recovery_required === true);
+    const anchor = {id,instance_id:String(result.instance_id),game_pid:Number(result.game_pid),
+      turn:Number(result.turn_before),request:key,seq:head.seq,hash:head.hash,action};
+    const proof = traceModal(root,gate,anchor);
+    requireProof(proof.latest === key && proof.target.id === result.dialog_id);
+    return anchor;
+  } catch { return; }
+}

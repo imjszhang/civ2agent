@@ -18,13 +18,13 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw Error("unverified_arrival");
 }
 
-function text(file: string, limit = 1024 * 1024) {
+export function text(file: string, limit = 1024 * 1024) {
   const stat = lstatSync(file);
   check(stat.isFile() && stat.size > 0 && stat.size <= limit);
   return readFileSync(file, "utf8");
 }
 
-function rows(dir: string, turn: number, after: number): CliResult[] {
+export function rows(dir: string, turn: number, after: number): CliResult[] {
   const data = text(path.join(dir, "executions", "T" + String(turn).padStart(4, "0") + ".jsonl"), 16 * 1024 * 1024);
   check(data.endsWith("\n"));
   let previous = 0;
@@ -37,7 +37,7 @@ function rows(dir: string, turn: number, after: number): CliResult[] {
 }
 
 // Matches civ2lib.record_check.digest on v2 execution objects.
-function digest(row: CliResult) {
+export function digest(row: CliResult) {
   const { hash, ...fields } = row;
   return createHash("sha256").update(JSON.stringify(fields, (_, v) =>
     v && typeof v === "object" && !Array.isArray(v)
@@ -55,12 +55,13 @@ export function windowRefusalHead(dir: string, gate: Gate, prefix: CliResult, re
     check(typeof turn === "number" && Number.isSafeInteger(turn) && turn > 0 && turn <= 9999 &&
       typeof dialog_id === "string" && dialog_id === result.expired_dialog_id &&
       result.session_id === id && result.instance_id === instance_id && result.request_id === request &&
-      result.admitted !== false && !result.record_error && result.recovery_required === false &&
+      result.admitted !== false && !result.record_error && (result.recovery_required === false ||
+        result.recovery_required === true && command === "respond" && gate.modalRefusal(gate.epoch(),request)) &&
       !result.unidentified_modal && !result.window_resolved && !result.pending_action &&
       last?.request_id === request && last.id === id && last.instance_id === instance_id &&
       last.turn === turn && last.status === "completed" && last.phase === "returned" &&
       last.command === command && last.source === "mcp" && last.digest === fingerprint("mcp", command, native) &&
-      gate.receiptLive(gate.epoch(), request) && gate.durableReceipt(request));
+      (gate.receiptLive(gate.epoch(), request) || gate.modalRefusal(gate.epoch(),request)) && gate.durableReceipt(request));
     const head = JSON.parse(text(path.join(dir, "executions", "head.json")));
     const seq = prefix.seq;
     check(typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 &&

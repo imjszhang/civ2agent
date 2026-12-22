@@ -438,7 +438,12 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
     else if(args.includes("move")){
       const inp=JSON.parse(args.at(-1));
       fs.appendFileSync(path.join(root,"sent"),JSON.stringify({unit:inp.unit, digest:process.env.CIV2_ACTION_DIGEST})+"\\n");
-      out({...session,ok:true,turn_after:3,dispatched:true,record_seq:2});
+      const outcome=session.record_mode==="managed"
+        ? {effect:"partial",lost:true,arrived:false}
+        : {effect:"applied",x:56,y:42,moves_left:0,arrived:true};
+      out({...session,ok:true,raw_ok:true,raw_error:null,turn_before:3,turn_after:3,turn_advanced:false,
+        dispatched:true,acknowledgement:false,action_applied:true,requires_response:false,record_seq:2,
+        ...outcome,index:7,stack:"PRIVATE_SAMPLE",combat_detail:"PRIVATE_SAMPLE"});
     }else out({ok:true});
   `;
   await writeFile(options.ctl, fake);
@@ -500,6 +505,14 @@ for (const mode of ["managed", "generic"]) test("v2 " + mode + " executes throug
     } else assert.equal((await control("register",reg)).error,"forbidden");
     const result=await player.call("move",action);
     assert.equal(result.dispatched,true,JSON.stringify(result));
+    // Only a confirmed casualty has lost=true. Retain zero moves on arrival.
+    const movement=mode==="managed" ? {effect:"partial",lost:true,arrived:false}
+      : {effect:"applied",x:56,y:42,moves_left:0,arrived:true};
+    for(const [key,value] of Object.entries({...movement,ok:true,raw_ok:true,raw_error:null,
+        turn_before:3,turn_after:3,turn_advanced:false,acknowledgement:false,
+        action_applied:true,requires_response:false}))assert.equal(result[key],value,key);
+    for(const key of ["index","stack","combat_detail",...(mode==="managed"?["x","y","moves_left"]:["lost"])])
+      assert.ok(!(key in result),key);
     assert.equal((await player.call("move",action)).error,"duplicate_request");
     assert.equal((await readFile(sent,"utf8")).trim(),JSON.stringify({unit:7,digest}));
     if(mode==="managed"){

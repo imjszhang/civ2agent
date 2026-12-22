@@ -70,6 +70,8 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `activate --unit N` 选中一个己方单位。睡眠或设防的单位会被叫醒，地图移到这一格。若弹出「选择现役部队」，己方行显示兵种和行序号，`id` 可用于核对对应单位。用当前 `dialog_id` 和行的 `index` 调用 `respond --option N`。不要把行号当成单位编号。同名或身份不明时先核对，不能区分就暂停或取消。没有移动力的单位返回 `illegal`。
 - `move`、`goto`、`order`、`found-city` 会先像玩家一样点选这个单位（`activate` 的效果）。单位和别的单位在同一格时，先用 `activate` 选中它。
 - `move --unit N --x X --y Y`：朝相邻一格走一步，相当于按一次方向键。可能引发战斗或对话框。
+  相邻格有可见的外军或外城时也用这一操作。先核实单位、目标和游戏当前允许的输入。单位在城内设防时可先用 `activate`，按新观察确认当前现役单位，再提交移动。
+  `move` 和 `goto` 可同时返回 `ok=true`、`effect=partial`、`arrived=false` 和 `lost=true`，表示这次操作已经发生且己方失去该单位。不要重发。若单位仍在，核对实际的 `x`、`y`、`moves_left` 和 `arrived`，余量为零也要保留。仅有 `partial` 或名册变化不能证明伤亡。窗口中的“伤亡统计时间轴”选项只证明可选择，答复后须另查实际可见的内容，不能把选项回显当作战报。
 - `goto --unit N --x X --y Y`：这一回合朝目标一步步走，每一步是一次方向键，走不动就停。
 - `order --unit N --order O`：单位菜单里的命令，`O` 为 `fortify`、`sleep`、`wait`、`skip`、`irrigate`、`road`、`mine`、`clean`。菜单里没有或是灰的就返回 `illegal`。
 - `found-city --unit N`：用拓荒者或工程师建城，相当于点「建立新城市」。随后弹出的命名框用 `respond --text 确定`（可加 `--edit 城市名`）回答。

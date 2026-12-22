@@ -141,6 +141,32 @@ class Receipts(unittest.TestCase):
         result = self.run_action("found-city", {"unit": 0}, [pre, MODAL, dict(PROMPT, cities=[CITY])])
         self.assertTrue(result["action_applied"])
 
+    def test_unit_loss_needs_a_native_confirmation_and_an_absent_unit(self):
+        args = dict(unit=0, x=2, y=4)
+        before, after = board(units=[UNIT]), board(units=[])
+        for name in ("move", "goto"):
+            with self.subTest(command=name, outcome="lost"):
+                result = self.run_action(name, args, [before, dict(OK, lost=True, changed=True), after])
+                self.assertEqual(result["effect"], "partial")
+                for key in ("ok", "raw_ok", "action_applied", "dispatched", "lost"):
+                    self.assertIs(result[key], True)
+                self.assertIs(result["arrived"], False)
+                for key in ("x", "y", "moves_left"):
+                    self.assertNotIn(key, result)
+            with self.subTest(command=name, outcome="missing"):
+                result = self.run_action(name, args, [before, dict(OK, changed=True), after])
+                self.assertEqual(result["effect"], "unknown")
+                self.assertIsNone(result["arrived"])
+                self.assertIsNone(result["action_applied"])
+                self.assertNotIn("lost", result)
+            with self.subTest(command=name, outcome="still present"):
+                reply = dict(OK, changed=True, x=1, y=5, moves_left=0)
+                result = self.run_action(name, args, [before, reply, board(units=[dict(UNIT, moves_left=0)])])
+                self.assertEqual(result["effect"], "partial")
+                self.assertIs(result["arrived"], False)
+                self.assertEqual((result["x"],result["y"],result["moves_left"]), (1,5,0))
+                self.assertNotIn("lost", result)
+
     def test_partial_movement_and_slot_reuse(self):
         pre = board(units=[UNIT], active_unit=1)
         args = dict(unit=0, x=3, y=3)

@@ -1754,3 +1754,54 @@ for(const admin of [false,true])test('page arrival can only close the failed tas
   assert.equal(calls.filter(x=>x==='grant').length,count+Number(!admin));
   await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
 });
+
+test('reconcile a verified game exit without reauthorizing, certifying a pause or losing the failed segment',async t=>{
+  const {config,calls,tasks}=simulated(t);
+  config.fault='handoff';
+  const failed=await runTask(config);
+  const host=tasks.get(failed.task_id), before=JSON.parse(JSON.stringify(failed.segments));
+  const exit={request_id:'recovered',seq:host.seq,hash:digest(String(host.seq)),saved_seq:0,saved_hash:'',pending:1};
+  Object.assign(host,{status:'interrupted',progress_gap:true,restored:true,exit});
+  const sync=config.sync;
+  config.fault=undefined;
+  const check=()=>runTask({...config,op:'reconcile'});
+  config.sync=async args=>({...await sync(args),verified_exit:'other',game_pid:host.game_pid});
+  await assert.rejects(check(),{lifecycle:'unverified_exit_archive'});
+  config.sync=async args=>({...await sync(args),verified_exit:exit.request_id,game_pid:host.game_pid});
+  const task=await check();
+  assert.deepEqual(task.segments,before);
+  assert.deepEqual(task.exit,exit);
+  assert.equal(task.status,'interrupted');
+  assert.equal(task.pause_verified,false);
+  assert.equal(task.progress_gap,true);
+  await assert.rejects(runTask({...config,op:'resume'}),{lifecycle:'reconciliation_required'});
+  assert.equal(calls.filter(k=>k==='grant').length,1);
+});
+
+test('an interface proof rejection preserves a raw tail only after revocation, never a handoff',async t=>{
+  for(const wrong of [false,true]) {
+    const {config,calls}=naturalChange(t);
+    const sync=config.sync;
+    let count=0;
+    config.sync=async args=>{
+      if(args.modal_step) throw Object.assign(Error('proof'),{lifecycle:'unverified_interface'});
+      const reply=await sync(args);
+      if(args.phase==='evidence') {
+        count++;
+        assert.equal(calls.at(-1),'revoke');
+        return {...reply,raw_only:true,game_pid:wrong?7:args.game_pid};
+      }
+      return reply;
+    };
+    const task=await runTask(config);
+    const [segment]=task.segments;
+    assert.equal(task.reason,'unverified_interface');
+    assert.equal(count,1);
+    assert.equal(task.status,'recovery_required');
+    assert.equal(segment.revoked,true);
+    assert.equal(segment.raw_evidence?.seq,wrong?undefined:2);
+    assert.equal(segment.raw_evidence_failed,wrong?true:undefined);
+    assert.equal(segment.archive.sequence,0);
+    assert.equal(calls.filter(x=>x==='grant').length,1);
+  }
+});

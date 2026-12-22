@@ -54,12 +54,17 @@ class TestLifecycleClient(unittest.TestCase):
             proof = dict(request_id=key, original="old", final=final, target=old, dialog_id=new,
                          turn=2, instance_id="run", game_pid=42, command=command,
                          prev=json.loads(f["executions/head.json"])["hash"])
+            def advisor(number):
+                return dict(title="choose", text="", window=number, via="game", kind="list",
+                            options=[dict(index=0, text="OK")])
             append(f, 2, "intent", key, command=command, args=dict(dialog_id=old),
-                   snapshot=dict(recording_board(2), game_pid=42, dialog_id=old))
+                   snapshot=dict(recording_board(2), game_pid=42, dialog_id=old,
+                                 dialog=advisor(int(old[-1])) if command == "respond" else None))
             append(f, 2, "result", key, command=command, **base, ok=not first, raw_ok=not first,
-                   dialog_id=new, requires_response=not final, dialog=dict(title="choose", text="", window=12, via="game", kind="list",
-                   options=[dict(index=0, text="OK")]) if new else None,
-                   city_window=None, tax_window=None, error="modal_open" if first else None,
+                   dialog_id=new, requires_response=not final,
+                   dialog=advisor(int(new[-1])) if new and key != "visit" else None,
+                   city_window=dict(city=9, name="new", modal=True) if key == "visit" else None,
+                   tax_window=None, error="modal_open" if first else None,
                    raw_error="modal_open" if first else None, effect="unknown" if first else "applied",
                    window_resolved=False, action_applied=None if first else True)
             if final:
@@ -319,6 +324,32 @@ class TestLifecycleClient(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outcome pending"):
                 client.sync("url", "token", args, Path(temp), "test")
             self.assertFalse((Path(temp) / "games/sample").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Mac archive")
+    def test_rejected_ui_does_not_certify_or_discard_the_raw_chain(self):
+        f = example()
+        f["session.json"] = encode(dict(json.loads(f["session.json"]), game_pid=42, instance_id="run"))
+        args = dict(id="sample", title="test", turn=1, sequence=3, record_mode="generic",
+                    created="a", game_pid=42, instance_id="run", phase="evidence")
+        with tempfile.TemporaryDirectory() as temp, patch.object(client.archive, "fetch", return_value=(f, "a")), \
+                patch.object(client.archive.time, "sleep"):
+            root = Path(temp)
+            def sync(**values):
+                return client.sync("url", "token", {**args, **values}, root, "test")
+            with self.assertRaises(client.InterfaceProofError):
+                sync(phase="record", modal_step={})
+            for patch_ in [dict(game_pid=55),dict(instance_id="x"),dict(created="b"),
+                           dict(sequence=4),dict(turn=2),dict(refusal={})]:
+                with self.assertRaises(ValueError):
+                    sync(**patch_)
+            self.assertFalse((root / "games/sample").exists())
+            receipt = sync()
+            self.assertTrue(receipt["raw_only"])
+            self.assertFalse(any(k.startswith("verified_") for k in receipt))
+            self.assertEqual(receipt["executions"]["seq"], 3)
+            self.assertEqual(client.archive.read_version(root, "sample")[1], f)
+            with self.assertRaisesRegex(ValueError, "outcome pending"):
+                sync(phase="handoff")
 
     @unittest.skipUnless(os.name == "posix", "Mac archive")
     def test_receipt_and_rewrite(self):

@@ -595,5 +595,6 @@ export function createMcpHandler(deps: McpDeps, token: string, limits: McpHandle
     sessions.clear();
   }
 
-  return { handle, close, sessionCount: () => sessions.size, isPlayerBearer };
+  return { handle, close, sessionCount: () => sessions.size, isPlayerBearer,
+    idleForRestart: () => lifecycle.idleForRestart() };
 }

@@ -74,6 +74,38 @@ class TurnRecords(unittest.TestCase):
         self.assertFalse(self.respond(proof, sent)["dispatched"])
         sent.assert_called_once()
 
+    def test_authorized_single_page_confirmation_does_not_inherit_the_previous_handle(self):
+        proof = self.make_debt()
+        page = dict(title="文明百科", text="书写", kind="controls", via="game", page_kind="pedia",
+                    options=[dict(index=0, text="关闭")])
+        self.board = dict(self.new_prompt(3), dialog=page)
+        target = modal.prompt(self.board, 4242)
+        self.assertNotIn("handle", target)
+        proof.update(target=target, source="page", option=0)
+
+        def acknowledge():
+            before = self.board.copy()
+            self.board.update(fixture.recording_board(2))
+            return receipts.receipt("respond", {"ok":True}, before, self.board, "applied", True)
+
+        sent = Mock(side_effect=acknowledge)
+        for edit in [dict(text="其他内容"), dict(window=100), dict(page_kind=None), dict(edits=[]),
+                     dict(options=[dict(index=0, text="关闭"), dict(index=1, text="选择")])]:
+            self.board["dialog"] = dict(page, **edit)
+            self.assertFalse(self.respond(proof, sent)["dispatched"])
+        self.board["dialog"] = page
+        self.assertFalse(self.respond(dict(proof, option=1), sent)["dispatched"])
+        self.assertFalse(self.respond(proof, sent, text="关闭")["dispatched"])
+        sent.assert_not_called()
+        with self.game():
+            result = self.respond(proof, sent)
+        self.assertTrue(result["checkpoint"]["verified"], result["checkpoint"])
+        sent.assert_called_once()
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual(modal.replay(log.rows, proof, final_turn=2)[1:], ("notice", True))
+            self.assertFalse(record_check.unresolved(log.rows))
+            self.assertEqual(log.rows[1]["effect"], "unknown")
+
     def test_saved_turn_guard_retains_debt_after_an_expired_reply(self):
         proof = self.make_debt()
         self.board = self.new_prompt(4)
@@ -431,6 +463,39 @@ class TurnRecords(unittest.TestCase):
         self.assertTrue(result["checkpoint"]["verified"])
         self.assertEqual(self.rows()[0]["snapshot"]["dialog"]["title"], "科技")
         self.assertTrue(self.rows()[0]["snapshot"]["tiles"])
+
+    def test_arrival_after_a_snapshot_timeout_still_needs_a_separate_checkpoint(self):
+        first = self.board.copy()
+        box = dict(fixture.dialog("伤亡情况", ["统计", "确定"]), window=334)
+        screen = dict(ok=True, in_game=True, turn=2, game_pid=4242, city_window=None, tax_window=None,
+                      dialog=box, dialog_id="4242-2", notice=None)
+        pipe = Mock(side_effect=[first, dict(ok=True,turn=2), dict(ok=False,error="timeout"), screen])
+
+        def advance():
+            self.board = dict(fixture.recording_board(2), **screen)
+            return receipts.execute("end-turn", dict(op="end_turn"), 2, pipe)
+
+        result = self.act("advance", advance)
+        self.assertEqual([c.args[0]["op"] for c in pipe.call_args_list],
+                         ["snapshot","end_turn","snapshot","menu"])
+        self.assertTrue(result["requires_response"])
+        self.assertEqual(result["checkpoint"]["error"], "modal_open")
+        self.assertFalse(result["checkpoint"]["verified"])
+        self.assertEqual([r["kind"] for r in self.rows()], ["intent","result","arrival"])
+        self.assertEqual(self.rows()[1]["effect"],"applied")
+        self.assertFalse((self.path/"saves"/"T0002.SAV").exists())
+
+        def answer():
+            before = self.board.copy()
+            self.board.update(fixture.recording_board(2))
+            return receipts.receipt("respond",dict(ok=True),before,self.board,"applied",True)
+
+        with self.game():
+            result = self.act("answer",answer,name="respond")
+        self.assertTrue(result["checkpoint"]["verified"],result)
+        self.assertTrue((self.path/"saves"/"T0002.SAV").is_file())
+        self.assertEqual(sum(r["kind"]=="arrival" for r in self.rows()),1)
+        self.assertFalse(record_check.unresolved(self.rows()))
 
     def test_explicit_page_recovery_saves_only_after_the_underlying_city_is_clear(self):
         # The operator takes a new lease after the managed agent has stopped.

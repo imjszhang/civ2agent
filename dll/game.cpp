@@ -224,8 +224,11 @@ Gate g_gate_cache;
 bool g_gate_cached = false;
 
 std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, const std::string& tax) {
+  BOOL grouped = TRUE;
+  const bool independent = IsProcessInJob(GetCurrentProcess(), nullptr, &grouped) && !grouped;
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
                      ",\"player_view\":1" +
+                     ",\"process_independent\":" + (independent ? "true" : "false") +
                      ",\"desktop_paused\":" + (civ2::desktopPaused ? "true" : "false") +
                      ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
                      ",\"game_pid\":" + std::to_string(GetCurrentProcessId()) +

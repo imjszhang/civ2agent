@@ -264,7 +264,7 @@ std::string CityName(const City& c);
 std::string TechName(int tech);
 int ReadIntAt(std::uint32_t va);
 ModalKind CurrentModal();
-std::string CloseOnlyDialog(const std::string& title, const std::string& text);
+std::string CloseOnlyDialog(const std::string& title, const std::string& text, const char* page = "pedia");
 std::string PediaText(int tech);
 int PediaTech();
 int PediaItemId();

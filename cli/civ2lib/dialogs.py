@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from civ2lib import receipts
+from civ2lib.modal import dialog_type, palace_upgraded
 from civ2lib.pipe import fail, transact
 
 
@@ -35,7 +36,7 @@ def dialog_key(dialog):
     return (dialog.get("dialog_id"), dialog.get("window"), dialog.get("title"), dialog.get("text"),
             tuple((o.get("text"), o.get("disabled"), o.get("id"), o.get("list"), o.get("checked"))
                   for o in dialog.get("options") or []),
-            dialog.get("selected"), dialog.get("scene"), dialog.get("palace"))
+            dialog.get("selected"), dialog.get("film_kind"), dialog.get("page_kind"), dialog.get("scene"), dialog.get("palace"))
 
 
 def _same_panel(old, new):
@@ -68,24 +69,22 @@ def target(dialog, **fields):
     return request
 
 
-def palace_upgraded(before, after, part):
-    old, new = before.get("palace"), (after or {}).get("palace")
-    if (type(part) is not int or not 0 <= part < 18 or not isinstance(old, list)
-            or len(old) != 10 or any(type(x) is not int or not 0 <= x <= 255 for x in old)):
-        return False
-    expected = old.copy()
-    if part < 10:
-        expected[part] += 1
-    else:
-        expected[8] |= 1 << (part - 10)
-    return new == expected and new != old
-
-
 def answer_effect(response, shown, dialog, changed):
     index = response.get("index")
     row = next((o for o in (dialog or {}).get("options") or [] if o.get("index") == index), {})
+    if shown.get("film_kind") == "palace":
+        if not response.get("film") or dialog_type(shown) != "palace":
+            return "unknown"
+        if shown["scene"] == 1 and "palace_part" not in response:
+            return "unknown"
+        if (dialog or {}).get("film_kind") == "palace":
+            if dialog_type(dialog) != "palace" or not changed:
+                return "unknown"
+            if shown["scene"] == 0 and not (dialog["scene"] == 1 and shown["palace"] == dialog["palace"]):
+                return "unknown"
     if "palace_part" in response:
-        verified = (shown.get("scene") == 1 and (dialog or {}).get("scene") == 0 and
+        verified = (dialog_type(shown) == dialog_type(dialog) == "palace" and
+                    shown["scene"] == 1 and dialog["scene"] == 0 and
                     palace_upgraded(shown, dialog, response["palace_part"]))
         return "applied" if verified else "unknown"
     if "checked" in response or response.get("selected") or response.get("advisor"):
@@ -127,6 +126,8 @@ def choose(request, connect_s=10.0, settle_s=2.0, *, window_action=False):
         return receipts.blocked("respond", fail("no_dialog", "没有可回答的对话框"), before)
     if shown.get("via") not in ("game", "windows"):
         return receipts.blocked("respond", fail("unsupported", "未识别可后台操作的控件，未执行操作"), before)
+    if window_action and before.get("in_game") is True and shown.get("via") == "game" and not dialog_type(shown):
+        return receipts.blocked("respond", fail("unsupported_interface", "当前界面类型未核实，未派发"), before)
     if shown.get("via") == "windows":
         request["windows"] = True
     response = receipts.send(transact, request, connect_s, window_action=window_action)

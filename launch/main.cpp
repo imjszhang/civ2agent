@@ -165,6 +165,13 @@ int wmain(int argc, wchar_t** argv) {
     wprintf(L"已有游戏或启动器运行，不能接管其他桌面上的游戏\n");
     return 1;
   }
+  // The session starts this launcher outside the gateway's Windows job.
+  // Fail before creating the game if the host did not allow that.
+  BOOL grouped = TRUE;
+  if (!IsProcessInJob(GetCurrentProcess(), nullptr, &grouped) || grouped) {
+    wprintf(L"启动器仍在受控进程组内或无法确认，未启动游戏\n");
+    return 1;
+  }
   // Keep this handle open until the child has created its own window. Civ2UIA
   // and the game's own file dialogs then share the same non-input desktop.
   std::wstring name = civ2::kDesktopPrefix + std::to_wstring(GetCurrentProcessId()) + L"-" +

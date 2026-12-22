@@ -226,6 +226,12 @@ For an interrupted task use `await client.verifyInterruption(task, {events, arch
 
 If the model stops unexpectedly, first disconnect it and drain accepted callbacks. The executor records the same fixed error code in `segment.failure` and `segment.interruption.failure`, then calls `onInterruption(code)` under the original grant. Repeat the visible dialog, state and lease checks. Only a matching, unambiguous city screen may be closed once. Managed mode still requires registration. After verifying a clear board, pause on that same turn, confirm exit and release the lease. Return `{status:'interrupted',failure:code}` only after these checks. The supervisor independently checks the pause snapshot, execution head and revocation. The remote game is paused while the local task stays `interrupted` with `pause_verified: true`. Ordinary resume refuses this task. Leave unresolved activity for inspection. Never use a new protect grant to issue a game action.
 
+### Game pages and gateway restarts
+
+The gateway verifies controls and lists by their native windows. Palace scenes, encyclopedia pages and intelligence reports can use a typed game view without a window handle. Read the current options again after each response. Unsupported views stop writes. A revoked session can retain a raw archive without certifying the action.
+
+Background games launch independently of the gateway. Normal shutdown checks the live process and refuses to stop during an active grant, lease or pending operation. After a verified process exit and file restoration, explicit reconciliation reports the gap between the last save and the execution log. The interrupted task cannot resume. See [the protocol](protocol.md#网关重启与已退出的对局).
+
 ### Continuing the same game after a verified stop
 
 Keep the original target and per-segment limits. The player holds one family lock, retains every parent and creates a fresh copy of the latest verified task under `<dir>/<name>.attempts/<positive integer>`. Use the original `dir` and `name`. Supply the new `attempt`, a `verifyContinuation(source)` callback, and no goal or time overrides. Choose the operation from the last recorded outcome.

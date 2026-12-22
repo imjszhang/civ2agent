@@ -163,6 +163,12 @@ class RepeatedNotice(TestCase):
                                  ("unchanged", False, False))
         for old, new in ((1, 1), (True, 2), (1, False), (None, 2), (1, None), (0, 2), (1, -1), (1, 2.0)):
             with self.subTest(old=old, new=new):
+                if type(old) is not int or old <= 0:
+                    with patch.object(dialogs, "transact", return_value=self.notice(hwnd=old)) as wire:
+                        result = dialogs.choose(dict(name="respond", dialog_id="101-4", option=0), window_action=True)
+                    self.assertEqual(wire.call_count, 1)
+                    self.assertEqual((result["effect"], result["dispatched"]), ("blocked", False))
+                    continue
                 result = self.answer(self.notice(hwnd=old), self.notice("101-5", new))
                 self.assertEqual((result["effect"], result["changed"], result["action_applied"]),
                                  ("unchanged", False, False))

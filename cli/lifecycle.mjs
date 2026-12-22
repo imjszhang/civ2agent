@@ -305,6 +305,31 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
     checked(remote.title===task.title && remote.id &&
       remote.created && (!task.created || task.created===remote.created) &&
       (!known.id || known.id===remote.id) && (!task.id || task.id===remote.id),'unknown_game');
+    if (!protect && remote.status==='interrupted' && remote.exit) {
+      const {id,turn,created,instance_id,game_pid,latest_save,exit} = remote;
+      const identity={id,turn,created,instance_id,game_pid,latest_save,generation,grant_request_id,
+        title:task.title,recordMode:task.recordMode};
+      checked(known.instance_id===instance_id && known.game_pid===game_pid && remote.restored===true &&
+        remote.progress_gap===true && !remote.granted && !remote.pending_request_id && exit?.request_id &&
+        Number.isSafeInteger(exit.seq) && exit.seq>=Math.max(known.sequence??0,task.sequence) &&
+        Math.abs(known.turn-turn)<=1,'unverified_exit');
+      verifyRemote(remote,identity,'interrupted');
+      const proof=await sync({id,title:task.title,turn,sequence:exit.seq,phase:'reconcile',exit,
+        record_mode:task.recordMode,runId:last.runId});
+      checked(proof.status==='interrupted' && proof.version && proof.id===id && proof.instance_id===instance_id &&
+        proof.game_pid===game_pid && proof.created===created && proof.record_mode===task.recordMode &&
+        proof.latest_save===latest_save && proof.turn===turn && proof.verified_exit===exit.request_id &&
+        proof.executions?.format==='v2' && proof.executions.seq===exit.seq && proof.executions.hash===exit.hash,
+        'unverified_exit_archive');
+      const after=await command(control,task,'status');
+      verifyRemote(after,identity,'interrupted');
+      checked(!after.granted && after.restored===true && after.progress_gap===true &&
+        after.game_pid===game_pid && isDeepStrictEqual(after.exit,exit),'unverified_exit');
+      Object.assign(report,{ok:true,id,turn,generation,exit,archive:proof});
+      return {...identity,exit,status:'interrupted',reason:'process_exited',progress_gap:true,closed:true,
+        pause_verified:false,version:proof.version,hash:exit.hash,sequence:exit.seq,
+        state_sha256:undefined,continuity_sha256:undefined,protection:undefined};
+    }
     checked(protect || !remote.protection_only,'protection_only');
     const mark=remote.protection ? protectionSource(files,task,last,known,remote) : undefined;
     const external=protect && remote.status==='paused' && !!mark?.close;
@@ -515,7 +540,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
         if(protect && task.protection && (phase==='close_game' || phase==='final'))args.protection=task.protection;
         queue = queue.then(async () => {
-          let receipt, valid = false;
+          let receipt, valid = false, reason='sync_failed';
           try {
             if (refusal) {
               checked(phase==='record' && syncedHead?.pending===0 && syncedHead.seq===sequence-2,
@@ -557,9 +582,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 receipt.pause?.instance_id===instance_id && receipt.pause.turn===turn &&
                 receipt.pause.save===receipt.latest_save && receipt.pause.seq===proof.seq &&
                 receipt.pause.hash===proof.hash)));
-          } catch { /* Missing synchronous evidence is permanent for this attempt. */ }
+          } catch (exception) {
+            if (exception?.lifecycle==='unverified_interface') reason=exception.lifecycle;
+          }
           log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
-          if (!valid) fail('sync_failed');
+          if (!valid) fail(reason);
           else {
             syncedHead = receipt.executions;
             segment.archive = {version:receipt.version,sequence:receipt.executions.seq,turn:receipt.turn};
@@ -815,6 +842,28 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               (segment.generation===undefined || actual.generation===segment.generation)) {
             const revoked = await revokeOnce(files,task,control,actual,actual.id);
             segment.revoked = !revoked.granted && !revoked.held && !revoked.busy && revoked.generation===actual.generation;
+            // Capture otherwise lost results only after fencing the same
+            // writer. This path cannot advance syncedHead or authorize play.
+            const observed=audit.progress();
+            if (segment.revoked && ['unsupported_interface','unverified_interface','unverified_modal',
+                'unverified_window_follow','unverified_window_prefix','unverified_modal_prefix'].includes(error) &&
+                revoked.id && revoked.id===observed.id && revoked.instance_id===observed.instance_id &&
+                revoked.game_pid===observed.game_pid && revoked.grant_request_id===segment.grant_request_id &&
+                revoked.title===task.title && revoked.created && revoked.turn>0) {
+              const {id,turn,game_pid,created,instance_id}=revoked;
+              const sequence=Math.max(1,observed.sequence??0,syncedHead?.seq??0);
+              try {
+                const raw=await sync({phase:'evidence',id,turn,sequence,instance_id,game_pid,created,
+                  title:task.title,record_mode:recordMode,runId});
+                checked(raw?.raw_only===true && raw.id===id && raw.turn===turn && raw.created===created &&
+                  raw.instance_id===instance_id && raw.game_pid===game_pid && raw.record_mode===recordMode &&
+                  raw.status==='active' && raw.version && raw.executions?.format==='v2' &&
+                  raw.executions.seq>=sequence && /^[0-9a-f]{64}$/.test(raw.executions.hash),'invalid_raw_evidence');
+                segment.raw_evidence={version:raw.version,seq:raw.executions.seq,hash:raw.executions.hash};
+              } catch { segment.raw_evidence_failed=true; }
+              log('archive',{phase:'evidence',ok:false,raw_only:true,reason:error,id,turn,
+                captured:!!segment.raw_evidence,...segment.raw_evidence});
+            }
           }
         } catch { segment.remote_unverified = true; }
       } finally {

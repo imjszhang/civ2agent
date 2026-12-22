@@ -31,14 +31,23 @@ def launch():
     # A v4 launcher ignores this new flag. Remove its fallback as well so a
     # partially upgraded installation cannot launch a game on the input desktop.
     env = {k: v for k, v in os.environ.items() if k.upper() != "CIV2AGENT_GAME"}
-    proc = subprocess.run([str(LAUNCHER), "--background-game", str(root)], cwd=str(root), env=env,
-                          capture_output=True, timeout=180,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # An alternate desktop isolates input, not lifetime. A terminal's job
+    # can otherwise kill both the gateway and the unsaved game in one go.
+    flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+             getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0))
+    try:
+        proc = subprocess.run([str(LAUNCHER), "--background-game", str(root)], cwd=str(root), env=env,
+                              capture_output=True, timeout=180, creationflags=flags)
+    except OSError as exc:
+        # Do not retry in the gateway's job when host policy forbids separation.
+        raise SessionError("game_fault", "无法独立启动游戏，请检查终端的进程限制") from exc
     if proc.returncode != 0:
         raise SessionError("game_fault", "启动器失败：" + proc.stdout.decode("mbcs", errors="replace")[:200])
     ready = wait_ready(False, 120)
     if not ready.get("ok"):
         raise SessionError(ready.get("error", "timeout"), ready.get("reason", "游戏没有就绪"), ready=ready)
+    if ready.get("process_independent") is not True:
+        raise SessionError("game_fault", "无法核实游戏进程独立，保留现场，禁止停用网关")
     skipped = transact({"op": "skip_intro", "timeout_ms": 60000}, connect_s=10)
     if not skipped.get("ok"):
         raise SessionError(skipped.get("error", "timeout"), "没有跳过开场动画", skip=skipped)
@@ -55,6 +64,8 @@ def ensure_menu():
         raise SessionError(status.get("error", "game_fault"), status.get("reason", "游戏状态不对"), status=status)
     if status.get("in_game"):
         raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
+    if status.get("process_independent") is not True:
+        raise SessionError("game_fault", "游戏进程可能随网关退出，拒绝进入新局")
     if not to_main_menu(30):
         raise SessionError("timeout", "没有回到游戏主菜单", dialog=current_dialog())
 

@@ -7,6 +7,7 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 export { runTask, inspectTask, verifyStopRequests } from './lifecycle.mjs';
 export { openPlayer } from './player-transport.mjs';
+export { dialogType } from './window-follow.mjs';
 export { inspectReceipt, verifySwitches } from './switch-receipts.mjs';
 import { gatewayOrigin } from './player-transport.mjs';
 import { verifyInterruptedPause } from './lifecycle-evidence.mjs';
@@ -68,7 +69,9 @@ export function createClient({url, credential, root, hostId}) {
       const child = execFile('python3', args, { timeout: 125000 }, (error, stdout, stderr) => {
         if (error) {
           const reason = stderr.match(/^lifecycle failed: (\w+)\s*$/)?.[1] || 'transport';
-          return reject(Error(op + ' failed: ' + reason));
+          const failure=Error(op + ' failed: ' + reason);
+          if (op==='sync' && reason==='InterfaceProofError') failure.lifecycle='unverified_interface';
+          return reject(failure);
         }
         try { resolve(JSON.parse(stdout)); }
         catch { reject(Error('invalid lifecycle receipt')); }
@@ -78,9 +81,9 @@ export function createClient({url, credential, root, hostId}) {
     });
   }
 
-  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256, protection}, shutdown, historical=false) {
+  function verifyLocal({id, title, created, instance_id, turn, sequence, hash, latest_save, version, recordMode, state_sha256, protection, exit, game_pid}, shutdown, historical=false) {
     return invoke('verify-local', {id, title, created, instance_id, turn, sequence, hash, latest_save, version,
-      record_mode:recordMode, state_sha256, protection, shutdown, historical});
+      record_mode:recordMode, state_sha256, protection, shutdown, historical, ...(exit && {exit,game_pid})});
   }
 
   return Object.freeze({

@@ -634,10 +634,13 @@ class MatchIdentity(unittest.TestCase):
             self.assertEqual(matchconfig.active_session()["id"], "match")
             self.assertEqual(self.saved()["status"], "active")
             self.assertFalse((self.folder / "log.jsonl").exists())
-        with self.game({"ok": True, "in_game": True}):
+        with self.game({"ok": True, "in_game": True, "process_independent": True}):
             code, out = run(["status", "--recovery"])
-            self.assertEqual((code, out["game"]), (0, {"running": True, "in_game": True, "dialog_open": None}))
+            self.assertEqual((code, out["game"]), (0, {"running": True, "in_game": True,
+                                                       "dialog_open": None, "game_pid": 4242, "process_independent": True}))
             self.assertEqual(set(out["session"]), {"identity", "turn", "id", "game_pid", "instance_id", "status"})
+        with self.game({"ok": True, "in_game": True}):
+            self.assertFalse(run(["status", "--recovery"])[1]["game"]["process_independent"])
 
     def test_recovery_never_assumes_an_unlocked_game_is_idle(self):
         session.lock_path().unlink()

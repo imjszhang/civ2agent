@@ -28,16 +28,38 @@ class Background(unittest.TestCase):
         env = {"CIV2AGENT_GAME": "legacy", "Path": "other"}
         with patch.dict(os.environ, env, clear=True), patch.object(setup_flow, "game_root", return_value=ROOT), \
                 patch.object(Path, "is_file", return_value=True), patch.object(setup_flow.subprocess, "run") as run, \
-                patch.object(setup_flow, "wait_ready", return_value={"ok": True}), \
+                patch.object(setup_flow, "wait_ready", return_value={"ok": True, "process_independent": True}), \
+                patch.object(setup_flow.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, create=True), \
                 patch.object(setup_flow, "transact", return_value={"ok": True}):
             run.return_value.returncode = 0
             setup_flow.launch()
             self.assertEqual(run.call_args.args[0][1:], ["--background-game", str(ROOT)])
             self.assertNotIn("CIV2AGENT_GAME", run.call_args.kwargs["env"])
+            self.assertTrue(run.call_args.kwargs["creationflags"] & 0x01000000)
             self.assertEqual(os.environ["CIV2AGENT_GAME"], "legacy")
         self.assertEqual(pipe.PIPE, rf"\\.\pipe\civ2agent-v{pipe.PROTOCOL}-player1-reports2")
         for file in ("dll/background.h", "dashboard/src/pipe.ts"):
             self.assertIn(pipe.PIPE.replace("\\", "\\\\"), (ROOT / file).read_text(encoding="utf8"))
+
+    def test_refused_or_unverified_independent_launch_never_falls_back(self):
+        with patch.object(setup_flow, "game_root", return_value=ROOT), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(setup_flow.subprocess, "run") as run, \
+                patch.object(setup_flow, "wait_ready", return_value={"ok": True}), \
+                patch.object(setup_flow, "transact") as send:
+            run.side_effect = PermissionError()
+            with self.assertRaises(setup_flow.SessionError):
+                setup_flow.launch()
+            run.assert_called_once()
+            run.side_effect = None
+            run.return_value.returncode = 0
+            with self.assertRaises(setup_flow.SessionError):
+                setup_flow.launch()
+            send.assert_not_called()
+            send.return_value = {"ok": True, "in_game": False, "process_independent": False}
+            with self.assertRaises(setup_flow.SessionError):
+                setup_flow.ensure_menu()
+            send.assert_called_once()
 
     def test_replay_stops_before_a_later_write(self):
         response = dict(ok=False, effect="unknown", error="unconfirmed", dispatched=True)

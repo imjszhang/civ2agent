@@ -328,7 +328,8 @@ def recovery_status():
     hello = transact({"op": "hello"}, connect_s=2)
     if active and hello.get("ok") and isinstance(hello.get("in_game"), bool):
         bind_process(session, hello)
-        game = {"running": True, "in_game": hello["in_game"], "dialog_open": hello.get("dialog_open")}
+        game = {"running": True, "in_game": hello["in_game"], "dialog_open": hello.get("dialog_open"),
+                "game_pid": hello.get("game_pid"), "process_independent": hello.get("process_independent") is True}
     elif hello.get("error") == "not_connected" and game_running() is False:
         game = {"running": False, "in_game": False, "process_exited": True}
     else:

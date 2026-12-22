@@ -1,7 +1,7 @@
 /** A confirmed advance can precede its save while the game opens a series of
  * windows. Keep this evidence only for the lifetime of the originating grant.
  * Never change the journal's historical dialog_id to describe a later window. */
-import type { WindowFollow } from "../../cli/window-follow.mjs";
+import { windowSample, type WindowFollow } from "../../cli/window-follow.mjs";
 import type { CliResult } from "./cli.js";
 import type { Gate } from "./gate.js";
 import type { Match, PlayerMemory } from "./player.js";
@@ -42,7 +42,10 @@ export function dialogTarget(menu: CliResult, match: Match, pending: {latestWind
   const { dialog_id: id, dialog, city_window: city, tax_window: tax } = menu;
   if (typeof id !== "string" || !validWindow(id, match) || windowGeneration(id) < pending.latestWindow) return;
   let target: WindowTarget;
-  if (object(dialog)) target = { id, action: "respond" };
+  if (object(dialog)) {
+    if (!windowSample(menu,match.game_pid,!!gate)) return;
+    target = { id, action: "respond" };
+  }
   else if (dialog !== null) return;
   // modal describes the DLL lock. A production confirmation may leave an
   // unlocked, visible city open. Only a locked, newly founded city can be
@@ -52,7 +55,7 @@ export function dialogTarget(menu: CliResult, match: Match, pending: {latestWind
         city.modal || (Number.isSafeInteger(city.city) && Number(city.city) > 0)))
     target = { id, action: "close-city", name: city.name, modal: city.modal,
       ...(typeof city.city === "number" && {city: city.city}) };
-  else if (object(tax) && city === null) target = { id, action: "rates" };
+  else if (object(tax) && windowSample(menu,match.game_pid,!!gate)) target = { id, action: "rates" };
   else return;
   pending.latestWindow = windowGeneration(id);
   return target;

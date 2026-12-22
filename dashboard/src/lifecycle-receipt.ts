@@ -6,6 +6,7 @@ import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { fingerprint } from "./journal.js";
 import { isStoredGame } from "./format.js";
+import { digest as executionDigest, rows } from "./arrival-proof.js";
 import type { Gate } from "./gate.js";
 import type { Match, RecordMode } from "./player.js";
 
@@ -178,4 +179,50 @@ export function verifiedSave(dir: string, row: CliResult) {
   const receipt = object(object(row.save_receipts)[name]);
   check(data.length > 0 && receipt.bytes === data.length && receipt.sha256 === hash(data));
   return name;
+}
+
+/** A verified process-exit recovery retires this instance, never the unknown
+ * game effect. It cannot be used as a pause or as permission to resume. */
+export function verifiedExit(dir: string, gate: Gate, row: CliResult) {
+  const {id,instance_id,game_pid,turn,saved_seq,saved_hash} = row;
+  check(row.status==="interrupted" && row.restored_instance===instance_id && row.progress_gap===true &&
+    row.saved_turn===turn && positive(turn) && turn<=9999 && Number.isSafeInteger(saved_seq) &&
+    Number(saved_seq)>=0 && (saved_seq===0 ? saved_hash==="" : /^[a-f0-9]{64}$/.test(String(saved_hash))));
+  const latest_save = verifiedSave(dir,row);
+  const log = bytes(path.join(dir,"log.jsonl")).toString("utf8").trimEnd().split("\n").map(line=>JSON.parse(line));
+  const [entry,...others] = log.filter(e=>e.command==="session recover-exited" &&
+    e.session_id===id && e.instance_id===instance_id && e.response?.ok===true && !e.response.already_recovered);
+  const key = entry?.request_id;
+  check(typeof key==="string" && !!key && !others.length && log.filter(e=>e.request_id===key).length===1 &&
+    gate.durableReceipt(key));
+  const journal = gate.writeStatus(key);
+  const w = journal.requested_write;
+  check(!journal.journal_error && !journal.unresolved.some(x=>x.id===id) &&
+    w?.command==="recover_exited" && w.source==="mcp" && w.status==="completed" && w.phase==="returned" &&
+    w.ok===true && !w.error && !w.resolved && w.id===id && w.instance_id===instance_id &&
+    w.digest===fingerprint("mcp","recover_exited",{id,instance_id}));
+  const r = entry.response, files = r.files;
+  check(r.id===id && r.instance_id===instance_id && r.game_pid===game_pid && r.turn===turn &&
+    r.status==="interrupted" && r.progress_gap===true && r.interruption===row.interruption &&
+    r.exited===true && r.active===false && r.unlocked===true && r.restored===true && r.saved===false &&
+    r.latest_save===latest_save && files?.verified===true && positive(files.total) && files.checked===files.total &&
+    !files.warning && !files.note && !r.warning && !r.warnings && !r.save_error &&
+    (r.record_error==="result_unverified" ? positive(r.pending_records) : !r.record_error && !r.pending_records));
+  const head = read(path.join(dir,"executions","head.json"));
+  check(head.seq===r.record_seq && Number.isSafeInteger(head.seq) && head.seq>=Number(saved_seq));
+  // The last save may predate several actions, including a crossing whose
+  // arrival and resolution are recorded in different turn files.
+  let seq = Number(saved_seq), tail = saved_hash;
+  if (head.seq > seq) {
+    const suffix = rows(dir,turn,seq);
+    const next = path.join(dir,"executions","T"+String(turn+1).padStart(4,"0")+".jsonl");
+    if (lstatSync(next,{throwIfNoEntry:false})) suffix.push(...rows(dir,turn+1,seq));
+    for (const item of suffix.sort((a,b)=>Number(a.seq)-Number(b.seq))) {
+      check(item.id===id && item.instance_id===instance_id && item.v===2 && item.seq===++seq &&
+        item.prev===tail && item.hash===executionDigest(item));
+      tail = item.hash;
+    }
+  }
+  check(seq===head.seq && tail===head.hash);
+  return {request_id:key,seq,hash:tail,saved_seq,saved_hash,pending:r.pending_records ?? 0};
 }

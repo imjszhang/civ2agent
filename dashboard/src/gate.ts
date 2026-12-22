@@ -114,6 +114,10 @@ export class Gate {
   // A confirmation left open across a server restart must not match a new first holder.
   private writes = 0;
   epoch(): string { this.expire(); return this.revision + "/" + this.writes; }
+  idleForRestart(epoch: string) {
+    return this.epoch() === epoch && !this.current && !this.holder && !this.sideWrites && !this.pending.size && !this.broken &&
+      (!this.desktop || this.desktop.phase === "background");
+  }
   private revision = randomInt(1, 2 ** 48);
 
   constructor(

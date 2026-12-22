@@ -1,3 +1,4 @@
+import { verifiedExit } from "../src/lifecycle-receipt.js";
 import { strict as assert } from "node:assert";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -389,7 +390,8 @@ test("protect is restricted to a live owned match and stale management operation
 
 const menu = (n: number, changes: CliResult = {}) => ({
   ok: true, game_pid: 42, turn: 4, in_game: true, dialog_id: "42-" + n,
-  dialog: { title: "advisor " + n, buttons: ["确定"] },
+  dialog: { title: "advisor " + n, text:"", window:100+n, kind:"controls", via:"game",
+    options:[{index:0,text:"取消"},{index:1,text:"确定"}] },
   city_window: { modal: true, city: null, name: null }, tax_window: null, lease: { client: "client" }, ...changes,
 });
 const modal = (n: number, turn_after = 4) => ({
@@ -741,6 +743,46 @@ for (const record_mode of ["managed", "generic"] as const) {
     assert.equal(a.control("status").status, "active");
   });
 }
+
+test("corroborated turn readback keeps a vanishing report pending until a fresh clear board and one save", async t => {
+  const report = {city_window:null, tax_window:null, dialog:{title:"国防部长", text:"部队伤亡情况",
+    window:101, kind:"controls", via:"game", options:[{index:0,text:"伤亡统计时间轴"},{index:1,text:"确定"}]}};
+  const a = await managed(t, {...modal(1), ...report, raw_ok:true, raw_error:null,
+    turn_readback:"menu_after_timeout"});
+  const advance = structuredClone(a.gate.writeStatus("advance").requested_write);
+  assert.equal(advance?.effect, "applied");
+  assert.equal((await a.register(1, "from-receipt")).ok, false);
+  const read = await a.observe(1, report);
+  assert.equal(read.checkpoint_pending, true);
+  assert.deepEqual(read.window_actions, ["respond"]);
+  a.setMenu(raw(menu(2, clear)));
+  const stale = await a.register(1, "vanished");
+  assert.deepEqual([stale.error, stale.registered, stale.dispatched], ["stale_dialog",false,false]);
+  assert.equal(a.gate.writeStatus("vanished").requested_write, null);
+  const board = await a.observe(2, clear);
+  assert.equal(board.checkpoint_pending, true);
+  assert.deepEqual(board.window_actions, []);
+  const save = await a.mutate(a.p, "settle_checkpoint", a.lease, {request_id:"save",turn:4}, async () => {
+    const latest_save = "T0004.SAV";
+    write(a.session, {...a.active, turn:4, saved_turn:4, latest_save, saved_seq:142, saved_hash:sha("advance")});
+    return {ok:true, id, instance_id, turn:4, game_pid:42, verified:true, latest_save};
+  });
+  assert.equal(save.verified, true, JSON.stringify(save));
+  assert.equal(a.control("status").status, "active");
+  assert.deepEqual(a.gate.writeStatus("advance").requested_write, advance);
+  assert.equal((await a.observe(3, clear)).checkpoint_pending, false);
+});
+
+test("a timeout marker and a later clear board cannot upgrade an unknown turn result", async t => {
+  const a = await managed(t, {ok:false, raw_ok:true, error:"unconfirmed", observation_error:"timeout",
+    action_applied:null, effect:"unknown", turn_after:4, requires_response:null, turn_readback:"menu_after_timeout"});
+  await a.observe(2, clear);
+  const save = await a.mutate(a.p, "settle_checkpoint", a.lease, {request_id:"save",turn:4},
+    async () => assert.fail("saved unresolved arrival"));
+  assert.equal(save.ok, false);
+  assert.equal(a.gate.writeStatus("advance").requested_write?.effect, "unknown");
+  assert.equal(a.control("status").recovery_required, true);
+});
 
 test("first state verification never registers a rates operation which the scope cannot dispatch", async t => {
   const f = fixture(t), a = f.gateway();
@@ -1258,7 +1300,7 @@ const prompt = (n:number, changes:CliResult={}) => ({
   ...clear,dialog_id:"42-"+n,dialog:{title:"通知"+n,text:"消息"+n,kind:"controls",via:"game",
     window:100+n,options:[{index:0,text:"确定"}],...changes},
 });
-async function changing(t: TestContext, command="end-turn") {
+async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{dialog:CliResult;dialog_id:string;city_window:null;tax_window:null}=prompt) {
   const f=fixture(t), a=f.gateway();
   const active = {...base,record_mode:"managed",saved_turn:turn,saved_seq:0,saved_hash:""};
   const g=a.grant("test",{record_mode:"managed"});
@@ -1289,7 +1331,7 @@ async function changing(t: TestContext, command="end-turn") {
     id,instance_id,turn,action_request_id:key,action,parameters});
   const initial={ok:false,error:"modal_open",raw_ok:false,raw_error:"modal_open",effect:"unknown",
     dispatched:true,action_applied:null,acknowledgement:false,requires_response:true,
-    turn_before:turn,turn_after:turn,turn_advanced:false,...prompt(1)};
+    turn_before:turn,turn_after:turn,turn_advanced:false,...panel(1)};
   const params=command==="produce"?{city:1}:{};
   assert.equal((await register("advance",params,command)).registered,true);
   const start=await a.mutate(p,command,lease,{...params,request_id:"advance"},async()=>{
@@ -1300,7 +1342,7 @@ async function changing(t: TestContext, command="end-turn") {
   });
   assert.equal(start.pending_window_request,"advance",JSON.stringify(start));
   const screen=(n:number,changes:CliResult={})=>({ok:true,game_pid:42,in_game:true,turn,lease:{client:"client"},
-    ...prompt(n),...changes});
+    ...panel(n),...changes});
   const observe=(n:number,changes:CliResult={})=>{
     const fn=raw(screen(n,changes));
     a.setMenu(fn);
@@ -1315,12 +1357,12 @@ async function changing(t: TestContext, command="end-turn") {
       assert.equal(env.target.id,args.dialog_id);
       assert.equal(env.tail,hash);
       const common={source,request_id:key,command:"respond"};
-      append({kind:"intent",...common,context:{dialog:prompt(n).dialog},args,...(!page && {
+      append({kind:"intent",...common,context:{dialog:panel(n).dialog},args,...(!page && {
         action_digest:fingerprint("mcp","respond",{...args,id,instance_id,turn})})});
       const row={ok:!stale,dispatched:!stale,action_applied:!stale,acknowledgement:false,raw_ok:!stale,
         requires_response:!!next,turn_before:turn,turn_after:end,turn_advanced:end>turn,
         ...(stale?{error:"stale_dialog",raw_error:"stale_dialog",effect:"blocked",expired_dialog_id:args.dialog_id}:
-          {raw_error:null,effect:"applied"}),...(next?prompt(next):clear)};
+          {raw_error:null,effect:"applied"}),...(next?panel(next):clear)};
       append({kind:"result",...common,...row});
       if(end>turn)append({kind:"arrival",source,turn:end,from_turn:turn,request_id:key});
       if(!next || end>turn)append({kind:"resolution",source,request_id:"advance",observed_turn:end,
@@ -1508,4 +1550,108 @@ test("an administrator's verified close never creates a player switch or a secon
   assert.equal(b.grant("deny2",{record_mode:"managed",id,generation:status.generation}).ok,false);
   assert.equal(b.grant("next",{task_id:"b"}).ok,true);
   assert.equal(b.gate.writeStatus().last_write?.request_id,"manual");
+});
+
+async function interruptedExit(t:TestContext) {
+  const a=await changing(t);
+  rmSync(path.join(a.dir,"executions","T0004.jsonl")); // changing() creates an empty next-turn placeholder.
+  assert.equal(a.control("revoke",{request_id:"rev",generation:a.g.generation}).granted,false);
+  const lease=a.gate.claim("operator","mcp").lease as string;
+  const latest_save=base.latest_save,dir=path.join(a.dir,"saves");
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(path.join(dir,latest_save),"save");
+  const recovered={...a.active,restored_instance:instance_id,status:"interrupted",
+    progress_gap:true,interruption:"result_unverified",save_receipts:{[latest_save]:{bytes:4,sha256:sha("save")}}};
+  const response={ok:true,id,instance_id,turn,game_pid:42,latest_save,active:false,record_seq:2,
+    saved:false,unlocked:true,exited:true,restored:true,progress_gap:true,status:"interrupted",
+    pending_records:1,record_error:"result_unverified",interruption:"result_unverified",
+    files:{verified:true,checked:2,total:2}};
+  const log=path.join(a.dir,"log.jsonl");
+  const record={command:"session recover-exited",request_id:"exit",session_id:id,instance_id,response};
+  const result=await runMutation(a.gate,"recover_exited",lease,"mcp",async()=>{
+    rmSync(a.lock);
+    write(a.session,recovered);
+    writeFileSync(log,JSON.stringify(record)+"\n");
+    return response;
+  },undefined,"exit",{id,instance_id});
+  assert.equal(result.ok,true);
+  assert.equal(a.gate.release(lease,"mcp").ok,true);
+  return {...a,log,record,recovered};
+}
+
+test("verified exit retires only the interrupted instance and never proves the earlier operation",async t=>{
+  const a=await interruptedExit(t);
+  assert.equal(verifiedExit(a.dir,a.gate,a.recovered).seq,2);
+  for (const v of [a,a.gateway()]) {
+    const st=v.control("status");
+    assert.equal(st.status,"interrupted",JSON.stringify(st));
+    assert.equal(st.restored,true);
+    assert.equal(st.progress_gap,true);
+    assert.equal((st.exit as CliResult).seq,2);
+    assert.equal((st.exit as CliResult).pending,1);
+    assert.equal(v.gate.writeStatus("advance").requested_write?.effect,"unknown");
+    assert.equal(v.grant("same",{record_mode:"managed",id,generation:a.g.generation}).ok,false);
+    assert.equal(v.grant("protect",{record_mode:"managed",id,generation:a.g.generation,protect:true}).ok,false);
+    assert.equal(v.grant(randomUUID(),{task_id:"fresh"}).ok,true);
+    assert.equal(v.gate.writeStatus().last_write?.request_id,"exit");
+  }
+});
+
+test("wrong restoration, PID, lost receipt, changed tail or missing save keep the barrier",async t=>{
+  const a=await interruptedExit(t);
+  assert.equal(verifiedExit(a.dir,a.gate,a.recovered).seq,2);
+  function blocked(){
+    assert.equal(a.control("status").status,"recovery_required");
+    assert.equal(a.grant("new",{task_id:"b"}).ok,false);
+  }
+  for(const patch of [{game_pid:70},{pending_records:0},{files:{verified:true,checked:1,total:2}},
+      {exited:false},{active:true},{unlocked:false},{restored:false},{record_seq:0},{saved:true}]) {
+    write(a.log,{...a.record,response:{...a.record.response,...patch}});
+    blocked();
+  }
+  write(a.log,{...a.record,request_id:"other"});blocked();
+  write(a.log,a.record);
+  write(a.lock,{id,instance_id,dir:a.dir});blocked();rmSync(a.lock);
+  write(a.session,{...a.recovered,restored_instance:"7".repeat(32)});blocked();write(a.session,a.recovered);
+  const save=path.join(a.dir,"saves",base.latest_save);
+  writeFileSync(save,"bad");blocked();writeFileSync(save,"save");
+  const file=path.join(a.dir,"executions","T0003.jsonl");
+  writeFileSync(file,readFileSync(file,"utf8").replace("通知1","通知2"));blocked();
+});
+
+const palacePanel = (n:number) => n===1 ? prompt(n) : {...clear,dialog_id:"42-"+n,dialog:{
+  title:"奇观",text:n===3?"皇宫改建":"皇宫",kind:"controls",via:"game",film_kind:"palace",scene:n===3?1:0,
+  palace:[1,1,0,1,0,1,4,4,0,n===4?1:0],options:[{index:0,text:"继续"}]}};
+
+test("advisor followed by three palace pages stays on the same verified write until one arrival",async t=>{
+  const a=await changing(t,"end-turn",palacePanel);
+  for(const n of [1,2,3,4]) {
+    const seen=await a.observe(n);
+    assert.deepEqual(seen.window_actions,["respond"]);
+    assert.equal(seen.pending_window_request,"advance");
+    assert.equal("window" in (seen.dialog as CliResult),false);
+    const key="step-"+n;
+    assert.equal((await a.register(key,a.answer(n))).registered,true);
+    const r=await a.reply(key,n,n===4?4:3,n===4?0:n+1);
+    assert.equal(r.recovery_required,n!==4,JSON.stringify(r));
+    assert.equal(r.record_error,undefined);
+  }
+  assert.equal(a.records.length,12);
+  assert.equal(a.records.filter(r=>r.kind==="arrival").length,1);
+  assert.equal(a.gate.writeStatus("advance").requested_write?.effect,"unknown");
+  assert.equal(a.gate.writeStatus("advance").requested_write?.resolved,true);
+});
+test("an untyped page, an invalid upgrade and a changed option cannot authorize another response",async t=>{
+  const a=await changing(t);
+  const bare={title:"奇观",text:"皇宫",kind:"controls",via:"game",options:[{index:0,text:"继续"}]};
+  const bad=await a.observe(2,{dialog:bare});
+  assert.deepEqual(bad.window_actions,[]);
+  assert.equal(bad.interface_error,"unsupported_interface");
+  assert.equal((await a.register("bad",a.answer(2))).ok,false);
+  const valid=await a.observe(2,palacePanel(2));
+  assert.deepEqual(valid.window_actions,["respond"]);
+  a.setMenu(raw(a.screen(2,{dialog:{...palacePanel(2).dialog,text:"内容变化"}})));
+  assert.equal((await a.register("changed",a.answer(2))).ok,false);
+  assert.deepEqual((await a.observe(3,palacePanel(3))).window_actions,[]);
+  assert.equal(a.records.length,2);
 });

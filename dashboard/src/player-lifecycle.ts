@@ -12,7 +12,7 @@ import { followWindowHead, windowRefusalHead } from "./arrival-proof.js";
 import { validRequestId } from "./gate.js";
 import type { McpDeps } from "./mcp.js";
 import { fingerprint } from "./journal.js";
-import { administrativePause, verifiedSave, inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
+import { administrativePause, verifiedExit, verifiedSave, inspectSwitch, isSwitch, sealSwitch, type SwitchRequest } from "./lifecycle-receipt.js";
 import { matchesFormat, PlayerScope, type PlayerMemory, type RecordMode, type Run } from "./player.js";
 
 type WindowGuard = { sample?: Sample; target: WindowTarget; prefix: CliResult; native: CliResult; revision: number };
@@ -216,6 +216,10 @@ export class PlayerLifecycle {
     this.persist();
   }
 
+  idleForRestart() {
+    return !this.busy && !this.current && !this.broken && !this.db.tasks.some(task => task.pending);
+  }
+
   authenticate(token: string) {
     if (this.broken || !token) return;
     const grant = this.current;
@@ -233,7 +237,7 @@ export class PlayerLifecycle {
       if (this.broken || t.pending) return true;
       if (!t.memory.match || t.memory.match.pausedSave) return false;
       const state = this.status(t.task_id, t);
-      return state.status !== "ended" || !state.restored;
+      return !["ended","interrupted"].includes(String(state.status)) || !state.restored;
     });
   }
 
@@ -256,8 +260,16 @@ export class PlayerLifecycle {
         const dir = path.join(this.deps.gamesDir, id);
         const row = read(path.join(dir, "session.json"));
         if (row.id !== id || row.instance_id !== instance_id || row.game_pid !== game_pid ||
-            row.created !== task?.created || row.title !== title || !matchesFormat(dir, row, task.record_mode) ||
-            row.progress_gap || row.turn !== turn) throw Error();
+            row.created !== task?.created || row.title !== title || !matchesFormat(dir, row, task.record_mode)) throw Error();
+        const active = path.join(this.deps.gamesDir, ".active");
+        if (row.status === "interrupted") {
+          if (grant || match.pausedSave || task.pending || Math.abs(row.turn-turn)>1 ||
+              (existsSync(active) && read(active).id===id)) throw Error();
+          const exit = verifiedExit(dir,gate,row);
+          return {...result, status:"interrupted", progress_gap:true, restored:true, exit,
+            turn:row.turn, latest_save:row.latest_save, held_by_task:false, verification_required:null};
+        }
+        if (row.progress_gap || row.turn !== turn) throw Error();
         if (task?.debt?.revoked && !view.recovery_required && !grant) throw Error();
         if (task?.protection && !match.pausedSave) {
           const mark = task.protection;
@@ -266,7 +278,6 @@ export class PlayerLifecycle {
               mark.turn!==turn || mark.close || !verifiedSave(dir,row)) throw Error();
         }
         if (save(row.latest_save, turn)) result.latest_save = row.latest_save;
-        const active = path.join(this.deps.gamesDir, ".active");
         if (row.status === "ended" && ["victory", "defeat"].includes(row.outcome)) {
           result.status = "ended";
           result.outcome = row.outcome;
@@ -490,7 +501,7 @@ export class PlayerLifecycle {
         if (task?.debt || task?.protection_only && (args.protect!==true || args.generation!==task.generation ||
             status.status!=="active" || task.protection && this.deps.gate.writeStatus().last_write?.request_id!==task.protection.reply))
           return denied("recovery_required");
-        if (args.id !== status.id || status.status === "ended") return denied("wrong_game");
+        if (args.id !== status.id || status.status === "ended" || status.status === "interrupted") return denied("wrong_game");
         if (args.protect === true && status.status !== "active") return denied("wrong_game");
         const journal = this.deps.gate.writeStatus();
         if (status.status === "recovery_required" || this.deps.gate.desktopPaused || journal.journal_error ||
@@ -608,6 +619,9 @@ export class PlayerLifecycle {
         if (g.checkpoint) delete g.checkpoint.observed;
         return { ...denied("stale_dialog"), registered: false, action_request_id: request, action_digest };
       }
+      if (target.action === "respond" && (!g.observation?.sample ||
+          g.observation.sample.signature !== windowSample(menu,match.game_pid,true)?.signature))
+        return denied("recovery_required");
       if (target.action !== observed.action || target.modal !== observed.modal || target.name !== observed.name ||
           (target.modal === false && !g.scope.matchesCity(observed.city, observed.name, target.city)))
         return denied("recovery_required");
@@ -697,6 +711,7 @@ export class PlayerLifecycle {
       let intent: SwitchRequest | undefined;
       let guard: WindowGuard | undefined;
       let sample: Sample | undefined;
+      let unsupported = false;
       let nativeResult: CliResult | undefined;
       const result = await authorize(async input => {
         // Re-check after async identity checks, immediately before reserving the write.
@@ -754,10 +769,14 @@ export class PlayerLifecycle {
         }
         const response = await run(input);
         if (guard) nativeResult = response;
-        if (name === "dialog" && task.memory.match)
-          sample = windowSample(response, task.memory.match.game_pid, true);
+        if ((name === "dialog" || actions.has(name)) && task.memory.match) {
+          const current = windowSample(response, task.memory.match.game_pid, true);
+          if (name === "dialog") sample = current;
+          unsupported = (response.dialog != null || response.tax_window != null) && !current;
+        }
         return response;
       });
+      if (unsupported) result.interface_error = "unsupported_interface";
       if (name === "claim" && result.ok) {
         // Renewing the same lease from another transport must not transfer
         // the old transport's right to complete a lost lifecycle call.
@@ -778,7 +797,7 @@ export class PlayerLifecycle {
           // A journal conflict must not consume a new generation which may
           // belong to a different, as yet unverified interaction.
           const cursor = checkpoint ?? (this.deps.gate.writeStatus().recovery_required && !task.debt ? {latestWindow: 0} : g.cursor);
-          const target = dialogTarget(result, match, cursor);
+          const target = unsupported ? undefined : dialogTarget(result, match, cursor);
           if (checkpoint && this.checkpointLive(g, checkpoint)) checkpoint.observed = target;
           g.observation = { epoch: this.deps.gate.epoch(), turn: match.turn, target, sample, clear, via: transportLive };
           if (task.debt && !task.debt.revoked && !g.stopping && !g.rotating && !g.protect && !checkpoint &&

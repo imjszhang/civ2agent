@@ -870,3 +870,29 @@ function toolNames(body: string): string[] {
   }
   return [];
 }
+
+test("restart needs a fresh read of the independently running process under the same lock", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "civ2-restart-"));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const script = path.join(dir,"live.mjs"), file = path.join(dir,".active");
+  const id="sample", instance_id="a".repeat(32);
+  const lock={id,instance_id,dir:path.join(dir,id)};
+  const run = await startDashboard(options("127.0.0.1","",script,dir));
+  let stopped=false;
+  t.after(async()=>{ if(!stopped) await run.close(); });
+  await writeFile(file,"bad");
+  assert.equal(await run.requestShutdown(),false);
+  await writeFile(file,JSON.stringify(lock));
+  const session={id,instance_id,status:"active",game_pid:123};
+  const game={running:true,in_game:true,game_pid:123,process_independent:true};
+  const live={ok:true,active:true,session,game};
+  for (const row of [{...live,active:false},{...live,session:{...session,instance_id:"other"}},
+      ...[{running:false},{in_game:false},{game_pid:124},{process_independent:undefined},
+        {process_independent:false},{process_independent:1}].map(change=>({...live,game:{...game,...change}}))]) {
+    await writeFile(script,"console.log(JSON.stringify("+JSON.stringify(row)+"))");
+    assert.equal(await run.requestShutdown(),false);
+  }
+  await writeFile(script,"console.log(JSON.stringify("+JSON.stringify(live)+"))");
+  stopped=await run.requestShutdown();
+  assert.equal(stopped,true);
+});

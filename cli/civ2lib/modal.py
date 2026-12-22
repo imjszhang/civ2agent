@@ -8,33 +8,157 @@ from civ2lib.record_check import ARGUMENTS, check
 ORIGINS = ("end-turn", "activate", "produce", "found-city", "move", "goto", "order", "revolt")
 
 
+def _number(value, low=0):
+    return type(value) is int and low <= value < 2**53
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def dialog_type(box):
+    """Native game pages. Do not synthesize or require a HWND on a tagged in-game page."""
+    if not isinstance(box, dict) or box.get("via") != "game" or box.get("kind") not in ("controls", "list"):
+        return
+    opts = box.get("options")
+    if (("window" in box and not _number(box["window"], 1)) or not isinstance(opts, list)
+            or not all(isinstance(o, dict) and _number(o.get("index")) and _text(o.get("text"))
+                       and type(o.get("disabled", False)) is bool for o in opts)
+            or len({o["index"] for o in opts}) != len(opts) or not any(not o.get("disabled") for o in opts)):
+        return
+    if not {"film_kind", "page_kind"}.intersection(box):
+        if "window" in box and "scene" not in box and "palace" not in box:
+            return box["kind"]
+        return
+    if (box["kind"] != "controls" or len(opts) != 1 or opts[0]["index"] != 0 or set(opts[0]) != {"index", "text"}
+            or set(box) - {"title", "text", "via", "kind", "window", "options", "dialog_id",
+                           "film_kind", "page_kind", "scene", "palace"}
+            or not _text(box.get("title")) or not isinstance(box.get("text"), str)):
+        return
+    if "page_kind" in box:
+        if (opts[0]["text"] == "关闭" and not {"window", "film_kind", "scene", "palace"}.intersection(box)
+                and (box["page_kind"] == "pedia" or box["page_kind"] == "intelligence" and not box["text"])):
+            return box["page_kind"]
+        return
+    if opts[0]["text"] != "继续" or not _text(box["text"]):
+        return
+    film = box["film_kind"]
+    if film == "palace":
+        levels = box.get("palace")
+        if (type(box.get("scene")) is int and box["scene"] in (0, 1) and isinstance(levels, list)
+                and len(levels) == 10 and all(_number(x) and x <= 255 for x in levels)):
+            return film
+    elif film in ("wonder", "movie") and "window" in box and "scene" not in box and "palace" not in box:
+        return film
+
+
 def prompt(view, pid):
-    """Match windowSample(..., true) on the native dialog, including options and handle."""
+    """Match windowSample(..., true) on native observations and the pre-dispatch v2 context."""
     key, box = view["dialog_id"], view["dialog"]
-    check(type(pid) is int and pid > 0 and isinstance(key, str)
-          and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key)
+    check(_number(pid, 1) and isinstance(key, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key)
           and not view.get("unidentified_modal") and not view.get("desktop_paused"), "invalid dialog")
     serial = int(key.split("-")[1])
     city = view.get("city_window")
-    check(serial <= 2**53-1 and isinstance(box, dict) and box.get("dialog_id", key) == key
-          and box.get("via") == "game" and box.get("kind") in ("controls", "list")
-          and type(box.get("window")) is int and 0 < box["window"] < 2**53
-          and view.get("tax_window") is None and (city is None or isinstance(city, dict)
-          and city.get("modal") is True and city["city"] is None and city["name"] is None), "ambiguous dialog")
-    opts = box["options"]
-    check(isinstance(opts, list) and all(isinstance(o, dict) and type(o["index"]) is int
-          and 0 <= o["index"] < 2**53 and isinstance(o["text"], str) and o["text"].strip() for o in opts)
-          and len({o["index"] for o in opts}) == len(opts) and any(not o.get("disabled") for o in opts),
-          "invalid dialog options")
+    surface = dialog_type(box)
+    check(surface and _number(serial) and box.get("dialog_id", key) == key and view.get("tax_window") is None
+          and (city is None or isinstance(city, dict) and
+               (city.get("modal") is True and city["city"] is None and city["name"] is None
+                or city.get("modal") is False and _number(city.get("city")) and _text(city.get("name")))),
+          "unsupported interface")
     data = [key, dict(box, dialog_id=key), city, None]
     sig = hashlib.sha256(json.dumps(data, ensure_ascii=False, allow_nan=False,
                                     separators=(",", ":"), sort_keys=True).encode()).hexdigest()
-    return dict(id=key, serial=serial, action="respond", signature=sig, handle=box["window"])
+    target = dict(id=key, serial=serial, action="respond", signature=sig, surface=surface)
+    if city is not None and city["modal"] is False:
+        target["under"] = dict(city=city["city"], name=city["name"])
+    if "window" in box:
+        target["handle"] = box["window"]
+    if surface == "list":
+        content = {k: v for k, v in box.items() if k not in ("dialog_id", "selected", "default")}
+        target["list_hash"] = hashlib.sha256(json.dumps(content, ensure_ascii=False, allow_nan=False,
+                                                        separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+    if surface == "palace":
+        target.update(scene=box["scene"], palace=box["palace"])
+    return target
+
+
+def can_leave(target):
+    return target["surface"] != "palace" or target["scene"] == 0
+
+
+def prompt_ended(before, view, pid, advanced):
+    if (not can_leave(before) or view["dialog"] is not None or view["tax_window"] is not None
+            or view["requires_response"] is not False or view.get("unidentified_modal") or view.get("desktop_paused")):
+        return False
+    city, key = view["city_window"], view["dialog_id"]
+    if city is None:
+        return key is None
+    return (not advanced and "under" in before and isinstance(city, dict) and city.get("modal") is False
+            and _number(city.get("city")) and city == dict(before["under"], modal=False) and isinstance(key, str)
+            and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key) and before["serial"] < int(key.split("-")[1]) < 2**53)
+
+
+def _newer(old, target):
+    return old["serial"] < target["serial"] and old["id"].split("-")[0] == target["id"].split("-")[0]
 
 
 def follows(old, target):
-    return old == target or (old["serial"] < target["serial"] and old["handle"] != target["handle"]
-                             and old["id"].split("-")[0] == target["id"].split("-")[0])
+    if old == target:
+        return True
+    if not (_newer(old, target) and can_leave(old) and can_leave(target)) or old.get("under") != target.get("under"):
+        return False
+    if old["surface"] == target["surface"] and old["surface"] in ("palace", "pedia", "intelligence"):
+        return False
+    if "handle" in old and "handle" in target:
+        return old["handle"] != target["handle"]
+    return old["surface"] != target["surface"]
+
+
+def palace_upgraded(before, after, part):
+    old, new = before.get("palace"), (after or {}).get("palace")
+    if (type(part) is not int or not 0 <= part < 18 or not isinstance(old, list)
+            or len(old) != 10 or any(type(x) is not int or not 0 <= x <= 255 for x in old)):
+        return False
+    expected = old.copy()
+    if part < 10:
+        expected[part] += 1
+    else:
+        expected[8] |= 1 << (part - 10)
+    return new == expected and new != old
+
+
+def response_follows(before, target, result):
+    if result["effect"] == "partial":
+        return (before["surface"] == target["surface"] == "list" and result["raw_ok"] is True
+                and target["handle"] == before["handle"] and before["list_hash"] == target["list_hash"]
+                and before.get("under") == target.get("under")
+                and _number(result["dialog"].get("selected"))
+                and any(o["index"] == result["dialog"]["selected"] and not o.get("disabled")
+                        for o in result["dialog"]["options"]) and (_newer(before, target) or before == target))
+    if result["effect"] != "applied" or not _newer(before, target):
+        return False
+    if before["surface"] == target["surface"] == "palace":
+        if before["scene"] == 0:
+            return target["scene"] == 1 and before["palace"] == target["palace"] and "palace_part" not in result
+        # V2 stores the two public states. The live path additionally binds the actual part number.
+        parts = [result["palace_part"]] if "palace_part" in result else range(18)
+        return target["scene"] == 0 and any(palace_upgraded(before, target, p) for p in parts)
+    return follows(before, target)
+
+
+def arrival(before, view, pid):
+    """A turn change does not authorize an unrecognized next interface."""
+    key, city, tax = view["dialog_id"], view["city_window"], view["tax_window"]
+    if (not isinstance(key, str) or not re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key)
+            or not before["serial"] < int(key.split("-")[1]) < 2**53
+            or view.get("unidentified_modal") or view.get("desktop_paused")):
+        return False
+    if view["dialog"] is not None:
+        target = prompt(view, pid)
+        return follows(before, target)
+    return (isinstance(city, dict) and city.get("modal") is True and _number(city.get("city"))
+            and _text(city.get("name")) and tax is None or city is None and isinstance(tax, dict)
+            and _number(tax.get("max_rate")) and tax["max_rate"] <= 10)
 
 
 def origin(rows, proof):
@@ -57,8 +181,11 @@ def origin(rows, proof):
 def only_confirmation(view, args):
     box = view["dialog"]
     opts = box["options"]
-    return (box["kind"] == "controls" and len(opts) == 1 and opts[0]["text"] == "确定"
-            and not opts[0].get("disabled") and not box.get("edits") and not box.get("input")
+    kind = dialog_type(box)
+    return ((kind == "controls" and len(opts) == 1 and opts[0]["text"] == "确定"
+             and "checked" not in opts[0] and "buttons" not in box
+             or kind in ("palace", "wonder", "movie", "pedia", "intelligence"))
+            and not opts[0].get("disabled") and "edits" not in box and "input" not in box
             and type(args.get("option")) is int and args["option"] == opts[0]["index"]
             and set(args) == {"option", "dialog_id"})
 
@@ -97,16 +224,14 @@ def replay(rows, proof, *, final_turn=None, arrival_prompt=False):
                    and row["raw_error"] == "modal_open") and (not page or only_confirmation(intent["context"], args)),
               "wrong response target")
         if final:
+            check(can_leave(before), "incomplete palace action")
             if arrival_prompt:
-                check(final_turn == turn+1 and row["dialog_id"], "unverified arrival prompt")
+                check(final_turn == turn+1 and arrival(before, row, pid), "unverified arrival prompt")
             else:
-                check(all(row[k] is None for k in ("dialog_id", "dialog", "city_window", "tax_window")), "window remains")
+                check(prompt_ended(before, row, pid, final_turn != turn), "unexpected window after response")
         else:
             target = prompt(row, pid)
-            selected = (row["effect"] == "partial" and row["raw_ok"] is True and row["dialog"]["kind"] == "list"
-                        and target["handle"] == before["handle"]
-                        and (target == before or target["serial"] > before["serial"]))
-            check(selected or target != before and follows(before, target), "window did not change")
+            check(response_follows(before, target, row), "window did not change")
     return target, last, page
 
 

@@ -200,6 +200,16 @@ def _verify_window_step(rows, proof, seq, mode, session):
                 and result["ok"] is True and result["action_applied"] is True
                 and result["effect"] in ("applied", "partial") and rows[-n-1]["kind"] == "result"
                 and rows[-n-1]["dialog_id"] == proof["target"], "disconnected window reply")
+    if result["command"] == "respond":
+        before = modal.prompt(snap, pid)
+        require(before == modal.prompt(rows[-n-1], pid), "changed window reply")
+        if result["dialog"] is not None:
+            require(modal.response_follows(before, modal.prompt(result, pid), result), "invalid window response")
+        else:
+            require(result["effect"] == "applied" and modal.can_leave(before)
+                    and (final or modal.arrival(before, result, pid)), "incomplete window reply")
+    elif not final:
+        require(modal.can_leave(modal.prompt(result, pid)), "unexpected palace stage")
     if final:
         end = rows[-1]
         require(end["kind"] == "resolution" and end["request_id"] == root and end["source"] == "mcp"
@@ -283,6 +293,46 @@ def _verify_protection(rows, mark, session, files):
                 "unverified administration receipt")
 
 
+def _verify_exit(files, session, marker):
+    """Only attest restoration. An interrupted tail may still contain an
+    unknown action, which can never become a continuation checkpoint."""
+    rows = archive.record_check.ordered_rows(files, session["id"], mode=session["record_mode"])
+    pending = len(archive.record_check.unresolved(rows))
+    key = marker["request_id"]
+    require(isinstance(key, str) and key and session["status"] == "interrupted"
+            and session["progress_gap"] is True and session["restored_instance"] == session["instance_id"]
+            and session["turn"] == session["saved_turn"] and marker == dict(
+                request_id=key, seq=len(rows), hash=rows[-1]["hash"] if rows else "", pending=pending,
+                saved_seq=session["saved_seq"], saved_hash=session["saved_hash"]), "unverified exit")
+    match = [e for e in map(json.loads, files["log.jsonl"].splitlines()) if e.get("request_id") == key]
+    require(len(match) == 1 and match[0]["command"] == "session recover-exited"
+            and match[0]["session_id"] == session["id"] and match[0]["instance_id"] == session["instance_id"],
+            "unknown recovery request")
+    result = match[0]["response"]
+    saved = result["files"]
+    require(all(result[k] is True for k in ("ok", "exited", "restored", "unlocked", "progress_gap"))
+            and result["active"] is False and result["saved"] is False and not result.get("already_recovered")
+            and not any(result.get(k) for k in ("warning", "warnings", "save_error"))
+            and result["record_seq"] == len(rows) and result.get("pending_records", 0) == pending
+            and result.get("record_error") == ("result_unverified" if pending else None)
+            and all(result[k] == session[k] for k in
+                    ("id", "instance_id", "game_pid", "turn", "latest_save", "status", "interruption"))
+            and saved["verified"] is True and saved["checked"] == saved["total"] > 0
+            and not saved.get("warning") and not saved.get("note"), "unconfirmed exit")
+    return key
+
+
+class InterfaceProofError(ValueError):
+    """The transfer succeeded, but the interface history did not verify."""
+
+
+def _check_interface(verify, *args):
+    try:
+        verify(*args)
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise InterfaceProofError("unverified interface") from exc
+
+
 def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
@@ -294,6 +344,21 @@ def sync(url, token, payload, root, host):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
+        if payload.get("phase") == "evidence":
+            # A failed UI proof can still have a valid immutable public prefix.
+            # Bind it to the revoked session. Never label this as verified
+            # progress, protection, or a checkpoint.
+            require(not {"exit", "refusal", "protection", "modal_step", "window_step"}.intersection(payload)
+                    and seq > 0 and s["id"] == gid and s["created"] == payload["created"]
+                    and s["game_pid"] == payload["game_pid"] and s["instance_id"] == payload["instance_id"]
+                    and s["turn"] == turn and s["status"] == "active", "unbound raw evidence")
+            return
+        if "exit" in payload:
+            require(payload.get("phase") == "reconcile" and s["turn"] == turn and head["seq"] == seq
+                    and not {"refusal", "protection", "modal_step", "window_step"}.intersection(payload),
+                    "invalid exit phase")
+            _verify_exit(files, s, payload["exit"])
+            return
         if "protection" in payload:
             require(payload["phase"] in ("protect", "close_game", "final") and s["turn"] == turn,
                     "invalid protection phase")
@@ -301,17 +366,17 @@ def sync(url, token, payload, root, host):
         if "refusal" in payload:
             require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
                     and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
-            _verify_refusal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode,
+            _check_interface(_verify_refusal, archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode,
                             payload.get("modal_step", {}).get("request"))
         if "modal_step" in payload:
             require("window_step" not in payload and payload.get("phase") in ("record", "checkpoint")
                     and s["turn"] == turn, "invalid modal phase")
-            _verify_modal(archive.record_check.ordered_rows(files, gid, mode=mode), payload["modal_step"], seq, mode, s)
+            _check_interface(_verify_modal, archive.record_check.ordered_rows(files, gid, mode=mode), payload["modal_step"], seq, mode, s)
         if "window_step" in payload:
             step = payload["window_step"]
             require("refusal" not in payload and payload.get("phase") == ("checkpoint" if step["final"] else "record")
                     and s["turn"] == turn, "invalid window phase")
-            _verify_window_step(archive.record_check.ordered_rows(files, gid, mode=mode), step, seq, mode, s)
+            _check_interface(_verify_window_step, archive.record_check.ordered_rows(files, gid, mode=mode), step, seq, mode, s)
         # A result with an unknown effect cannot authorize handoff.
         if payload.get("phase") not in ("start_game", "record", "checkpoint"):
             rows = archive.record_check.ordered_rows(files, gid, mode=mode)
@@ -333,6 +398,8 @@ def sync(url, token, payload, root, host):
                        version=location.parent.name, retained=len(meta["retained"]), executions=meta["executions"],
                        created=meta["created"], instance_id=session.get("instance_id"), record_mode=mode,
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
+        if payload.get("phase") == "evidence":
+            receipt.update(raw_only=True, game_pid=session["game_pid"])
         if "refusal" in payload:
             receipt["verified_refusal"] = payload["refusal"]["request_id"]
         if "window_step" in payload:
@@ -346,7 +413,9 @@ def sync(url, token, payload, root, host):
                 receipt["pause_continuity_sha256"] = _pause_digest({k: v for k, v in snapshot.items() if k != "notice"})
         if "protection" in payload:
             receipt["verified_protection"] = payload["protection"]["reply"]
-        if session["status"] == "paused":
+        if "exit" in payload:
+            receipt.update(verified_exit=payload["exit"]["request_id"], game_pid=session["game_pid"])
+        if session["status"] == "paused" or "exit" in payload:
             receipt["save_sha256"] = hashlib.sha256(files["saves/" + session["latest_save"]]).hexdigest()
         return receipt
     return archive.retry(once)
@@ -392,11 +461,6 @@ def verify_local(root, payload, host):
     ended = meta["status"] == "ended" and session.get("outcome") in ("victory", "defeat")
     mode = _mode(payload)
     _format(session, mode)
-    require(head["format"] == "v2" and session.get("lifecycle") == 1 and not session.get("progress_gap")
-            and (meta["status"] in ("active", "paused") or ended), "not verifiable")
-    rows = archive.record_check.ordered_rows(files, gid, mode=mode)
-    require(not archive.record_check.unresolved(rows)
-            and all(row["turn"] <= meta["turn"] for row in rows), "pending or future action")
     observed = dict(id=gid, title=meta["title"], created=meta["created"],
                     instance_id=session["instance_id"], turn=meta["turn"],
                     sequence=head["seq"], hash=head["hash"], latest_save=session["latest_save"],
@@ -404,6 +468,16 @@ def verify_local(root, payload, host):
     require(all(type(payload[k]) is type(v) and payload[k] == v for k, v in observed.items()),
             "resume point mismatch")
     result = dict(ok=True, status=meta["status"], **observed)
+    if "exit" in payload:
+        require(not historical and "shutdown" not in payload and "protection" not in payload
+                and session["game_pid"] == payload["game_pid"] and head["format"] == "v2"
+                and meta["status"] == "interrupted", "not an interrupted archive")
+        return dict(result, verified_exit=_verify_exit(files, session, payload["exit"]), progress_gap=True)
+    require(head["format"] == "v2" and session.get("lifecycle") == 1 and not session.get("progress_gap")
+            and (meta["status"] in ("active", "paused") or ended), "not verifiable")
+    rows = archive.record_check.ordered_rows(files, gid, mode=mode)
+    require(not archive.record_check.unresolved(rows)
+            and all(row["turn"] <= meta["turn"] for row in rows), "pending or future action")
     if meta["status"] == "paused":
         # read_version already validates the snapshot and save contents, including
         # historical saves, their receipts and the v2 chain. Bind those checks to

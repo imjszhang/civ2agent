@@ -18,6 +18,7 @@ import { createLeaseSync } from "./lease-sync.js";
 import { bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
 import { loadPlayTools } from "./play.js";
 import { createRouter } from "./routes.js";
+import { independentSession } from "./recovery.js";
 import type { GameView, GatewayView, Snapshot } from "./types.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -46,6 +47,7 @@ export type RunningDashboard = {
   port: number;
   url: string;
   close: () => Promise<void>;
+  requestShutdown: () => Promise<boolean>;
 };
 
 function sleep(ms: number) {
@@ -143,9 +145,11 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     desktop,
     options, playTools, gate, mcp, snapshot, clients, send, publish, markWrite,
   });
+  let requests = 0;
   const server = createServer((req, res) => {
     if (stopped) { res.writeHead(503).end(); return; }
-    void route(req, res);
+    requests++;
+    void route(req, res).finally(() => { requests--; });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -171,9 +175,16 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     }
   })();
 
-  return {
+  const dashboard: RunningDashboard = {
     port: bound,
     url: `http://${pageHost}:${bound}`,
+    async requestShutdown() {
+      const epoch = gate.epoch();
+      const idle = () => !stopped && !requests && gate.idleForRestart(epoch) && mcp.idleForRestart();
+      if (!idle() || !await independentSession(options) || !idle()) return false;
+      await dashboard.close();
+      return true;
+    },
     async close() {
       stopped = true;
       desktop.close();
@@ -190,6 +201,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
       });
     },
   };
+  return dashboard;
 }
 
 function optionsFromEnv(): DashboardOptions {
@@ -227,13 +239,17 @@ if (invokedDirectly()) {
   startDashboard(options).then(running => {
     for (const line of listenLines(options.host, running.port)) console.log(line);
     let closing = false;
-    const shutdown = () => {
+    const shutdown = async () => {
       if (closing) return;
       closing = true;
-      void running.close().catch(() => { process.exitCode = 1; });
+      try {
+        if (await running.requestShutdown()) return;
+      } catch { /* an unavailable lock or failed check must keep the gateway alive */ }
+      console.error("尚未确认游戏进程独立、授权已收回且无在途请求，网关保留运行");
+      closing = false;
     };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
   }).catch(error => {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

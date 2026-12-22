@@ -1,4 +1,7 @@
+import { lstatSync } from "node:fs";
+import path from "node:path";
 import { runCli, type CliResult } from "./cli.js";
+import { readActive } from "./follow.js";
 import { callArgs } from "./play.js";
 import { runSession, sessionEnv } from "./session.js";
 
@@ -10,6 +13,21 @@ function record(value: unknown): CliResult {
 
 const wrongGame = { ok: false, error: "wrong_game", reason: "当前对局或回合与预期不符，请重新核对" };
 const unavailable = { ok: false, error: "not_connected", reason: "无法核实游戏现场，请稍后再核对" };
+
+/** The lock can be malformed, or the pipe can be down while the game is
+ * still running. Neither proves the game will survive a terminal restart. */
+export async function independentSession({ gamesDir, session, python }: Options) {
+  const file = lstatSync(path.join(gamesDir, ".active"), {throwIfNoEntry:false});
+  if (!file) return true;
+  if (!file.isFile()) return false;
+  const lock = await readActive(gamesDir);
+  if (!lock?.instance_id || path.resolve(lock.dir)!==path.resolve(gamesDir,lock.id)) return false;
+  const live = await runSession(python, session, gamesDir, ["status","--recovery"], 10_000);
+  const row = record(live.session), game = record(live.game);
+  return live.ok===true && live.active===true && row.id===lock.id && row.instance_id===lock.instance_id &&
+    row.status==="active" && Number.isSafeInteger(row.game_pid) && Number(row.game_pid)>0 &&
+    game.running===true && game.in_game===true && game.game_pid===row.game_pid && game.process_independent===true;
+}
 
 /** Run under the write lock. No cached snapshot, event drain, replay, or lease in the response. */
 export async function inspectGame(options: Options, id: unknown, turn: unknown, lastWrite: CliResult | null, instanceId?: unknown): Promise<CliResult> {

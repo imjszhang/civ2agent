@@ -3,6 +3,8 @@
 import re
 import secrets
 
+from civ2lib import modal
+from civ2lib.board import player_read
 from civ2lib.pipe import fail
 
 TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
@@ -35,7 +37,7 @@ def send(transact, request, connect_s, *, window_action=False):
         value = transact(wire, connect_s=connect_s)
         if isinstance(value, dict) and type(value.get("ok")) is bool:
             # Only the CLI may normalize a refusal into a recoverable outcome.
-            if {"expired_dialog_id", "replaced_dialog_id", "refusal_stage"}.intersection(value):
+            if {"expired_dialog_id", "replaced_dialog_id", "refusal_stage", "turn_readback"}.intersection(value):
                 return fail("cli_fault", "游戏回执包含保留字段，须复核执行结果")
             if "target_guard" in value:
                 if not _bound_refusal(value, request, nonce):
@@ -63,6 +65,14 @@ def observe(transact, connect_s):
     return state
 
 
+def _serial(pid, key):
+    if isinstance(key, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key):
+        value = int(key.split("-")[1])
+        if value < 2**53:
+            return value
+    return 0
+
+
 def expired_window(request, screen):
     """Prove a clear screen or a newer window in the bound process and turn."""
     pid, turn = request.get("expected_pid"), request.get("expected_turn")
@@ -72,15 +82,13 @@ def expired_window(request, screen):
             type(screen.get("game_pid")) is int and screen["game_pid"] == pid and
             type(screen.get("turn")) is int and screen["turn"] == turn and
             not screen.get("desktop_paused") and not screen.get("unidentified_modal") and
-            isinstance(old, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", old) and
-            int(old.split("-")[1]) <= 2**53 - 1 and
+            _serial(pid, old) and
             {"dialog_id", "dialog", "city_window", "tax_window"} <= screen.keys()):
         return False
     windows = [screen[k] for k in ("dialog", "city_window", "tax_window")]
     if new is None:
         return all(w is None for w in windows) and not screen.get("dialog_open")
-    return (isinstance(new, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", new) is not None
-            and int(old.split("-")[1]) < int(new.split("-")[1]) <= 2**53 - 1
+    return (_serial(pid, old) < _serial(pid, new)
             and any(isinstance(w, dict) and w for w in windows))
 
 
@@ -270,6 +278,40 @@ def refusal_effect(name, request, reply, before):
     return "unknown"
 
 
+def _arrival_menu(before, reply, transact, connect_s):
+    """Corroborate a native turn increment after a snapshot timeout, before sealing the result."""
+    pid = before.get("game_pid")
+    if (type(pid) is not int or pid <= 0 or before.get("desktop_paused") or before.get("unidentified_modal")
+            or reply.get("error") is not None or reply.get("dispatched", True) is not True
+            or reply.get("acknowledgement", False) is not False
+            or type(reply.get("game_pid", pid)) is not int or reply.get("game_pid", pid) != pid):
+        return None
+    view = send(transact, {"op": "menu", "timeout_ms": 1200}, connect_s)
+    if (not view["ok"] or not player_read("menu", view) or view["in_game"] is not True
+            or view["game_pid"] != pid or view.get("turn") != reply["turn"]):
+        return None
+    city, tax = view["city_window"], view["tax_window"]
+    if view["dialog"] is city is tax is None:
+        return view if view["dialog_id"] is None else None
+    old = before.get("dialog_id")
+    if ((old is not None and not _serial(pid, old))
+            or _serial(pid, view["dialog_id"]) <= _serial(pid, old)):
+        return None
+    if view["dialog"] is not None:
+        try:
+            if not modal.can_leave(modal.prompt(view, pid)):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+    elif city is not None:
+        if (tax is not None or not city["modal"] or type(city["city"]) is not int or city["city"] < 0
+                or not city["name"] or not city["name"].strip()):
+            return None
+    elif not 0 <= tax["max_rate"] <= 10:
+        return None
+    return view
+
+
 def execute(name, request, connect_s, transact):
     before = observe(transact, connect_s)
     if not before["ok"]:
@@ -295,6 +337,22 @@ def execute(name, request, connect_s, transact):
             return receipt(name, reply, before, reply, "blocked", False)
         return blocked(name, reply, {} if reply.get("error") == "wrong_game" else before)
     sample = observe(transact, 0.3)
+    readback = None
+    if (name == "end-turn" and reply["ok"] and not ack and type(reply.get("turn")) is int
+            and reply["turn"] > before["turn"]):
+        # A contradictory turn can never be an acknowledgement inviting a second input.
+        if (reply["turn"] != before["turn"] + 1 or sample["ok"] and
+                (sample["turn"] != reply["turn"] or not same_process(before, sample))):
+            return receipt(name, reply, before, {}, "unknown", True, observation_error="wrong_game",
+                           turn_after=None, turn_advanced=None)
+        # Both supported timeouts are bare failures. Never discard a
+        # conflicting observation in favour of a later menu.
+        elif (not sample["ok"] and sample.get("error") == "timeout"
+              and sample.keys() <= {"ok", "error", "reason"}):
+            menu = _arrival_menu(before, reply, transact, connect_s)
+            if menu is not None:
+                sample = menu
+                readback = "menu_after_timeout"
     after = sample if sample["ok"] and same_process(before, sample) else {}
     try:
         outcome = effect(name, request, reply, before, after)
@@ -322,4 +380,6 @@ def execute(name, request, connect_s, transact):
         extra["window_resolved"] = bool(before.get(field) and field in after and after[field] is None)
     if not after:
         extra["observation_error"] = sample.get("error", "wrong_game")
+    if readback:
+        extra["turn_readback"] = readback
     return receipt(name, reply, before, after, outcome, sent, acknowledgement=ack, **extra)

@@ -1,7 +1,7 @@
 /** A result with an unknown effect owns the debt. The target of a reply
  * belongs to a fresh observation, never to a mutation of that result. */
 import path from "node:path";
-import { currentPrompt, modalOrigin, responsePrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { arrivalPrompt, promptEnded, currentPrompt, dialogType, modalOrigin, responsePrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
 import { digest, rows, text } from "./arrival-proof.js";
 import type { CliResult } from "./cli.js";
 import { isStoredGame } from "./format.js";
@@ -129,8 +129,10 @@ export function traceModal(root: string, gate: Gate, origin: Anchor,
       const next = windowSample(r,pid,true);
       requireProof(next && responsePrompt(before,next,r,true));
       target = next;
-    } else if (!finish?.prompt) {
-      requireProof(r.dialog_id === null && r.dialog === null && r.city_window === null && r.tax_window === null);
+    } else if (finish?.prompt) {
+      requireProof(end===turn+1 && arrivalPrompt(before,windowSample(r,pid,true),true));
+    } else {
+      requireProof(promptEnded(before,r,pid,end>turn));
     }
   }
   if (finish) {
@@ -152,8 +154,10 @@ export function traceModal(root: string, gate: Gate, origin: Anchor,
 export function onlyConfirmation(menu: CliResult) {
   const dialog = menu.dialog as CliResult;
   const options = dialog?.options as CliResult[];
-  if (dialog?.kind === "controls" && options?.length === 1 && options[0].text === "确定" &&
-      !options[0].disabled && !dialog.edits && !dialog.input && Number.isSafeInteger(options[0].index))
+  const type = dialogType(dialog,true);
+  if (type && type !== "controls" && type !== "list") return 0;
+  if (type === "controls" && options?.length === 1 && options[0].text === "确定" &&
+      !options[0].disabled && !("checked" in options[0]) && !("buttons" in dialog) && !("edits" in dialog) && !("input" in dialog) && Number.isSafeInteger(options[0].index))
     return Number(options[0].index);
 }
 

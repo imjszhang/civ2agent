@@ -1,6 +1,6 @@
 // A player segment is accepted from native MCP receipts, never model prose.
 // Credentials and complete tool payloads must not enter the task or event log.
-import { currentPrompt, modalOrigin, responsePrompt, followWindow, windowSample } from './window-follow.mjs';
+import { arrivalPrompt, promptEnded, currentPrompt, modalOrigin, responsePrompt, followWindow, windowSample } from './window-follow.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -384,6 +384,11 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       return;
     }
     Object.assign(row,summary(name,value));
+    if ((name==='dialog' || actions.has(name)) && (value.interface_error==='unsupported_interface' ||
+        value.error==='unsupported_interface')) {
+      event({...row,unverified:true,interface_error:'unsupported_interface'});
+      return fail('unsupported_interface');
+    }
     if (name==='dialog') {
       confirmedWindow=false;
       // A bare city lock can precede the actual window. A dialog covering
@@ -578,10 +583,16 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         action_digest:registeredDigest,advanced,final,prompt:final && row.requires_response===true,
         ...(!first && {reply:target.id}),dialog_id:value.dialog_id};
       row.pending_window_request=modal.request;
-      if (final) modal=undefined;
+      if (final) {
+        if (modalStep.prompt ? !advanced || !arrivalPrompt(target,windowSample(value,pid)) :
+            !promptEnded(target,value,pid,advanced))
+          return fail('unverified_modal');
+        modal=undefined;
+      }
       else if (!first) {
         const next=windowSample(value,pid);
-        if (!responsePrompt(target,next,value)) return fail('unverified_modal');
+        if (refusal ? (!currentPrompt(target,next) || next.serial<=target.serial) :
+            !responsePrompt(target,next,value)) return fail('unverified_modal');
         modal.target=next;
       }
     }

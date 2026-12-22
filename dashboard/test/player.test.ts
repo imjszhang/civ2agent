@@ -521,7 +521,7 @@ test("MCP registration rechecks the pipe and keeps the original receipt: " + (cl
   const dir = await mkdtemp(path.join(tmpdir(), "civ-window-"));
   const session = { ...base, record_mode: "managed", saved_turn: 3, latest_save: "T0003.SAV" };
   const current = { ok: true, in_game: true, game_pid: base.game_pid, turn: 4, dialog_id: "555-3",
-    dialog: { title: "technology", buttons: ["确定"] }, city_window: null, tax_window: null,
+    dialog: { title: "technology", text: "", kind: "controls", via: "game", window: 72, options: [{index:0,text:"确定"}] }, city_window: null, tax_window: null,
     lease: { client: "segment" } };
   const latest = cleared ? { ...current, dialog: null, dialog_id: null } : current;
   const dll = await fakePipe(req => req.op === "menu" ? latest : { ok: req.op === "lease" });

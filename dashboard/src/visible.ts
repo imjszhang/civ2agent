@@ -19,8 +19,8 @@ function strings(v: unknown) {
 }
 export function visibleDialog(x: unknown): Row | null {
   if (!row(x)) return null;
-  const d = pick(x, "title text window kind default via selected button film_kind scene dialog_id");
-  if (d.title === "外交部·情报报告") d.text = "";
+  const d = pick(x, "title text window kind default via selected button film_kind page_kind scene dialog_id");
+  if (d.page_kind === "intelligence" || d.title === "外交部·情报报告") d.text = "";
   if (Array.isArray(x.options)) d.options = items(x.options, o => pick(o, "text index id selected disabled checked list icon button"));
   if ("buttons" in x) d.buttons = strings(x.buttons);
   if ("edits" in x) d.edits = items(x.edits,e=>pick(e,"index text"));

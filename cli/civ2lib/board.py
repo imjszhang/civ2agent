@@ -62,7 +62,7 @@ def _fields(row, required, optional):
 _DIALOG = dict(title=str, text=str, kind=str, via=str, options=list)
 # dialogs.displayed adds the current dialog_id to a follow-up prompt in
 # respond receipts. The same prompt read directly from the DLL omits it.
-_DIALOG_OPTIONAL = dict(window=int, dialog_id=str, default=int, selected=int, file=str, film_kind=str, scene=int,
+_DIALOG_OPTIONAL = dict(window=int, dialog_id=str, default=int, selected=int, file=str, film_kind=str, page_kind=str, scene=int,
                         palace=[int], buttons=[str], edits=[dict(index=int, text=str)])
 _OPTION = dict(index=int, text=str)
 _OPTION_OPT = dict(id=int, checked=bool, icon=bool, list=int, disabled=bool, button=int)
@@ -72,7 +72,7 @@ _WINDOWS = dict(city_window=(_NULL, dict(city=int, name=str, modal=bool),
                 notice=(_NULL, dict(title=str, text=str)), dialog=(_NULL, dict))
 _LEASE = (_NULL, dict(client=str, idle_s=int))
 _MENU = dict(ok=bool, in_game=bool, game_pid=int, dialog_id=(_NULL, str), **_WINDOWS)
-_HELLO = dict(protocol=int, player_view=int, desktop_paused=bool, background=bool, game_pid=int,
+_HELLO = dict(protocol=int, player_view=int, desktop_paused=bool, background=bool, game_pid=int, process_independent=bool,
               exe_hash=str, uia_loaded=bool, in_game=bool, limits_ok=bool, multi_type=int,
               dialog_open=bool, lease=_LEASE, city_window=_WINDOWS["city_window"], tax_window=_WINDOWS["tax_window"])
 _EVENTS = dict(dialog=dict(type=str, dialog=(_NULL, dict)), dialog_closed=dict(type=str),
@@ -91,7 +91,7 @@ def player_windows(row):
         return True
     if not _fields(dialog, _DIALOG, _DIALOG_OPTIONAL):
         return False
-    if dialog["title"] == "外交部·情报报告" and dialog["text"]:
+    if (dialog.get("page_kind") == "intelligence" or dialog["title"] == "外交部·情报报告") and dialog["text"]:
         return False
     return all(_fields(option, _OPTION, _OPTION_OPT) for option in dialog["options"])
 

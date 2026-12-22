@@ -22,7 +22,7 @@ UNIT = dict(index=0, id=3, x=1, y=5, moves_left=3, orders=0)
 CITY = dict(index=2, id=10, x=1, y=5, building=1, building_name="战士")
 CIV = dict(tax_rate=4, science_rate=6, government=1)
 WINDOW = dict(city=2, modal=True)
-DIALOG = dict(title="确认", via="game", options=[dict(index=0, text="确定")])
+DIALOG = dict(title="确认", text="", via="game", kind="controls", window=11, options=[dict(index=0, text="确定")])
 PROMPT = board(dialog=DIALOG, dialog_id="101-2")
 MODAL = dict(ok=False, error="modal_open", reason="等待回答", turn=4, turn_ended=False)
 BUSY = dict(ok=False, error="busy", reason="拒绝")
@@ -161,6 +161,57 @@ class Receipts(unittest.TestCase):
             self.assertEqual(result["effect"], "unknown")
             self.assertIsNone(result["action_applied"])
 
+    def test_arrival_timeout_checks_the_current_menu_without_resending_a_turn(self):
+        raw = dict(ok=True, turn=5, year=-3800, gold=5)
+        prompt = dict(DIALOG, options=[dict(index=0, text="伤亡统计时间轴"), dict(index=1, text="确定")])
+        menu = board(5, notice=None)
+        tax = dict(max_rate=8, tax_rate=4, science_rate=6, lux_rate=0)
+        for fields in [{}, dict(dialog=prompt), dict(city_window=dict(WINDOW, name="上海")), dict(tax_window=tax)]:
+            view = dict(menu, **fields)
+            if fields:
+                view["dialog_id"] = "101-8"
+            pipe = Mock(side_effect=[board(), raw, TIMEOUT, view])
+            r = receipts.execute("end-turn", dict(op="end_turn"), 2, pipe)
+            self.assertEqual([c.args[0]["op"] for c in pipe.call_args_list],
+                             ["snapshot", "end_turn", "snapshot", "menu"])
+            self.assertEqual((r["ok"],r["raw_ok"],r["dispatched"],r["turn_advanced"]), (True,)*4)
+            self.assertEqual((r["effect"],r["turn_before"],r["turn_after"]), ("applied",4,5))
+            self.assertIs(r["requires_response"], bool(fields))
+            self.assertFalse(r["acknowledgement"])
+            self.assertNotIn("checkpoint",r)
+            self.assertEqual(r["turn_readback"], "menu_after_timeout")
+            for key in ("dialog","city_window","tax_window","dialog_id"):
+                self.assertEqual(r[key],view[key])
+
+    def test_arrival_timeout_cannot_be_resolved_by_an_unbound_or_ambiguous_menu(self):
+        menu = dict(PROMPT, turn=5, notice=None)
+        for bad in [TIMEOUT,dict(menu,game_pid=102),dict(menu,turn=4),dict(menu,turn=6),dict(menu,in_game=False),
+                    dict(menu,dialog_id=None),dict(menu,dialog_id="102-1"),dict(menu,dialog_id="101-0"),
+                    dict(menu,dialog=None),dict(menu,dialog=dict(DIALOG,window=0)),dict(menu,desktop_paused=True),
+                    dict(menu,dialog=dict(DIALOG,film_kind="other")),dict(menu,dialog=dict(DIALOG,options=[])),
+                    dict(menu,dialog=None,city_window=dict(city=None,modal=True,name=None))]:
+            r = self.run_action("end-turn", {}, [board(), dict(ok=True,turn=5), TIMEOUT, bad])
+            self.assertEqual((r["effect"],r["error"],r["observation_error"]), ("unknown","unconfirmed","timeout"))
+            self.assertIsNone(r["requires_response"])
+            self.assertNotIn("turn_readback",r)
+        for reply, sample in [(dict(ok=True,turn=5),board(4)),(dict(ok=True,turn=5),board(6)),
+                              (dict(ok=True,turn=6),board(6)),(dict(ok=True,turn=5),board(5,game_pid=200)),
+                              (dict(ok=True,turn=5),dict(ok=False,error="not_connected")),
+                              (dict(ok=True,turn=5),dict(TIMEOUT,turn=4)),
+                              (dict(ok=True,turn=5),dict(TIMEOUT,dialog=DIALOG)),
+                              (dict(ok=True,turn=5,acknowledgement=0),TIMEOUT),
+                              (dict(ok=True,turn=4),TIMEOUT),(TIMEOUT,TIMEOUT)]:
+            r = self.run_action("end-turn", {}, [board(), reply, sample])
+            self.assertEqual(r["effect"],"unknown")
+            self.assertFalse(r["acknowledgement"])
+            self.assertNotIn("turn_readback",r)
+            if sample["ok"]:
+                self.assertIsNone(r["turn_after"])
+                self.assertIsNone(r["turn_advanced"])
+        forged = self.run_action("end-turn", {}, [board(), dict(ok=True,turn=5,turn_readback="menu_after_timeout")])
+        self.assertEqual((forged["effect"],forged["error"]), ("unknown","cli_fault"))
+        self.assertNotIn("turn_readback", forged)
+
     def test_late_refusals(self):
         result = self.run_action("rates", dict(tax=5, science=5),
                                  [board(civ=CIV), dict(ok=False, error="illegal", tax_rate=4), board(civ=CIV)])
@@ -272,7 +323,7 @@ class Responses(unittest.TestCase):
         self.assertEqual((result["turn_before"], result["turn_after"], result["turn_advanced"]), (4, 5, True))
 
     def test_same_title_and_selection(self):
-        result = self.choose([PROMPT, OK, dict(PROMPT, dialog_id="101-3")])
+        result = self.choose([PROMPT, OK, dict(PROMPT, dialog_id="101-3", dialog=dict(DIALOG, text="下一步"))])
         self.assertTrue(result["requires_response"] and result["changed"] and result["action_applied"])
         self.assertEqual(result["dialog_id"], "101-3")
         chosen = dict(PROMPT, dialog_id="101-4", dialog=dict(DIALOG, selected=0))
@@ -300,7 +351,7 @@ class Responses(unittest.TestCase):
         result = self.choose([old, reply, after])
         self.assertEqual(result["effect"], "partial")
         self.assertTrue(result["requires_response"] and result["changed"])
-        for wrong in (menu("101-3", checked=True), menu("101-3"), board()):
+        for wrong in (menu("101-3", checked=True, disabled=False, icon=True), menu("101-3"), board()):
             result = self.choose([old, reply, wrong, wrong])
             self.assertEqual(result["effect"], "unknown")
         reply = dict(OK, index=0, selected=True, list=1)
@@ -318,13 +369,15 @@ class Responses(unittest.TestCase):
 
     def test_palace_response_changes_exactly_one_eligible_part(self):
         original = [1, 1, 0, 1, 0, 0, 1, 1, 0, 0]
-        old = dict(PROMPT, dialog=dict(DIALOG, palace=original, scene=1))
+        film = dict(title="奇观", text="皇宫", via="game", kind="controls", film_kind="palace",
+                    options=[dict(index=0, text="继续")])
+        old = dict(PROMPT, dialog=dict(film, palace=original, scene=1))
         for part, pos, value, expect in ((7, 7, 2, True), (7, 7, 1, False), (6, 7, 2, False),
                                          (7, 7, 3, False), (10, 8, 1, True), (17, 8, 128, True),
                                          (10, 8, 3, False), (18, 8, 1, False)):
             upgraded = list(original)
             upgraded[pos] = value
-            after = dict(PROMPT, dialog_id="101-3", dialog=dict(DIALOG, palace=upgraded, scene=0))
+            after = dict(PROMPT, dialog_id="101-3", dialog=dict(film, palace=upgraded, scene=0))
             result = self.choose([old, dict(OK, film=True, palace_part=part), after])
             self.assertEqual(result["effect"], "applied" if expect else "unknown")
         result = self.choose([old, dict(OK, film=True, palace_part=7), board(), board()])

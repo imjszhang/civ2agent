@@ -13,8 +13,9 @@ ModalKind CurrentModal() {
   return ModalKind::None;
 }
 
-std::string CloseOnlyDialog(const std::string& title, const std::string& text) {
+std::string CloseOnlyDialog(const std::string& title, const std::string& text, const char* page) {
   return "{\"title\":" + JsonString(title) + ",\"text\":" + JsonString(text) +
+         ",\"page_kind\":" + JsonString(page) +
          ",\"kind\":\"controls\",\"via\":\"game\",\"options\":[{\"index\":0,\"text\":" + JsonString("关闭") + "}]}";
 }
 
@@ -147,7 +148,7 @@ std::string ViewJson() {
   // The viewer's presence proves only that a page can be closed. Neither
   // the target ID nor an embassy proves that a particular statistic was
   // displayed. Never reconstruct the page from live foreign records.
-  return CloseOnlyDialog("外交部·情报报告", "");
+  return CloseOnlyDialog("外交部·情报报告", "", "intelligence");
 }
 
 std::string ModalScreenJson() {
@@ -260,16 +261,20 @@ std::string MovieJson() {
     std::string title = ReadGameText(caption, 400);
     if (!title.empty()) text = title + "\n" + text;
   }
+  const char* film = "unknown";
   std::string evidence;
   if (hwnd) evidence = ",\"window\":" + std::to_string(reinterpret_cast<std::uintptr_t>(hwnd));
-  if (wonder) evidence += ",\"film_kind\":\"wonder\"";
-  if (scene >= 0) {
+  if (scene < 0 && !ThroneWaiting()) {
+    if (wonder) film = "wonder";
+    else if (hwnd) film = "movie";
+  } else if (!wonder && (scene == 0 || scene == 1)) {
     const auto* throne = *At<char*>(kVaThroneView);
     const int civ = *reinterpret_cast<const int*>(throne + kThroneCiv);
     if (civ >= 0 && civ < 8) {
       auto levels = At<unsigned char>(kVaPalaceLevel) + civ * kPalaceCivStride;
       if (Readable(levels, 10)) {
-        evidence += ",\"film_kind\":\"palace\",\"scene\":" + std::to_string(scene) + ",\"palace\":[";
+        film = "palace";
+        evidence += ",\"scene\":" + std::to_string(scene) + ",\"palace\":[";
         for (int i = 0; i < 10; ++i) {
           if (i) evidence += ',';
           evidence += std::to_string(levels[i]);
@@ -278,6 +283,9 @@ std::string MovieJson() {
       }
     }
   }
+  // Conflicting or missing film evidence must not degrade into a normal
+  // controls dialog just because the multimedia child happens to be visible.
+  evidence += ",\"film_kind\":" + JsonString(film);
   return "{\"title\":" + JsonString("奇观") + evidence + ",\"text\":" + JsonString(text) +
          ",\"kind\":\"controls\",\"via\":\"game\",\"options\":[{\"index\":0,\"text\":" + JsonString("继续") + "}]}";
 }
@@ -478,7 +486,7 @@ std::string ClickFilmImpl() {
       return ErrJson("unsupported", "未识别皇宫操作，未派发");
     const int scene = FilmScene(throne + kThroneModal);
     int x = 320, y = 240;
-    if (scene < 0 || (scene > 0 && !PalaceTarget(throne, x, y)))
+    if (WonderWindow() || (scene != 0 && scene != 1) || (scene == 1 && !PalaceTarget(throne, x, y)))
       return ErrJson("unsupported", "没有可核实的皇宫部件，未派发");
     if (!PressFilm(kVaThroneClick, x, y)) return UnconfirmedJson("皇宫应答异常，请核实当前页面");
     if (scene > 0) {
@@ -496,7 +504,7 @@ std::string ClickFilmImpl() {
   // The multimedia playback child itself does not handle mouse input.
   auto* modal = TopView();
   HWND picture = ViewWindow(modal);
-  if (!picture || !ClickFilmWaiting() || !*reinterpret_cast<void**>(modal + kModalLeftHandler) || GetMenu(picture))
+  if (!MovieWindow() || !picture || !ClickFilmWaiting() || !*reinterpret_cast<void**>(modal + kModalLeftHandler) || GetMenu(picture))
     return ErrJson("unsupported", "没有可核实的影片控件，未派发");
   RECT client{};
   DWORD owner{};

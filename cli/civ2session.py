@@ -296,6 +296,13 @@ def cmd_resume(args):
         return result
 
 
+def cmd_confirm_turn(args):
+    path, session = require_active(args.expected_id, args.expected_instance)
+    os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
+    return turn_records.confirm_turn(path, session, args.expected_turn, json.loads(args.proof),
+                                     os.environ.get("CIV2_REQUEST_ID"), transact)
+
+
 def cmd_checkpoint(args):
     path, session = require_active(args.expected_id, args.expected_instance)
     if session.get("status") == "ended":
@@ -579,6 +586,10 @@ def build_parser():
     p.add_argument("--settle-pending", nargs=3, metavar=("PID", "SEQ", "HASH"), help=argparse.SUPPRESS)
     expect(p)
     p.set_defaults(run=cmd_checkpoint)
+    p = sub.add_parser("confirm-turn", help="仅供受管网关核实原结束回合，无游戏输入")
+    expect(p, required=True)
+    p.add_argument("--proof", required=True)
+    p.set_defaults(run=cmd_confirm_turn)
     p = sub.add_parser("resume", help="从目录接着玩：启动游戏，读最新的存档，核对是这一局")
     p.add_argument("dir")
     p.set_defaults(run=cmd_resume)
@@ -607,7 +618,7 @@ def log_folder(args):
         return None
     active = active_session()
     if active:
-        if args.cmd in ("checkpoint", "recover-exited", "close", "setup", "resume"):
+        if args.cmd in ("confirm-turn", "checkpoint", "recover-exited", "close", "setup", "resume"):
             try:
                 path, _ = require_active(active.get("id"), active.get("instance_id"))
             except SessionError:

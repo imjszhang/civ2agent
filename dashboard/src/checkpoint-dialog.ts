@@ -7,6 +7,7 @@ import type { Gate } from "./gate.js";
 import type { Match, PlayerMemory } from "./player.js";
 
 export type CheckpointDialog = {
+  confirmed?: boolean;
   arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
   observed?: WindowTarget;
   // This cursor is independent of the latest observation. It cannot be

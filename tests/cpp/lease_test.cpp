@@ -16,6 +16,14 @@ void Expect(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+  LeaseTable status;
+  Expect(!status.Current("abc", 1), "no implicit lease");
+  Expect(status.Hold("abc", "active", 100, 2).ok, "known owner");
+  Expect(status.Current("abc", 100) && !status.Current("xyz", 101), "only the owner");
+  Expect(!status.Current("abc", 102), "a read cannot extend the lease");
+  Expect(status.Hold("def", "active", 100, 103).ok, "new owner");
+  status.Retire();
+  Expect(!status.Current("def", 104) && !status.Current("", 104), "desktop retires old evidence");
   LeaseTable table;
   Expect(table.Check("", true, 0).ok, "a write with nobody holding is allowed");
   Expect(!table.View(0).held, "that write does not take a lease");

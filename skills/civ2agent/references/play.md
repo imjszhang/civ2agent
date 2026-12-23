@@ -40,9 +40,9 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 
 ## 回合记录
 
-1. 在 managed 模式下先在 Mac 记录决定。可信端登记唯一编号、操作名、参数、局号、实例和回合。每一页弹窗、每次补确认都必须新登记。只用本次确认的编号和原样参数直接调用游戏工具。generic 模式由可信端明确授予，独立生成唯一编号。
+1. 在 managed 模式下先在 Mac 记录决定。可信端登记唯一编号、操作名、参数、局号、实例和回合。每次实际答复都须新登记。只用本次确认的编号和原样参数直接调用游戏工具。generic 模式由可信端明确授予，独立生成唯一编号。
 2. 必须应答的窗口用 dialog 读取最新编号和可见选项。根据最新回合处理。核对新回合的 checkpoint.verified、turn 和回合档。pending 时先核实窗口，不能为补存盘重发原操作。每回合读取完整 state。
-3. record_seq 是主机执行进度。遇到 record_error 立即停写并核对原请求。acknowledgement 仅作回执，不能多算一次推进。
+3. record_seq 是主机执行进度。遇到 record_error 立即停写并核对原请求。通过 arrival 核对推进，通过独立存盘回执核对保存。
 4. 同回合或跨回合都可能换页。先读 dialog，窗口操作必须属于当前 window_actions。只处理当前最上层窗口，权限为空时不得代选。若可信端核验登记明确返回 stale_dialog、registered=false 和 dispatched=false，停止旧计划，重新观察并独立决策。禁止沿用旧编号、旧选项或重发 end-turn。若登记已消费，须由可信客户端核实原请求在游戏派发前被拒绝，且网关回执与同步后的两条 v2 记录相符，才能废弃旧答复并重新观察。CLI 检查或游戏线程进入动作处理前的拒绝，均须由可信端核发 expired_dialog_id。仅凭 stale_dialog、dispatched=false 或事后无窗不能恢复。回执缺失、权限变化或登记后结果不明时停写查证。
 - 同一回合出现相同内容的游戏弹窗时，可信程序仅在应答完整生效、返回的 `replaced_dialog_id` 对应原目标且独立观察核实新目标后处理下一步。每次由当前局面重新决定选项。单纯刷新、改换选项表示法或收到新版本号不能用于重发。
 
@@ -61,7 +61,7 @@ start_game 的 spec 示例为 `{"tribe":"罗马","difficulty":"king","map_size":
 逐步核对局内动作回执中的 turn_before、turn_after、turn_advanced、action_applied、requires_response 和 pending_action。按实际回合差计数。字段缺失、为 null 或与现场冲突时先查 dialog 和 state，不盲目重发。
 
 - effect 为 blocked 表示受阻，unchanged 表示未观察到变化，partial 表示部分生效，applied 表示已生效，unknown 表示尚未确认。另查 dispatched、raw_ok、raw_error 和 requires_response。动作可能已完成且仍需要处理下一个窗口。后读失败不能证明窗口已关。
-- end-turn 的 acknowledgement=true 表示只确认上一轮已完成，ok=true 且 turn_advanced=false 不计新回合。若 turn_ended=false 且弹窗已处理，先取最新回合。到达目标立即停止推进。仅在确认仍需推进、画面正常且没有未决操作时继续。
+- 每回合只发一次 end-turn。可信端须核实 turn_progress=1。原窗口自行消失时，原受管授权下的 waiting_turn_request 只允许限次重读。turn_candidate 允许可信端调用 confirm_turn 核对原请求。单独同步到达记录后重新读局面和持有者，按新窗口重新决策或清屏补存。模型不能自行请求核验，禁用旧答复或重发结束回合。到达目标立即停止推进。
 - modal_open 可能发生在动作生效之后。先查看实际对话框或城市、税率窗口，再按屏幕处理。requires_response 提示检查交互，不授权自动点击。pending_action 只提示需要核对的动作，不是可重发队列。建城后查城市位置，移动后查单位和移动力，关闭城市后核对 city_window。改产确认后，即使 modal 为 false，城市窗口也可能仍开着。核对当前本方城市引用和 window_actions，使用新读到的 dialog_id。遇到超时先核对现场，不自动重试。
 
 ## 断线、超时和接管

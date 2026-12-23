@@ -18,9 +18,9 @@ RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowl
           "expired_dialog_id")
 _BASE = frozenset("v id instance_id turn seq at source kind request_id prev hash".split())
 _FIELDS = {
-    "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest")),
+    "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest", "turn_key")),
     "result": _BASE.union(RESULT, ("command", "confirms")),
-    "arrival": _BASE.union(("from_turn",)),
+    "arrival": _BASE.union(("from_turn", "turn_proof", "confirmed_by", "dialog_id")),
     "resolution": _BASE.union(("evidence_request_id", "effect", "observed_turn")),
 }
 
@@ -99,14 +99,62 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def turn_key(instance, request):
+    return hashlib.sha256((instance + ":" + request).encode("utf-8")).hexdigest()[:32]
+
+
+def check_progress(proof, intent, pid):
+    """One native observation contract for direct, answered and delayed arrivals."""
+    check(isinstance(proof, dict) and set(proof) == {
+        "origin", "turn_key", "game_pid", "from_turn", "turn", "arrived", "ready", "input", "confirmations"
+    }, "invalid native progress")
+    check(intent.get("command") == "end-turn" and proof["origin"] == intent["request_id"]
+          and proof["turn_key"] == intent.get("turn_key") == turn_key(intent["instance_id"], proof["origin"])
+          and type(pid) is int and type(proof["game_pid"]) is int and proof["game_pid"] == pid > 0
+          and type(proof["from_turn"]) is int and proof["from_turn"] == intent["turn"]
+          and type(proof["turn"]) is int and proof["turn"] == proof["from_turn"] + 1
+          and proof["arrived"] is True and type(proof["ready"]) is bool
+          and proof["input"] in ("menu", "enter") and type(proof["confirmations"]) is int
+          and 0 <= proof["confirmations"] <= int(proof["input"] == "menu"), "unverified turn progress")
+
+
+def _confirmed(rows, row, intent, result, proof):
+    # A delayed arrival is one atomic append, never a made-up response action.
+    # Replay the full suffix, not just the latest pair or its dialog title.
+    from civ2lib import modal
+    prefix = rows[:row["seq"]-1]
+    check(row["source"] == "mcp" and intent.get("action_digest") and result is not None and
+          row["request_id"] == proof["origin"] and unresolved(prefix) == [result],
+          "wrong pending turn")
+    anchor = dict(id=row["id"], instance_id=row["instance_id"], request=row["request_id"],
+                  game_pid=proof["game_pid"], turn=row["from_turn"], action=intent["action_digest"],
+                  seq=result["seq"], hash=result["hash"])
+    target, _, page = modal.replay(prefix, anchor)
+    check(not page and modal.can_leave(target) and "dialog_id" in row, "unverified turn interface")
+    window = row["dialog_id"]
+    check((window is None and proof["ready"]) or
+          (isinstance(window, str) and re.fullmatch(str(proof["game_pid"])+r"-[1-9][0-9]{0,15}", window)
+           and target["serial"] < int(window.split("-")[1]) < 2**53 and not proof["ready"]),
+          "unverified next turn window")
+
+
 def _links(rows):
-    intents, results, arrivals = {}, {}, set()
+    intents, results, arrivals, transitions, confirmations = {}, {}, set(), set(), set()
+    tracked, confirmed = {}, set()
     for row in rows:
         kind, rid = row.get("kind"), row.get("request_id")
         check(isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", rid),
               "invalid execution request")
         if kind == "intent":
-            check(rid not in intents, "duplicate execution request")
+            check(rid not in intents and rid not in confirmations, "duplicate execution request")
+            if "turn_key" in row:
+                check(row.get("command") == "end-turn" and row["turn_key"] == turn_key(row["instance_id"], rid),
+                      "wrong turn key")
+                key = (row["instance_id"], row["turn"])
+                prior = tracked.get(key)
+                check(not prior or results.get(prior, {}).get("dispatched") is False,
+                      "repeated end-turn after possible dispatch")
+                tracked[key] = rid
             check(_text(row.get("command")) and isinstance(row.get("args"), dict), "invalid action intent")
             if "snapshot" in row:
                 check(isinstance(row["snapshot"], dict) and row["snapshot"].get("turn") == row["turn"],
@@ -116,10 +164,37 @@ def _links(rows):
             intent = intents.get(rid)
             check(intent is not None, "execution without intent")
             if kind == "arrival":
-                check(rid not in arrivals and type(row.get("from_turn")) is int
-                      and row["from_turn"] == intent["turn"] < row["turn"],
-                      "invalid turn arrival")
+                transition = (row["instance_id"], row["turn"])
+                check(rid not in arrivals and transition not in transitions and type(row.get("from_turn")) is int
+                      and row["instance_id"] == intent["instance_id"] and row["from_turn"] == intent["turn"]
+                      and row["turn"] == row["from_turn"] + 1, "invalid turn arrival")
                 arrivals.add(rid)
+                transitions.add(transition)
+                proof = row.get("turn_proof")
+                tracker = tracked.get((row["instance_id"], row["from_turn"]))
+                if tracker or "turn_proof" in row or "confirmed_by" in row:
+                    check(isinstance(proof, dict) and _text(proof.get("origin")) and proof["origin"] == tracker,
+                          "missing progress origin")
+                    origin = intents[proof["origin"]]
+                    check_progress(proof, origin, proof.get("game_pid"))
+                    original = results.get(proof["origin"])
+                    check(origin["instance_id"] == row["instance_id"] and origin["turn"] == row["from_turn"]
+                          and original and original.get("dispatched") is True, "unbound progress")
+                    if "confirmed_by" in row:
+                        key = row["confirmed_by"]
+                        check(_text(key) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", key) and key not in intents
+                              and key not in confirmations, "invalid confirmation request")
+                        confirmations.add(key)
+                        confirmed.add(rid)
+                        _confirmed(rows, row, origin, original, proof)
+                    else:
+                        r = results.get(rid)
+                        check(r and r["seq"] + 1 == row["seq"] and r.get("turn_after") == row["turn"]
+                              and r.get("turn_advanced") is True and r.get("dispatched") is True
+                              and r.get("action_applied") is True and r.get("ok") is True
+                              and (r is original or original["effect"] == "unknown" and r["command"] == "respond"),
+                              "unverified advance result")
+                check("dialog_id" not in row or "confirmed_by" in row, "extra arrival data")
             elif kind == "result":
                 check(rid not in results and all(row.get(k) == intent[k] for k in
                       ("turn", "command", "instance_id", "source")), "invalid action result")
@@ -144,6 +219,8 @@ def _links(rows):
                           and results[ref]["command"] == row["command"] == "end-turn"
                           and results[ref]["instance_id"] == row["instance_id"], "invalid confirmation")
                 results[rid] = row
+            elif rid in confirmed:
+                check(False, "duplicated late resolution")
             elif "evidence_request_id" in row:
                 ref = row["evidence_request_id"]
                 check(_text(ref) and ref in results and ref != rid, "invalid resolution reference")
@@ -206,7 +283,7 @@ def unresolved(rows):
                 pending[rid] = row
             if row.get("confirms"):
                 pending.pop(row["confirms"], None)
-        elif kind == "resolution":
+        elif kind == "resolution" or kind == "arrival" and "confirmed_by" in row:
             pending.pop(rid, None)
     return list(pending.values())
 

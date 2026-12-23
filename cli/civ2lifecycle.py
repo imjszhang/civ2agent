@@ -102,6 +102,7 @@ def preflight(url, token, payload):
         require(required <= names, "missing lifecycle tools")
         info = _call(rpc, "server_info")
         require(info["ok"] and info["protocol"] == 6 and "turn_records" not in info
+                and type(info.get("turn_progress")) is int and info["turn_progress"] == 1
                 and type(info.get("lease_timing")) is int and info["lease_timing"] == 1
                 and type(info.get("game_reports")) is int and info["game_reports"] == 2
                 and type(info.get("lifecycle_receipts")) is int and info["lifecycle_receipts"] == 1
@@ -117,7 +118,7 @@ def preflight(url, token, payload):
             game.get("reason") or "").startswith("没有进行中的游戏局")
         busy = view["busy"] or game.get("error") == "busy"
         require(idle or game["ok"] or busy, "unknown game state")
-        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, tools=len(names),
+        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=len(names),
                     busy=busy, held=held, active=not idle)
 
 
@@ -226,6 +227,27 @@ def _verify_window_step(rows, proof, seq, mode, session):
                 and (result.get("dialog") or (result.get("city_window") or {}).get("modal") is True)
                 and [r["request_id"] for r in archive.record_check.unresolved(rows)] == [root],
                 "window did not progress")
+
+
+def _verify_turn(rows, step, seq, mode, session):
+    """Corroborate one delayed arrival against the already mirrored prefix."""
+    turn, origin = step["turn"], step["seq"]
+    require(mode == "managed" and len(rows) == seq and seq > origin >= 2 and
+            session["id"] == step["id"] and session["status"] == "active" and
+            session["instance_id"] == step["instance_id"] and session["game_pid"] == step["game_pid"] and
+            session["turn"] == session["saved_turn"] == turn and session["saved_seq"] < origin-1 and
+            not session.get("progress_gap"), "wrong turn session")
+    row = rows[-1]
+    # ordered_rows already replays every intervening response/refusal and validates
+    # the native key. Also bind that proof to the local intent and control event.
+    require(row["kind"] == "arrival" and row["request_id"] == step["request"] and
+            row["source"] == "mcp" and row["confirmed_by"] == step["request_id"] and
+            row["instance_id"] == step["instance_id"] and row["turn_proof"]["game_pid"] == step["game_pid"] and
+            row["turn"] == turn+1 and row["from_turn"] == turn and row["dialog_id"] == step["dialog_id"] and
+            row["prev"] == step["prev"] and row["hash"] == step["record_hash"] and
+            rows[origin-1]["kind"] == "result" and rows[origin-1]["request_id"] == step["request"] and
+            rows[origin-2]["action_digest"] == step["action"] and not archive.record_check.unresolved(rows),
+            "wrong turn receipt")
 
 
 def _verify_modal(rows, step, seq, mode, session):
@@ -344,6 +366,12 @@ def sync(url, token, payload, root, host):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
+        if "turn_step" in payload:
+            require(payload.get("phase") == "record" and head["seq"] == seq and s["turn"] == turn
+                    and not {"exit", "refusal", "protection", "modal_step", "window_step"}.intersection(payload),
+                    "invalid turn phase")
+            _check_interface(_verify_turn, archive.record_check.ordered_rows(files, gid, mode=mode),
+                             payload["turn_step"], seq, mode, s)
         if payload.get("phase") == "evidence":
             # A failed UI proof can still have a valid immutable public prefix.
             # Bind it to the revoked session. Never label this as verified
@@ -400,6 +428,8 @@ def sync(url, token, payload, root, host):
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
         if payload.get("phase") == "evidence":
             receipt.update(raw_only=True, game_pid=session["game_pid"])
+        if "turn_step" in payload:
+            receipt["verified_turn"] = payload["turn_step"]["request_id"]
         if "refusal" in payload:
             receipt["verified_refusal"] = payload["refusal"]["request_id"]
         if "window_step" in payload:

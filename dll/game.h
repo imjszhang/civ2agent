@@ -73,7 +73,9 @@ std::string GameActJson(const ActArgs& args);
 // end_turn and the unit acts post the game's own menu command or key and
 // return an empty string. The command then stays pending until
 // GamePollPending sees the result at the game's outermost message loop.
-std::string GameBeginEndTurnJson();
+std::string GameBeginEndTurnJson(const std::string& key, const std::string& lease, int expected);
+void GameObserveTurnCommand(void* window, unsigned id);
+std::string GameTurnStatusJson(const std::string& key, const std::string& lease, int origin, int pid, int depth);
 std::string GameBeginSkipIntroJson();
 bool GamePendingActive();
 std::string GamePollPending(int depth);

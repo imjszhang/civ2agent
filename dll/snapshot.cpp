@@ -7,6 +7,7 @@ namespace detail {
 void PushEvent(const std::string& json_object) { g_events.push_back(json_object); }
 
 void ResetObservation() {
+  g_turn = {};
   g_own_units.clear();
   g_own_cities.clear();
   g_shadow_ready = false;

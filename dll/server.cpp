@@ -32,7 +32,7 @@ struct Job {
   ActArgs act;
   int expected_pid = -1;
   int expected_turn = -1;
-  std::string dialog_id;
+  std::string dialog_id, turn_key;
   bool tiles = true;
   bool omit_reports = false;
   std::string lease;
@@ -80,7 +80,7 @@ std::string WithId(int id, const std::string& obj) {
 }
 
 bool SafeOp(const Job& job) {
-  if (job.op == "hello" || job.op == "snapshot" || job.op == "events" || job.op == "menu" ||
+  if (job.op == "hello" || job.op == "turn_status" || job.op == "snapshot" || job.op == "events" || job.op == "menu" ||
       job.op == "skip_intro")
     return true;
   if (job.op != "act") return false;
@@ -134,6 +134,11 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     FinishJob(job, WithId(job->id, GameHelloJson()));
     return;
   }
+  if (job->op == "turn_status") {
+    FinishJob(job, WithId(job->id, GameTurnStatusJson(job->turn_key, job->lease, job->expected_turn,
+                                                     job->expected_pid, g_depth)));
+    return;
+  }
   if (job->op == "snapshot") {
     FinishJob(job, WithId(job->id, GameSnapshotJson(job->tiles, job->omit_reports)));
     return;
@@ -169,7 +174,8 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
       return;
     }
     g_abort_on_dialog = job->op == "end_turn" || !HandlesDialogs(job->act.name);
-    std::string resp = job->op == "end_turn" ? GameBeginEndTurnJson() : GameActJson(job->act);
+    std::string resp = job->op == "end_turn" ? GameBeginEndTurnJson(job->turn_key, job->lease, job->expected_turn)
+                                             : GameActJson(job->act);
     if (civ2::detail::g_flow)
       g_abort_on_dialog = job->op == "end_turn" || !civ2::detail::g_flow->HandlesDialogs();
     if (resp.empty() && GamePendingActive()) return;
@@ -277,6 +283,8 @@ std::string SystemDialogReply(const Job& job, const std::string& dialog) {
 LRESULT WINAPI DispatchHook(const MSG* msg) {
   ++g_depth;
   Pump();
+  if (msg && msg->message == WM_COMMAND && !msg->lParam && !HIWORD(msg->wParam))
+    GameObserveTurnCommand(msg->hwnd, LOWORD(msg->wParam));
   LRESULT result = g_orig_dispatch(msg);
   --g_depth;
   return result;
@@ -474,6 +482,7 @@ class Parser {
         return false;
       }
       if (key == "op") job.op = v;
+      else if (key == "turn_key") job.turn_key = v;
       else if (key == "dialog_id") job.dialog_id = v;
       else if (key == "lease") job.lease = v;
       else if (key == "client") job.client = v;
@@ -655,6 +664,11 @@ void ServeLoop() {
         if (civ2::desktopPaused && (write || job->op == "lease")) {
           reply_now("{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_paused\","
                     "\"reason\":\"人工接管或返回核验中，请重新领取操作权并核对现场\"}");
+          continue;
+        }
+        if (job->op == "turn_status" && (civ2::desktopPaused || !civ2::BackgroundDesktop() ||
+                                         !TheLease().Current(job->lease, tick))) {
+          reply_now(ErrJson("wrong_game", "原回合授权已失效"));
           continue;
         }
         if (job->op == "lease") {

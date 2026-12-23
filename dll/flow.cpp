@@ -71,24 +71,27 @@ struct SkipIntroFlow : Flow {
 
 struct EndTurnFlow : Flow {
   std::string Poll(int depth) override {
-    DWORD now = GetTickCount();
+    const DWORD now = GetTickCount();
     auto* game = G();
-    if (!DialogPtr() && !GameModalScreenOpen() && !GameMovieOpen() && !GameCouncilOpen() && !GameUnregisteredLock()) {
-      bool advanced = game->turn != g_pending.turn || game->year != g_pending.year;
-      if (advanced && depth == 1) {
-        g_pending = {};
-        g_turn_inflight = false;
-        return TurnJson();
-      }
-      // After 结束全部回合 the game can stop on its end-of-turn prompt, a nested
-      // loop that waits for Enter on the map.
-      if (!advanced && now - g_pending.posted > kRepostEndTurnMs) {
-        if (depth == 1) {
-          PostEndTurn();
-        } else if (HWND map = MapWindow()) {
-          PostKey(map, VK_RETURN);
+    if (!g_turn.Active() || g_turn.invalid || g_turn.from != g_pending.turn)
+      return ErrJson("game_fault", "结束回合跟踪已失效");
+    const bool clear = !DialogPtr() && !GameModalScreenOpen() && !GameMovieOpen() && !GameCouncilOpen() &&
+                       !GameWindowModal() && !GameCityWindowOpen() && !GameUnregisteredLock();
+    if (clear && g_turn.arrived && depth == 1 && HumansTurn()) {
+      g_pending = {};
+      return TurnJson();
+    }
+    if (clear && g_turn.delivered && !g_turn.confirmed && !g_turn.arrived) {
+      const auto cmd = FindCommand(L"Ctrl+N");
+      const bool idle = HumansTurn() && ActiveOwnUnit() < 0;
+      const HWND map = MapWindow();
+      if (map && g_turn.MayConfirm(game->turn, cmd.enabled ? 0 : cmd.id, clear, idle)) {
+        GameLog("turn prompt verified turn=%d depth=%d command=%u", game->turn, depth, cmd.id);
+        g_turn.confirmed = true;
+        if (!PostKey(map, VK_RETURN)) {
+          g_turn.invalid = true;
+          return ErrJson("game_fault", "未核实结束回合确认消息");
         }
-        g_pending.posted = now;
       }
     }
     KeepPumping(now);

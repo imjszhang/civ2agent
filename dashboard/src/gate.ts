@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { currentPrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
-import { genericAnchor, onlyConfirmation, traceModal, type Anchor, type Prompt } from "./modal-proof.js";
+import { turnCandidate, verifyTurnAppend, type TurnCandidate, genericAnchor, onlyConfirmation, traceModal, type Anchor, type Prompt } from "./modal-proof.js";
 import { corroborate } from "./proof.js";
 import { provesArrival } from "./arrival-proof.js";
 import { fingerprint, Journal } from "./journal.js";
@@ -35,6 +35,7 @@ const LABELS: Record<string, string> = {
   start_game: "开局",
   resume_game: "续玩",
   checkpoint: "存盘",
+  confirm_turn: "核验回合推进",
   settle_checkpoint: "完成回合存盘",
   close_game: "收尾",
   recover_game: "核对局面",
@@ -100,7 +101,7 @@ export class Gate {
   private readonly pendingLease = new WeakMap<Receipt, number>();
   // A modal debt is about the original write. Its current target is
   // process-local, scoped to a single lease epoch and never a new grant.
-  private modal?: {origin: Anchor; page:boolean; floor?:Sample; observedAt?:string; offer?:Prompt; epoch?:string};
+  private modal?: {origin: Anchor; page:boolean; floor?:Sample; observedAt?:string; offer?:Prompt; crossing?: TurnCandidate; epoch?:string};
   private answering?: Prompt;
   private desktop?: DesktopView;
   private readback?: Readback;
@@ -280,6 +281,7 @@ export class Gate {
     const debt = this.modal;
     if (!debt) return;
     delete debt.offer;
+    delete debt.crossing;
     if (!sample || sample.action !== "respond" || !!page !== debt.page || this.current || this.sideWrites ||
         this.broken || this.desktopPaused || !this.journalDir || this.pending.size !== 1 ||
         !this.holder || this.holder.source !== (page ? "page" : "mcp")) return;
@@ -298,6 +300,49 @@ export class Gate {
       debt.offer = {...origin,latest:trace.latest,head:trace.head,tail:trace.tail,target:sample,option};
       return origin.request;
     } catch { return; }
+  }
+
+  clearTurnOffer() {
+    if (this.modal) delete this.modal.crossing;
+  }
+
+  observeTurn(turn: unknown, clear: boolean, sample?: Sample) {
+    const d = this.modal;
+    if (!d || d.page || !this.journalDir || !this.lastWrite?.request_id ||
+        !this.modalRefusal(this.epoch(),this.lastWrite.request_id)) return;
+    delete d.offer;
+    delete d.crossing;
+    try {
+      const next = turn === d.origin.turn+1;
+      if (!clear && !(next && sample) || !next && turn !== d.origin.turn) return;
+      const candidate = turnCandidate(this.journalDir,this,d.origin,sample,
+        d.observedAt === this.lastWrite.request_id ? d.floor : undefined);
+      if (next) {
+        d.epoch = this.epoch();
+        d.crossing = candidate;
+      }
+      return candidate.request;
+    } catch { return; }
+  }
+
+  turnPermit(args: CliResult) {
+    const d = this.modal, p = d?.crossing;
+    return !!d && !!p && d.epoch === this.epoch() && !d.page && !this.sideWrites &&
+      args.id === p.id && args.instance_id === p.instance_id && args.turn === p.turn+1 &&
+      args.origin_request_id === p.request && this.modalRefusal(d.epoch,p.latest);
+  }
+
+  turnProof(args: CliResult) {
+    const d = this.modal, p = d?.crossing, w = this.currentWrite;
+    const old = p && this.history.get(p.request);
+    if (!p || !d || d.page || !old || !this.pending.has(old) || this.pending.size !== 1 ||
+        this.pendingLease.get(old) !== this.revision || d.epoch !== this.revision+"/"+(this.writes-1) ||
+        !w || w.phase !== "dispatching" || w.command !== "confirm_turn" || w.source !== "mcp" ||
+        w.request_id !== args.request_id || args.origin_request_id !== p.request || args.turn !== p.turn+1 ||
+        w.digest !== fingerprint("mcp","confirm_turn",args) || this.broken || this.sideWrites ||
+        this.desktopPaused || this.lastWrite?.request_id !== p.latest ||
+        !this.durableReceipt(p.request) || !this.durableReceipt(p.latest)) return;
+    return p;
   }
 
   modalTarget(id: unknown, source: GateSource = "mcp") {
@@ -436,7 +481,9 @@ export class Gate {
           return { ok: false, error: "usage", reason: "需要预期对局、实例和适用的回合及窗口编号" };
       }
       const answer = command === "respond" && this.modalTarget(args.dialog_id,source);
-      if (this.modal && command !== "recover_exited") {
+      if (command === "confirm_turn") {
+        if (source !== "mcp" || !this.turnPermit(args)) return {ok:false,error:"recovery_required"};
+      } else if (this.modal && command !== "recover_exited") {
         const reply = args.args as CliResult | undefined;
         if (!answer || answer.id !== args.id || answer.instance_id !== args.instance_id || answer.turn !== args.turn ||
             source === "page" && (!reply || Object.keys(reply).length !== 2 ||
@@ -459,6 +506,21 @@ export class Gate {
   }
 
   private resolvePending(command: string, result: CliResult, args: CliResult) {
+    if (command === "confirm_turn") {
+      const d = this.modal, p = d?.crossing, request = this.lastWrite?.request_id;
+      const item = p && this.history.get(p.request);
+      if (!this.journalDir || !item || !p || !request || !this.pending.has(item) || this.pending.size !== 1 ||
+          this.pendingLease.get(item) !== this.revision || d?.epoch !== this.revision+"/"+(this.writes-1) ||
+          !this.durableReceipt(p.request) || !this.durableReceipt(p.latest) || !this.durableReceipt(request) ||
+          this.lastWrite?.command !== command || this.lastWrite?.ok !== true ||
+          this.sideWrites || this.desktopPaused || this.broken) throw Error("unverified_turn");
+      verifyTurnAppend(this.journalDir,p,request,result);
+      this.journal?.save({...item,resolved:true});
+      item.resolved = true;
+      this.pending.delete(item);
+      this.modal = undefined;
+      return;
+    }
     for (const item of this.pending) {
       const corroborated = this.journalDir && command === "recover_game" && args.resolve_request_id === item.request_id
         ? corroborate(this.journalDir, item, result) : undefined;

@@ -121,18 +121,19 @@ void KeepPumping(DWORD now) {
 
 // Mid-turn the game ends the turn from 结束全部回合 (Ctrl+N). Once every unit has
 // moved that item is greyed and the game waits for Enter on the map instead.
-bool PostEndTurn() {
+bool PostEndTurn(UINT& menu) {
   MenuCommand cmd = FindCommand(L"Ctrl+N");
-  if (cmd.id && cmd.enabled) {
+  if (!cmd.id) return false;
+  if (cmd.enabled) {
     HWND main = MainWindow();
     if (!main) return false;
-    PostMessageA(main, WM_COMMAND, cmd.id, 0);
-    return true;
+    menu = cmd.id;
+    return PostMessageA(main, WM_COMMAND, cmd.id, 0) != FALSE;
   }
   HWND map = MapWindow();
   if (!map) return false;
-  PostKey(map, VK_RETURN);
-  return true;
+  menu = 0;
+  return PostKey(map, VK_RETURN);
 }
 
 bool InStack(int unit) {

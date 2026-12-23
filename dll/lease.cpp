@@ -78,6 +78,12 @@ LeaseDecision LeaseTable::Check(const std::string& id, bool is_write, std::int64
   return Busy(held_->client);
 }
 
+bool LeaseTable::Current(const std::string& id, std::int64_t now) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  Expire(now);
+  return held_ ? held_->id == id : id.empty() && !registered_only_;
+}
+
 void LeaseTable::Retire() {
   std::lock_guard<std::mutex> lock(g_mu);
   registered_only_ = true;

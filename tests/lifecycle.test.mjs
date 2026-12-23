@@ -89,7 +89,7 @@ function simulated(t) {
         }
         await new Promise(resolve=>setImmediate(resolve));
       }
-      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,game_reports:2,lease_timing:1,record_mode:s.recordMode});
+      await emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,game_reports:2,lease_timing:1,turn_progress:1,record_mode:s.recordMode});
       r.held = true;
       await emit('claim',{client:s.runId,lease:'secret-lease-'+i});
       const identity = ()=>({id:r.id,turn:r.turn,game_pid:r.game_pid,instance_id:r.instance_id});
@@ -1665,6 +1665,10 @@ function naturalChange(t, fault, protect=false, admin=false) {
       if(args.refusal) result.verified_refusal=args.refusal.request_id;
       result.verified_modal=fault==='archive'?'wrong':args.modal_step.request_id;
     }
+    if(args.turn_step) {
+      seen.push(args.turn_step);
+      result.verified_turn=fault==='late-archive'?'other':args.turn_step.request_id;
+    }
     if(args.protection) result.verified_protection=args.protection.reply;
     return result;
   },async interrupt({input,emit,r,state,identity,rid}){
@@ -1679,6 +1683,51 @@ function naturalChange(t, fault, protect=false, admin=false) {
     await emit('end-turn',{...common,ok:false,request_id:key,raw_error:'modal_open',raw_ok:false,error:'modal_open',
       effect:'unknown',turn_after:1,turn_advanced:false,action_applied:null,dispatched:true,requires_response:true,
       pending_action:'end-turn',pending_window_request:key,record_seq:2,recovery_required:true,...panel(1)});
+    if(fault?.startsWith('late')){
+      const screen={...identity(),in_game:true,checkpoint_pending:false,window_actions:[],
+        dialog:null,dialog_id:null,city_window:null,tax_window:null};
+      if(fault==='late-refusal'){
+        await emit('dialog',{...identity(),...panel(1),window_actions:['respond'],in_game:true,
+          checkpoint_pending:false,pending_window_request:key});
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,connected:true,
+          inGame:true,busy:false,recovery_required:true,pending_dialog:true});
+        const params={dialog_id:'1-1',option:0},reply=rid();
+        await register('respond',params,reply);
+        await input.onTool('respond','started',windowBinding('respond',{id:r.id,instance_id:r.instance_id,
+          turn:r.turn,...params,request_id:reply,lease:'secret-lease-1'}));
+        r.seq+=2;
+        await input.onTool('respond','completed',{...common,request_id:reply,record_seq:r.seq,
+          turn_after:r.turn,turn_advanced:false,ok:false,raw_ok:false,dispatched:false,requires_response:false,
+          action_applied:false,recovery_required:true,dialog_id:null,dialog:null,city_window:null,tax_window:null,
+          effect:'blocked',error:'stale_dialog',raw_error:'stale_dialog',expired_dialog_id:params.dialog_id});
+      }
+      await emit('dialog',{...screen,waiting_turn_request:key});
+      await emit('dialog',{...screen,turn:fault==='late-skip'?3:2,
+        turn_candidate:fault==='late-request'?'wrong':key});
+      const request_id=randomUUID();
+      const params={...identity(),turn:2,request_id,origin_request_id:key,
+        lease:fault==='late-lease'?'other':'secret-lease-1'};
+      await input.onTool('confirm_turn','started',windowBinding('confirm_turn',params));
+      r.seq++;
+      r.recovery_required=false;
+      await input.onTool('confirm_turn','completed',{...identity(),session_id:r.id,origin_request_id:key,
+        request_id,turn:2,turn_before:1,turn_after:2,verified:true,record_seq:r.seq,observed_dialog_id:null,
+        ok:true,dispatched:fault==='late-dispatched',recovery_required:false,record_hash:digest(fault==='late-hash'?'x':String(r.seq))});
+      r.turn=2;
+      if(fault!=='late-missing-read'){
+        await emit('dialog',{...screen,turn:2,checkpoint_pending:true});
+        await state();
+        await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+          connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+      }
+      const save=randomUUID();
+      r.latest_save='T0002.SAV';
+      await input.onTool('settle_checkpoint','started',{request_id:save});
+      await input.onTool('settle_checkpoint','completed',{...identity(),request_id:save,ok:true,verified:true,
+        latest_save:r.latest_save,recovery_required:false});
+      await state();
+      return;
+    }
     if(protect) {
       r.origin={...identity(),seq:2,hash:digest('2'),action:reg.action_digest,request:key};
       throw Error('simulated stop before page recovery');
@@ -1720,6 +1769,27 @@ function naturalChange(t, fault, protect=false, admin=false) {
   }
   return {config,seen,recover,calls};
 }
+
+test('a delayed crossing adds a single non-action receipt before a separately verified checkpoint',async t=>{
+  const {config,seen}=naturalChange(t,'late');
+  const task=await runTask(config);
+  assert.equal(task.reason,'target',task.reason);
+  assert.equal(task.turn,2);
+  assert.equal(task.sequence,3);
+  assert.equal(seen.length,2);
+  assert.equal(seen[1].request,seen[0].request_id);
+  assert.equal(seen[1].prev,digest('2'));
+  const refused=naturalChange(t,'late-refusal');
+  const outcome=await runTask(refused.config);
+  assert.equal(outcome.reason,'target',JSON.stringify(outcome.segments[0].failure));
+  assert.equal(outcome.sequence,5);
+  assert.equal(refused.seen.at(-1).prev,digest('4'));
+  for(const variant of ['skip','request','lease','dispatched','archive','hash','missing-read']){
+    const f=naturalChange(t,'late-'+variant);
+    const result=await runTask(f.config);
+    assert.equal(result.status,'recovery_required',variant);
+  }
+});
 
 test('a saved-turn modal retains the original unknown through pre-dispatch refusal and one arrival',async t=>{
   const {config,seen}=naturalChange(t);

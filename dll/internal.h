@@ -4,6 +4,7 @@
 #include "lease.h"
 #include "player_view.h"
 #include "types.h"
+#include "turn_progress.h"
 
 #include <windows.h>
 
@@ -62,7 +63,6 @@ struct Pending {
 
 constexpr DWORD kNoEffectMs = 1500;
 
-constexpr DWORD kRepostEndTurnMs = 2500;
 
 // The game's own dialog answer handlers. They act on *kVaPopup and are meant
 // to run inside that dialog's message loop, where a click runs them too.
@@ -206,9 +206,7 @@ extern FnGetSq g_square;
 extern FnStr g_string;
 extern FnYear g_year_fn;
 extern Pending g_pending;
-extern bool g_turn_inflight;
-extern int g_inflight_turn;
-extern int g_inflight_year;
+extern TurnProgress g_turn;
 extern ProduceRun g_produce;
 extern int g_produce_runs;
 extern RatesRun g_rates;
@@ -304,7 +302,7 @@ DialogChoices ChoicesFor(void* dlg);
 std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string& head);
 std::string DialogEditsJson(void* dlg);
 HWND DialogWindow(void* dlg);
-void PostKey(HWND hwnd, UINT vk);
+bool PostKey(HWND hwnd, UINT vk);
 bool ResearchDialog(void* dlg);
 std::string DialogOptionsJson(void* dlg);
 std::string LeaseJson();
@@ -346,7 +344,7 @@ void BeginUnitPending(PendingKind kind, int unit, int tx, int ty);
 bool UnitAlive();
 bool UnitChanged();
 void KeepPumping(DWORD now);
-bool PostEndTurn();
+bool PostEndTurn(UINT& menu);
 int GameYear();
 std::string TurnJson();
 int SehClickUnit(int x, int y);

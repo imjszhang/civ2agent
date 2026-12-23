@@ -15,7 +15,7 @@ class TurnRecords(unittest.TestCase):
         return dict(fixture.recording_board(1), dialog=dict(fixture.dialog("通知"+str(n)), window=100+n),
                     dialog_id=f"4242-{n}")
 
-    def make_debt(self):
+    def make_debt(self, tracked=False):
         self.session["record_mode"] = "managed"
         fixture.session.save(self.path, self.session)
         def unknown():
@@ -23,7 +23,7 @@ class TurnRecords(unittest.TestCase):
             return receipts.receipt("end-turn", {"ok": False, "error": "modal_open"},
                                     before, self.board, "unknown", True)
         with patch.dict(os.environ, CIV2_ACTION_DIGEST="a"*64):
-            self.assertEqual(self.act("original", unknown)["record_seq"], 2)
+            self.assertEqual(self.act("original", unknown, tracked=tracked)["record_seq"], 2)
         with turn_records.locked(self.path, self.session) as log:
             row = log.rows[-1]
         return dict(id=self.session["id"], instance_id=self.session["instance_id"], game_pid=4242, turn=1,
@@ -36,6 +36,105 @@ class TurnRecords(unittest.TestCase):
         with patch.dict(os.environ, CIV2_REQUEST_ID="notice", CIV2_ACTION_SOURCE=source,
                         CIV2_ACTION_DIGEST="b"*64, CIV2_WINDOW_PROOF=json.dumps(proof)):
             return turn_records.act("respond", req, dispatch, lambda *a, **kw: self.board.copy())
+
+    def tracked_debt(self):
+        proof = self.make_debt(tracked=True)
+        progress = dict(ok=True, turn_key=record_check.turn_key(proof["instance_id"], "original"),
+                        game_pid=4242, from_turn=1, turn=2, arrived=True, ready=True, input="menu", confirmations=1)
+        return dict(proof, window=None), progress
+
+    def confirm(self, proof, *values):
+        pipe = Mock(side_effect=values)
+        with patch.dict(os.environ, CIV2AGENT_LEASE="private-token"):
+            result = turn_records.confirm_turn(self.path, self.session, 2, proof, "probe", pipe)
+        self.assertEqual([c.args[0]["op"] for c in pipe.call_args_list], ["turn_status", "snapshot", "turn_status"])
+        return result
+
+    def test_late_arrival_is_one_atomic_append_without_input_or_save(self):
+        proof, status = self.tracked_debt()
+        old = (self.path/"executions"/"T0001.jsonl").read_bytes()
+        result = self.confirm(proof, status, fixture.recording_board(2), status)
+        self.assertEqual((result["dispatched"], result["turn"], result["record_seq"]), (False, 2, 3))
+        self.assertEqual((self.path/"executions"/"T0001.jsonl").read_bytes(), old)
+        self.assertFalse((self.path/"saves"/"T0002.SAV").exists())
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual([r["kind"] for r in log.rows], ["intent", "result", "arrival"])
+            self.assertEqual(log.rows[1]["effect"], "unknown")
+            self.assertEqual(log.rows[2]["confirmed_by"], "probe")
+            self.assertEqual(record_check.unresolved(log.rows), [])
+            with self.assertRaisesRegex(ValueError, "repeated end-turn"):
+                repeated = dict(log.rows[0], request_id="other", seq=3,
+                                turn_key=record_check.turn_key(proof["instance_id"], "other"))
+                record_check._links(log.rows[:2] + [repeated])
+            for change in (dict(confirmed_by="original"), dict(turn=3), dict(request_id="missing"),
+                           dict(turn_proof={**log.rows[2]["turn_proof"], "input":"enter"})):
+                with self.assertRaises(ValueError):
+                    record_check._links(log.rows[:2]+[dict(log.rows[2], **change)])
+        with self.assertRaises(ValueError):
+            self.confirm(proof)
+        expected = [str(4242), str(result["record_seq"]), result["record_hash"]]
+        with self.host.game(dict(ok=True,in_game=True),fixture.recording_board(2)):
+            cmd = fixture.session.cmd_checkpoint
+            args = fixture.session.argparse.Namespace(expected_turn=2, expected_id=proof["id"],
+                expected_instance=proof["instance_id"], settle_pending=expected)
+            with patch.dict(os.environ):
+                self.assertTrue(cmd(args)["verified"])
+                with self.assertRaises(store.SessionError):
+                    cmd(args)
+
+    def test_late_arrival_after_a_proven_guard_refusal(self):
+        proof, status = self.tracked_debt()
+        proof.update(target=modal.prompt(self.board, 4242))
+        self.board = fixture.recording_board(1)
+        req = dict(expected_turn=1, expected_pid=4242, dialog_id="4242-1", option=0)
+        send = Mock(side_effect=AssertionError("must not dispatch"))
+        with patch.dict(os.environ, CIV2_REQUEST_ID="notice", CIV2_ACTION_SOURCE="mcp",
+                        CIV2_ACTION_DIGEST="b"*64, CIV2_WINDOW_PROOF=json.dumps(proof)):
+            refusal = turn_records.act("respond", req, send, lambda *a, **kw: self.board.copy())
+        self.assertEqual(refusal.get("record_seq"), 4, refusal)
+        self.assertFalse(refusal["dispatched"])
+        send.assert_not_called()
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual([r["request_id"] for r in record_check.unresolved(log.rows)], ["original"])
+            proof.update(head=4, latest="notice", tail=log.rows[-1]["hash"])
+        self.assertEqual(self.confirm(proof, status, fixture.recording_board(2), status)["record_seq"], 5)
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual([r["kind"] for r in log.rows], ["intent","result","intent","result","arrival"])
+            self.assertFalse(record_check.unresolved(log.rows))
+            # Validate the actual archive step rather than trusting the host.
+            import civ2lifecycle as local
+            step = dict(proof, request_id="probe", dialog_id=None, record_hash=log.rows[-1]["hash"], prev=proof["tail"])
+            local._verify_turn(log.rows, step, 5, "managed", log.session)
+            for changes in (dict(prev="x"), dict(request_id="original"), dict(seq=4), dict(game_pid=1)):
+                with self.assertRaises(ValueError):
+                    local._verify_turn(log.rows, dict(step, **changes), 5, "managed", log.session)
+
+    def test_late_arrival_does_not_answer_a_new_dialog(self):
+        proof, status = self.tracked_debt()
+        screen = dict(self.new_prompt(3), turn=2)
+        status.update(ready=False)
+        result = self.confirm(dict(proof, window=screen["dialog_id"]), status, screen, status)
+        self.assertEqual(result["observed_dialog_id"], "4242-3")
+        self.assertNotIn("checkpoint", result)
+
+    def test_late_arrival_refuses_conflicting_or_incomplete_evidence(self):
+        proof, status = self.tracked_debt()
+        board = fixture.recording_board(2)
+        for change in (dict(head=4), dict(hash="a"*64), dict(game_pid=2), dict(request="wrong"),
+                       dict(instance_id="another"), dict(latest="other"), dict(window="4242-2")):
+            with self.assertRaises(ValueError, msg=change):
+                self.confirm(dict(proof, **change), status, board, status)
+        for change in (dict(arrived=False), dict(ready=False), dict(ready=1), dict(turn=1), dict(turn=3),
+                       dict(game_pid=1), dict(turn_key="b"*32), dict(confirmations=2), dict(source="cached")):
+            with self.assertRaises(ValueError, msg=change):
+                self.confirm(proof, status, board, dict(status, **change))
+        for change in (dict(turn=1), dict(turn=3), dict(human_turn=False), dict(desktop_paused=True),
+                       dict(game_pid=2), dict(background=False), dict(unidentified_modal=True)):
+            with self.assertRaises(ValueError, msg=change):
+                self.confirm(proof, status, dict(board, **change), status)
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual(len(log.rows), 2)
+            self.assertEqual(record_check.unresolved(log.rows), log.rows[1:])
 
     def test_saved_turn_superseded_notification_requires_both_witnesses(self):
         proof = self.make_debt()
@@ -160,13 +259,16 @@ class TurnRecords(unittest.TestCase):
         self.assertNotIn(b"private-token", b"".join(files.values()))
         return record_check.ordered_rows(files, self.path.name, mode="generic")
 
-    def act(self, rid, dispatch, name="end-turn", source="mcp"):
+    def act(self, rid, dispatch, name="end-turn", source="mcp", tracked=False):
         def sample(payload, connect_s):
             self.assertEqual(payload["op"], "snapshot")
             return dict(self.board, lease={"id":"private-token"})
         with patch.dict(os.environ, CIV2_REQUEST_ID=rid,
                         CIV2_ACTION_SOURCE=source, CIV2AGENT_LEASE="private-token"):
-            return turn_records.act(name, {"expected_turn": self.board["turn"]}, dispatch, sample)
+            request = {"expected_turn": self.board["turn"]}
+            if tracked:
+                request["op"] = "end_turn"
+            return turn_records.act(name, request, dispatch, sample)
 
     def advance(self):
         before = self.board

@@ -141,6 +141,10 @@ std::string CheckGameTarget(int turn, const std::string& dialog_id, int request_
 
 void GameObserveDialog() {
   CheckObservationScope();
+  if (g_turn.Active()) {
+    if (!GameInMatch() || civ2::desktopPaused) g_turn = {};
+    else g_turn.Observe(G()->turn, Human());
+  }
   void* now = DialogPtr();
   if (now && now != g_last_dialog) {
     InvalidateWindowId();
@@ -196,10 +200,9 @@ bool GameTakeModalAbort(std::string& response_json) {
   std::string turn;
   if (MatchLive()) {
     turn = std::string("\"turn\":") + std::to_string(G()->turn) + ",\"year\":" + std::to_string(GameYear()) + ",";
-    if (g_turn_inflight) {
-      bool ended = G()->turn != g_inflight_turn || G()->year != g_inflight_year;
+    if (g_turn.Active() && !g_turn.invalid) {
+      bool ended = G()->turn == g_turn.from + 1;
       turn += std::string("\"turn_ended\":") + (ended ? "true" : "false") + ",";
-      if (ended) g_turn_inflight = false;
     }
   }
   const char* reason = dialog ? "出现对话框"
@@ -632,7 +635,27 @@ std::string GameActJson(const ActArgs& a) {
   return ErrJson("illegal", "未知动作 " + name);
 }
 
-std::string GameBeginEndTurnJson() {
+void GameObserveTurnCommand(void* window, unsigned id) {
+  if (g_pending.kind == PendingKind::EndTurn && window && window == MainWindow()) g_turn.Delivered(id);
+}
+
+std::string GameTurnStatusJson(const std::string& key, const std::string& lease, int origin, int pid, int depth) {
+  if (!GameInMatch() || civ2::desktopPaused || pid <= 0 || static_cast<DWORD>(pid) != GetCurrentProcessId() ||
+      !g_turn.Matches(key, lease, origin) || g_turn.player != Human())
+    return ErrJson("wrong_game", "无法核实原结束回合请求");
+  const auto turn = G()->turn;
+  const bool ready = depth == 1 && HumansTurn() && !GameWindowModal() && !GameCityWindowOpen() &&
+                     !GameDialogOpen() && !GameModalScreenOpen() && !GameMovieOpen() && !GameCouncilOpen() &&
+                     !GameUnregisteredLock();
+  return OkJson("\"turn_key\":" + JsonString(key) + ",\"game_pid\":" + std::to_string(pid) +
+                ",\"from_turn\":" + std::to_string(origin) + ",\"turn\":" + std::to_string(turn) +
+                ",\"arrived\":" + (g_turn.arrived ? "true" : "false") +
+                ",\"ready\":" + (ready ? "true" : "false") +
+                ",\"input\":" + (g_turn.menu ? "\"menu\"" : "\"enter\"") +
+                ",\"confirmations\":" + (g_turn.confirmed ? "1" : "0"));
+}
+
+std::string GameBeginEndTurnJson(const std::string& key, const std::string& lease, int expected) {
   BeginGuard begin_guard;
   std::string err;
   if (!RequireMatch(err)) return err;
@@ -641,26 +664,16 @@ std::string GameBeginEndTurnJson() {
     if (GameTakeModalAbort(held)) return held.insert(1, "\"dispatched\":false,");
   }
   auto* game = G();
-  // The news dialog closed and the human turn has already started. Posting
-  // 结束全部回合 again would skip that turn, because sleeping units end it
-  // at once. Hand the new turn back instead.
-  if (g_turn_inflight && (game->turn != g_inflight_turn || game->year != g_inflight_year)) {
-    g_turn_inflight = false;
-    return TurnJson().insert(1, "\"acknowledgement\":true,\"dispatched\":false,");
+  // No read or retry may start another input for the same player turn.
+  if (!g_turn.MayStart(game->turn, expected, key))
+    return ErrJson("wrong_game", "上次结束回合尚未核实或请求已过期").insert(1, "\"dispatched\":false,");
+  if (!HumansTurn()) return ErrJson("not_your_turn", "尚未轮到玩家").insert(1, "\"dispatched\":false,");
+  g_turn = {key, lease, game->turn, Human()};
+  if (!PostEndTurn(g_turn.menu)) {
+    // Partial keyboard delivery cannot be declared safe to retry.
+    g_turn.invalid = true;
+    return ErrJson("game_fault", "未核实结束回合消息");
   }
-  if (g_turn_inflight) {
-    g_pending = {};
-    g_pending.kind = PendingKind::EndTurn;
-    g_pending.turn = g_inflight_turn;
-    g_pending.year = g_inflight_year;
-    g_pending.posted = GetTickCount();
-    AttachPending();
-    return {};
-  }
-  if (!PostEndTurn()) return ErrJson("game_fault", "找不到游戏窗口");
-  g_turn_inflight = true;
-  g_inflight_turn = game->turn;
-  g_inflight_year = game->year;
   g_pending = {};
   g_pending.kind = PendingKind::EndTurn;
   g_pending.turn = game->turn;

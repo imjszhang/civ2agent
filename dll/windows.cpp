@@ -12,13 +12,13 @@ HWND DialogWindow(void* dlg) {
   return find.hwnd;
 }
 
-void PostKey(HWND hwnd, UINT vk) {
+bool PostKey(HWND hwnd, UINT vk) {
   UINT scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
   LPARAM down = 1 | (static_cast<LPARAM>(scan) << 16);
   LPARAM up = down | (1u << 30) | (1u << 31);
-  PostMessageA(hwnd, WM_KEYDOWN, vk, down);
-  if (vk == VK_RETURN || vk == VK_SPACE) PostMessageA(hwnd, WM_CHAR, vk, down);
-  PostMessageA(hwnd, WM_KEYUP, vk, up);
+  if (!PostMessageA(hwnd, WM_KEYDOWN, vk, down)) return false;
+  const bool written = (vk != VK_RETURN && vk != VK_SPACE) || PostMessageA(hwnd, WM_CHAR, vk, down);
+  return PostMessageA(hwnd, WM_KEYUP, vk, up) && written;
 }
 
 BOOL CALLBACK PickMainWindow(HWND hwnd, LPARAM lp) {
@@ -127,6 +127,7 @@ MenuCommand FindCommand(const wchar_t* shortcut) {
       if (!tab || wcscmp(tab + 1, shortcut) != 0) continue;
       found.id = GetMenuItemID(sub, j);
       UINT state = GetMenuState(sub, j, MF_BYPOSITION);
+      if (state == UINT(-1) || found.id == UINT(-1)) return {};
       found.enabled = (state & (MF_GRAYED | MF_DISABLED)) == 0;
       return found;
     }

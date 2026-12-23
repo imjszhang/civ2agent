@@ -59,6 +59,11 @@ target_link_options(civ2agent-launch PRIVATE /ENTRY:wmainCRTStartup)
 target_link_libraries(civ2agent-launch PRIVATE kernel32 user32)
 
 enable_testing()
+add_executable(turn_progress_test tests/cpp/turn_progress_test.cpp)
+target_include_directories(turn_progress_test PRIVATE dll)
+target_compile_options(turn_progress_test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME turn_progress COMMAND turn_progress_test)
+
 add_executable(lease_test tests/cpp/lease_test.cpp dll/lease.cpp)
 target_include_directories(lease_test PRIVATE dll)
 target_compile_options(lease_test PRIVATE /W3 /utf-8)

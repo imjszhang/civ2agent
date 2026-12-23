@@ -161,7 +161,24 @@ def _intent(log, name, req, before, source):
     return fields
 
 
-def _evidence(log, source, turn, rid, result):
+def _progress(transact, intent, pid):
+    from civ2lib.board import player_read
+    body = receipts.send(transact, dict(op="turn_status", turn_key=intent["turn_key"],
+                                        expected_pid=pid, expected_turn=intent["turn"]), 3)
+    record_check.check(body.get("ok") is True and player_read("turn_status", body), "missing native progress")
+    proof = {k: v for k, v in body.items() if k != "ok"}
+    proof["origin"] = intent["request_id"]
+    record_check.check_progress(proof, intent, pid)
+    return proof
+
+
+def _arrival(log, source, turn, rid, after, proof=None, **late):
+    record_check.check(type(after) is int and after == turn + 1, "invalid turn increment")
+    fields = dict(turn_proof=proof) if proof else {}
+    log.add("arrival", source, after, rid, from_turn=turn, **fields, **late)
+
+
+def _evidence(log, source, turn, rid, result, transact=None):
     fields = without_lease({k: result[k] for k in record_check.RESULT if k in result})
     fields["command"] = result["command"]
     if result.get("acknowledgement"):
@@ -180,7 +197,15 @@ def _evidence(log, source, turn, rid, result):
     log.add("result", source, turn, rid, **fields)
     after = result.get("turn_after")
     if type(after) is int and after > turn and result.get("turn_before") == turn:
-        log.add("arrival", source, after, rid, from_turn=turn)
+        origin = next((r for r in reversed(log.rows) if r["turn"] == turn and "turn_key" in r), None)
+        if origin is not None:
+            record_check.check(result.get("action_applied") is True and result.get("ok") is True
+                               and result.get("dispatched") is True and result.get("turn_advanced") is True,
+                               "unconfirmed advance")
+            proof = _progress(transact, origin, log.session["game_pid"])
+        else:
+            proof = None
+        _arrival(log, source, turn, rid, after, proof)
     # Advancing or answering a prompt permits continuation. It need not
     # establish the original action's effect.
     # Closing the target and reaching a clear board are independent. Keep
@@ -191,13 +216,57 @@ def _evidence(log, source, turn, rid, result):
                 and result.get("requires_response") is False
                 and (result.get("action_applied") is True or result.get("window_resolved") is True))
     if result.get("turn_advanced") is True or answered:
-        done = {r["request_id"] for r in log.rows if r["kind"] == "resolution"}
+        done = {r["request_id"] for r in log.rows if r["kind"] == "resolution" or "confirmed_by" in r}
         for r in log.rows:
             if (r["kind"] == "result" and r.get("effect") == "unknown" and r["request_id"] not in done
                     and r["instance_id"] == log.session["instance_id"] and r["request_id"] != rid
                     and (r.get("requires_response") or result.get("turn_advanced"))):
                 log.add("resolution", source, r["turn"], r["request_id"], evidence_request_id=rid,
                         observed_turn=after, effect="unknown")
+
+
+def confirm_turn(path, session, turn, proof, request, transact):
+    """Corroborate one late arrival. Never replay the command or touch a save."""
+    from civ2lib import saves
+    from civ2lib.board import player_snapshot
+    check = record_check.check
+    with locked(path, session) as log:
+        s = log.session
+        pid = s["game_pid"]
+        check(type(turn) is int and turn == s["saved_turn"] + 1 == s["turn"] + 1 == proof["turn"] + 1
+              and proof["id"] == s["id"] and proof["instance_id"] == s["instance_id"]
+              and s["record_mode"] == "managed" and pid == proof["game_pid"] and s.get("redirected")
+              and s.get("status") == "active" and not s.get("progress_gap") and not s.get("review_only")
+              and request and os.environ.get("CIV2AGENT_LEASE"), "wrong confirmation context")
+        head, _, pending = check_position(log.rows, s, turn)
+        check([r["request_id"] for r in pending] == [proof["request"]]
+              and pending[0].get("command") == "end-turn" and head == {"seq": proof["head"], "hash": proof["tail"]}
+              and pending[0]["seq"] == proof["seq"] and s["saved_seq"] < proof["seq"] - 1
+              and not any(r["kind"] == "arrival" and r["turn"] == turn for r in log.rows)
+              and f"T{turn:04d}.SAV" not in s.get("save_receipts", {})
+              and not (path / "saves" / f"T{turn:04d}.SAV").exists(), "unverified confirmation prefix")
+        target, latest, page = modal.replay(log.rows, proof)
+        check(not page and latest == proof["latest"] and modal.can_leave(target), "wrong modal history")
+        intent = log.rows[proof["seq"]-2]
+        check(intent["turn_key"] == record_check.turn_key(s["instance_id"], proof["request"]), "missing tracker")
+        # Bound, non-consuming native reads on either side of an independent
+        # player-view read. An empty UI alone cannot close the old request.
+        progress = _progress(transact, intent, pid)
+        screen = receipts.observe(transact, 3)
+        check(player_snapshot(screen) and screen["game_pid"] == pid and screen["turn"] == turn
+              and screen["background"] and not screen["desktop_paused"]
+              and progress == _progress(transact, intent, pid), "inconsistent turn observations")
+        saves.check_same_game(s, screen)
+        window = screen["dialog_id"]
+        check(window == proof["window"] and
+              (progress["ready"] and window is None and screen["human_turn"] and
+               all(screen[k] is None for k in ("dialog", "city_window", "tax_window"))
+               or not progress["ready"] and modal.arrival(target, screen, pid)), "unverified arrival screen")
+        _arrival(log, "mcp", turn-1, proof["request"], turn, progress,
+                 confirmed_by=request, dialog_id=window)
+        return dict(ok=True, verified=True, dispatched=False, id=s["id"], instance_id=s["instance_id"],
+                    game_pid=pid, turn=turn, turn_before=turn-1, turn_after=turn, origin_request_id=proof["request"],
+                    observed_dialog_id=window, record_seq=len(log.rows), record_hash=log.rows[-1]["hash"])
 
 
 def pending_window(rows, pending, instance):
@@ -283,6 +352,12 @@ def act(name, req, dispatch, transact, *, refused=None):
             if cp and cp.get("redirected"):
                 return receipts.blocked(name, fail("wrong_game", "首盘已重载，请刷新实体后重新决策", checkpoint=cp), before)
             fields = _intent(log, name, req, before, source)
+            if name == "end-turn" and req.get("op") in ("end_turn", "end-turn"):
+                if any(r["kind"] == "result" and r["command"] == "end-turn" and r["turn"] == turn
+                       and r["instance_id"] == session["instance_id"] and r.get("dispatched") is not False
+                       for r in log.rows):
+                    return receipts.blocked(name, fail("record_error", "本回合已发出结束请求，禁止重发"))
+                req["turn_key"] = fields["turn_key"] = record_check.turn_key(session["instance_id"], rid)
             log.add("intent", source, turn, rid, **fields)
             try:
                 result = receipts.blocked(name, bad, before) if bad else dispatch()
@@ -297,7 +372,7 @@ def act(name, req, dispatch, transact, *, refused=None):
                         result.get("game_pid") != session.get("game_pid") or
                         result.get("expired_dialog_id") != fields["args"].get("dialog_id")):
                     result.pop("expired_dialog_id")
-                _evidence(log, source, turn, rid, dict(result, command=name))
+                _evidence(log, source, turn, rid, dict(result, command=name), transact)
                 result["record_seq"] = len(log.rows)
                 if cp:
                     result["checkpoint"] = cp

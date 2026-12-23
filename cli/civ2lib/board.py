@@ -145,6 +145,11 @@ def player_read(op, response):
     """Check the complete wire read before any --only filtering, logs or saves."""
     if not player_windows(response) or type(response.get("ok")) is not bool:
         return False
+    if op == "turn_status":
+        if not response["ok"]:
+            return _fields(response, dict(ok=bool, error=str, reason=str), {"dispatched": bool})
+        return _shape(response, dict(ok=bool, turn_key=str, game_pid=int, from_turn=int, turn=int,
+                                     arrived=bool, ready=bool, input=str, confirmations=int))
     if op not in ("hello", "snapshot", "menu", "events"):
         return True
     if not response["ok"]:

@@ -202,14 +202,23 @@ def replay(rows, proof, *, final_turn=None, arrival_prompt=False):
         intent, row = rows[i:i+2]
         final = final_turn is not None and i+2 == end
         src, args = intent["source"], intent["args"]
+        # A pre-dispatch guard can find the board already clear while the
+        # original transition is still outstanding. This closes only the
+        # refused reply. Keep the last proven target as the generation floor.
+        vanished = (not final and src == "mcp" and not proof.get("generic") and
+                    rows[seq-2].get("turn_key") and row.get("expired_dialog_id") == target["id"] and
+                    row["dispatched"] is False and row.get("dialog_id") is None and
+                    prompt_ended(target, row, pid, False))
         check(intent["kind"] == "intent" and row["kind"] == "result" and row["command"] == "respond"
               and row["turn"] == row["turn_before"] == turn and row["turn_after"] == (final_turn if final else turn)
               and row["instance_id"] == proof["instance_id"] and intent["request_id"] == row["request_id"]
               and row["turn_advanced"] is (final and turn != final_turn) and row["acknowledgement"] is False
-              and row["requires_response"] is (not final or arrival_prompt) and not row.get("observation_error")
+              and row["requires_response"] is (not vanished and (not final or arrival_prompt)) and not row.get("observation_error")
               and (src == "page" or not page and src == "mcp"), "unverified response")
         last = row["request_id"]
         page = src == "page"
+        if vanished:
+            continue
         if row.get("expired_dialog_id"):
             # record_check already proves a paired, pre-dispatch refusal.
             newer = prompt(row, pid)
@@ -250,6 +259,11 @@ def permit(rows, pending, session, proof, name, request, before, source, rid, ba
           and target["id"] == request["dialog_id"] and before["ok"] is True and before["in_game"] is True,
           "unbound modal response")
     floor, latest, page = replay(rows, proof)
+    if (source == "mcp" and not proof.get("generic") and not page and bad and
+            bad.get("expired_dialog_id") == target["id"] and target == floor and
+            proof["latest"] == latest and rows[proof["seq"]-2].get("turn_key") and
+            before["dialog_id"] is None and prompt_ended(target, dict(before, requires_response=False), pid, False)):
+        return
     live = prompt(before, pid)
     check(proof["latest"] == latest and follows(floor, target) and (not page or source == "page")
           and (not bad and target == live or source == "mcp" and bad and bad.get("expired_dialog_id") == target["id"]

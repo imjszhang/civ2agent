@@ -61,7 +61,7 @@ const save = (v: unknown, turn: number) => typeof v === "string" &&
   /^(?:T\d{4}|P\d{4}(?:-[a-f0-9]{8})?)\.SAV$/.test(v) && Number(v.slice(1,5)) === turn;
 const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
   "respond", "rates", "revolt", "end-turn"]);
-const writes = new Set([...actions, "start_game", "resume_game", "close_game", "settle_checkpoint"]);
+const writes = new Set([...actions, "start_game", "resume_game", "close_game", "settle_checkpoint", "confirm_turn"]);
 
 export class PlayerLifecycle {
   private readonly file: string;
@@ -397,7 +397,8 @@ export class PlayerLifecycle {
     const gate = this.deps.gate;
     const last = gate.writeStatus().last_write;
     if (!match || !p || p.turn !== match.turn || !last || last.request_id !== p.request ||
-        (p.expired ? last.error !== "stale_dialog" || last.dispatched !== false : !last.dialog_id) ||
+        (p.confirmed ? last.command !== "confirm_turn" || last.dispatched !== false || last.ok !== true :
+          p.expired ? last.error !== "stale_dialog" || last.dispatched !== false : !last.dialog_id) ||
         last.turn_after !== match.turn || last.id !== match.id || last.instance_id !== match.instance_id ||
         !this.checkpointLive(g, p) || !gate.durableReceipt(p.request) ||
         (p.arrival !== p.request && !gate.durableReceipt(p.arrival))) return "recovery_required";
@@ -435,6 +436,20 @@ export class PlayerLifecycle {
     g.checkpoint = { arrival: checkpoint.arrival, request, turn: match.turn, epoch: gate.epoch(), expired: true,
       via, latestWindow: floor, sequence: head.seq, hash: head.hash };
     return !this.checkpointError(g);
+  }
+
+  private turnLive(g: Grant, via?: () => boolean) {
+    const {debt, memory, registrations, generation, grant_request_id} = g.task;
+    return !!debt && !debt.revoked && debt.generation === generation && debt.grant === grant_request_id &&
+      this.current === g && !g.stopping && !g.rotating && !g.protect && !g.checkpoint &&
+      !g.scope.verificationRequired() && g.claimedVia === via && (!via || via()) && g.scope.ownsLease() &&
+      this.now() < g.expires && g.task.record_mode === "managed" && memory.match?.turn === debt.origin.turn &&
+      memory.match.instance_id === debt.origin.instance_id && memory.match.game_pid === debt.origin.game_pid &&
+      memory.match.id === debt.origin.id && !memory.match.pausedSave &&
+      this.deps.gate.modalRequest() === debt.origin.request && memory.requests.includes(debt.origin.request) &&
+      registrations?.some(r => r.request_id === debt.origin.request && r.action_digest === debt.origin.action &&
+        r.generation === generation && r.consumed && r.lease_revision === this.deps.gate.view().revision) &&
+      !registrations.some(r => !r.consumed && r.generation === generation);
   }
 
   private modalLive(g: Grant, id: unknown) {
@@ -600,6 +615,25 @@ export class PlayerLifecycle {
       if (!menu || !observed || !this.observationLive(g) || !this.observedAction(g, action, payload))
         return denied("recovery_required");
       const cursor = g.checkpoint ?? g.cursor!;
+      // The target may have gone away while its answer was in flight to
+      // registration. Retire only that answer. The registration read cannot
+      // confer a crossing permit, update the match or trigger a save.
+      if (modal && this.turnLive(g,g.claimedVia)) {
+        const seen = {...match,turn:match.turn+1};
+        const clear = clearMenu(menu,seen,gate);
+        const next = menu.turn === seen.turn && !clear && dialogTarget(menu,seen,{latestWindow:cursor.latestWindow},gate)
+          ? windowSample(menu,match.game_pid,true) : undefined;
+        if (clear || next || clearMenu(menu,match,gate)) {
+          const origin = gate.observeTurn(menu.turn,!next,next);
+          gate.clearTurnOffer();
+          if (origin && origin === task.debt?.origin.request) {
+            cursor.latestWindow++;
+            delete g.observation;
+            return { ...denied("stale_dialog"), registered: false, action_request_id: request, action_digest };
+          }
+          return denied("recovery_required");
+        }
+      }
       const target = dialogTarget(menu, match, cursor, gate);
       if (modal) {
         const next = windowSample(menu,match.game_pid,true);
@@ -637,6 +671,12 @@ export class PlayerLifecycle {
     const g = this.current;
     if (!g || g.scope !== scope || !scope.ownsLease() || this.blocked(g, name, args) ||
         (g.claimedVia && !g.claimedVia()) || !scope.canVerifyWith(name, args)) return denied("forbidden");
+    if (name === "confirm_turn") {
+      const proof = this.deps.gate.turnProof(args);
+      if (!proof || g.task.pending?.command !== name || g.task.pending.request_id !== args.request_id ||
+          !this.turnLive(g,g.claimedVia)) return denied("forbidden");
+      return {ok:true, proof};
+    }
     if (name === "settle_checkpoint") {
       const p = g.checkpoint, match = g.task.memory.match;
       const journal = this.deps.gate.writeStatus();
@@ -703,6 +743,7 @@ export class PlayerLifecycle {
     try {
       // Only a fresh, successful player dialog read can establish a target.
       if (["dialog", "state", "status", "recover_game", "release", "claim"].includes(name)) {
+        this.deps.gate.clearTurnOffer();
         if (checkpoint) delete checkpoint.observed;
         if (name !== "state" || !g.observation?.clear) delete g.observation;
       }
@@ -722,6 +763,9 @@ export class PlayerLifecycle {
           if (!validRequestId(request_id)) return denied("usage");
           const prior = this.deps.gate.writeStatus(request_id).requested_write;
           const registration = task.registrations?.find(r => r.request_id === request_id);
+          if (name === "confirm_turn" && (prior || registration || this.db.controls.includes(request_id) ||
+              !this.turnLive(g,transportLive) || !this.deps.gate.turnPermit(args)))
+            return denied("recovery_required");
           if (name === "settle_checkpoint") {
             const match = task.memory.match;
             if (prior || !checkpoint || !match || args.id !== match.id || args.instance_id !== match.instance_id ||
@@ -789,6 +833,15 @@ export class PlayerLifecycle {
       if (name === "dialog" && result.ok) {
         result.window_actions = [];
         result.checkpoint_pending = !!checkpoint;
+        if (match && !unsupported && this.turnLive(g,transportLive) && result.in_game === true &&
+            result.game_pid === match.game_pid && !result.unidentified_modal && !result.desktop_paused) {
+          const seen = {...match,turn:match.turn+1};
+          if (result.turn === seen.turn && (clearMenu(result,seen) || sample &&
+              dialogTarget(result,seen,{latestWindow:g.cursor?.latestWindow ?? 0}))) {
+            const origin = this.deps.gate.observeTurn(result.turn,clearMenu(result,seen),sample);
+            if (origin) result.turn_candidate = origin;
+          }
+        }
         if (match && match.turn === result.turn && g.claimedVia === transportLive &&
             (!transportLive || transportLive()) && scope.ownsLease()) {
           if (g.cursor?.instance !== match.instance_id)
@@ -803,6 +856,10 @@ export class PlayerLifecycle {
           if (task.debt && !task.debt.revoked && !g.stopping && !g.rotating && !g.protect && !checkpoint &&
               this.deps.gate.observeModal(sample) === task.debt.origin.request && this.modalLive(g,target?.id))
             result.pending_window_request = task.debt.origin.request;
+          if (clear && this.turnLive(g,transportLive)) {
+            const origin = this.deps.gate.observeTurn(result.turn,true);
+            if (origin) result.waiting_turn_request = origin;
+          }
           result.window_actions = this.windowActions(g);
         }
       }
@@ -859,7 +916,22 @@ export class PlayerLifecycle {
             }
           }
           delete g.observation;
-          if (checkpoint && actions.has(name) && (checkpoint.follow ||
+          if (name === "confirm_turn") {
+            const request = task.pending.request_id;
+            if (!match || !task.debt || task.debt.origin.request !== args.origin_request_id ||
+                match.turn !== task.debt.origin.turn+1 || !result.ok || result.recovery_required !== false ||
+                !proof?.ok || proof.command !== name || proof.dispatched !== false || !gate.durableReceipt(request) ||
+                !memory.requests.includes(request) || !gate.writeStatus(task.debt.origin.request).requested_write?.resolved ||
+                gate.modalRequest() || g.claimedVia !== transportLive || transportLive && !transportLive() ||
+                !scope.ownsLease() || this.now() >= g.expires || g.stopping || g.rotating || g.protect)
+              return {ok:false,error:"recovery_required",request_id:request,dispatched:false,recovery_required:true};
+            g.checkpoint = {arrival:request,request,confirmed:true,epoch:gate.epoch(),turn:match.turn,via:transportLive,
+              latestWindow:result.observed_dialog_id ? Number(String(result.observed_dialog_id).split("-")[1]) :
+                g.cursor?.latestWindow ?? 0, sequence:Number(result.record_seq),hash:String(result.record_hash)};
+            if (this.checkpointError({...g,task:{...task,memory}}))
+              return {ok:false,error:"recovery_required",request_id:request,dispatched:false,recovery_required:true};
+            delete task.debt;
+          } else if (checkpoint && actions.has(name) && (checkpoint.follow ||
               ((name === "close-city" || name === "rates") && result.effect === "unknown"))) {
             // An unresolved effect may leave a different, verifiable prompt.
             // Only retain the existing arrival, never manufacture a new one.

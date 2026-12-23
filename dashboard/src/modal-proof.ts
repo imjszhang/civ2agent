@@ -1,7 +1,8 @@
 /** A result with an unknown effect owns the debt. The target of a reply
  * belongs to a fresh observation, never to a mutation of that result. */
+import { createHash } from "node:crypto";
 import path from "node:path";
-import { arrivalPrompt, promptEnded, currentPrompt, dialogType, modalOrigin, responsePrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { canLeave, arrivalPrompt, promptEnded, currentPrompt, dialogType, modalOrigin, responsePrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
 import { digest, rows, text } from "./arrival-proof.js";
 import type { CliResult } from "./cli.js";
 import { isStoredGame } from "./format.js";
@@ -106,18 +107,21 @@ export function traceModal(root: string, gate: Gate, origin: Anchor,
     const args = a.args as CliResult;
     const ctx = {city_window:null,tax_window:null,...a.context as CliResult,dialog_id:args.dialog_id};
     const before = windowSample(ctx,pid,true);
+    const vanished = !final && src === "mcp" && !origin.generic && intent.command === "end-turn" &&
+      intent.turn_key === turnKey(origin) && r.expired_dialog_id === target.id && r.dialog_id === null &&
+      promptEnded(target,r,pid,false);
     requireProof(proof.status === "completed" && r.ok === proof.ok &&
       (src === "mcp" && !origin.generic ? a.action_digest === proof.digest : !("action_digest" in a)) &&
       r.turn_after === (final ? end : turn) && r.turn_advanced === (final && end > turn) &&
-      r.acknowledgement === false && r.requires_response === (!final || !!finish?.prompt));
+      r.acknowledgement === false && r.requires_response === (!vanished && (!final || !!finish?.prompt)));
     latest = key;
     if (r.expired_dialog_id) {
       const next = windowSample(r,pid,true);
       requireProof(!final && src === "mcp" && r.expired_dialog_id === args.dialog_id &&
         r.dispatched === false && r.error === "stale_dialog" && r.raw_error === r.error &&
         r.ok === false && r.raw_ok === false && r.effect === "blocked" && r.action_applied === false &&
-        next && next.serial > Number(String(args.dialog_id).split("-")[1]) && currentPrompt(target,next,true));
-      target = next;
+        (vanished || next && next.serial > Number(String(args.dialog_id).split("-")[1]) && currentPrompt(target,next,true)));
+      if (!vanished && next) target = next;
       continue;
     }
     requireProof(before && currentPrompt(target,before,true) && r.ok === true && r.dispatched === true &&
@@ -188,4 +192,49 @@ export function modalAnchor(root: string, gate: Gate, result: CliResult, action:
     requireProof(proof.latest === key && proof.target.id === result.dialog_id);
     return anchor;
   } catch { return; }
+}
+
+/** An observed crossing is only a candidate. In particular, an empty menu
+ * never authorizes a reply, an ordinary action or a checkpoint. */
+export type TurnCandidate = Anchor & {
+  head: number; tail: string; latest: string; window: string | null;
+};
+
+export function turnCandidate(root: string, gate: Gate, origin: Anchor, sample?: Sample, floor?: Sample) {
+  const trace = traceModal(root, gate, origin);
+  const file = path.join(root, origin.id);
+  const [intent] = rows(file, origin.turn, origin.seq - 2);
+  requireProof(!trace.page && !origin.generic && intent.command === "end-turn" &&
+    intent.turn_key === turnKey(origin) && gate.writeStatus().last_write?.request_id === trace.latest);
+  requireProof(canLeave(trace.target) && (!floor || canLeave(floor)) &&
+    (!sample || arrivalPrompt(trace.target,sample,true) && (!floor || arrivalPrompt(floor,sample,true))));
+  return { ...origin, head: trace.head, tail: trace.tail, latest: trace.latest, window: sample?.id ?? null };
+}
+
+function turnKey(origin: Anchor) {
+  return createHash("sha256").update(origin.instance_id + ":" + origin.request).digest("hex").slice(0,32);
+}
+
+/** Reconcile only the single appended arrival. No action result or receipt
+ * is fabricated and the earlier result still has its original record_seq. */
+export function verifyTurnAppend(root: string, proof: TurnCandidate, request: string, value: CliResult) {
+  const {dir,s,head} = at(root, proof, true);
+  const suffix = rows(dir,proof.turn+1,proof.head);
+  const row = suffix[0], native = row?.turn_proof as CliResult;
+  requireProof(s.turn === proof.turn && s.saved_turn === s.turn && typeof s.saved_seq === "number" && s.saved_seq < proof.seq-1 &&
+    value.ok === true && value.dispatched === false && value.verified === true &&
+    value.id === proof.id && value.instance_id === proof.instance_id && value.game_pid === proof.game_pid &&
+    value.turn === proof.turn + 1 && value.turn_before === proof.turn && value.turn_after === value.turn &&
+    value.origin_request_id === proof.request && value.observed_dialog_id === proof.window &&
+    suffix.length === 1 && row.kind === "arrival" && row.v === 2 && row.source === "mcp" &&
+    row.id === proof.id && row.instance_id === proof.instance_id && row.from_turn === proof.turn &&
+    row.turn === value.turn && row.confirmed_by === request && row.request_id === proof.request &&
+    row.dialog_id === proof.window && row.prev === proof.tail && row.hash === digest(row) &&
+    row.seq === proof.head+1 && row.seq === head.seq && head.hash === row.hash &&
+    head.seq === value.record_seq && head.hash === value.record_hash &&
+    native?.origin === proof.request && native.turn_key === turnKey(proof) &&
+    native.game_pid === proof.game_pid && native.from_turn === proof.turn && native.turn === row.turn &&
+    native.arrived === true && native.ready === (proof.window === null) &&
+    (native.input === "menu" || native.input === "enter") &&
+    (native.confirmations === 0 || native.input === "menu" && native.confirmations === 1));
 }

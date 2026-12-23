@@ -236,7 +236,7 @@ COMMANDS = (
     Command("revolt", "act",
             "发动革命，相当于点「王国」菜单的「革命」。菜单是灰的就拒绝。确认框不代答，返回 modal_open，用 respond 选。",
             build=request("act", "revolt")),
-    Command("end-turn", "act", "结束回合，等到再次轮到玩家。中途有对话框时返回 modal_open，先 respond，再看 turn_ended。",
+    Command("end-turn", "act", "结束本回合一次。中途出现窗口时先重新观察并核实进度，禁止重发。",
             params=(Param("timeout_ms", "integer", "最多等多少毫秒", default=120000),),
             build=request("end_turn")),
     Command("save-game", "act",

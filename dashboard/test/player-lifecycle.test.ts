@@ -1336,6 +1336,7 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
   assert.equal((await register("advance",params,command)).registered,true);
   const start=await a.mutate(p,command,lease,{...params,request_id:"advance"},async()=>{
     append({kind:"intent",command,args:params,request_id:"advance",context:{},
+      ...(command==="end-turn" && {turn_key:sha(instance_id+":advance").slice(0,32)}),
       action_digest:fingerprint("mcp",command,{...params,id,instance_id,turn})});
     append({kind:"result",command,request_id:"advance",...initial});
     return {...initial,game_pid:42,record_seq:2,pending_action:command};
@@ -1365,7 +1366,7 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
           {raw_error:null,effect:"applied"}),...(next?panel(next):clear)};
       append({kind:"result",...common,...row});
       if(end>turn)append({kind:"arrival",source,turn:end,from_turn:turn,request_id:key});
-      if(!next || end>turn)append({kind:"resolution",source,request_id:"advance",observed_turn:end,
+      if(!stale && (!next || end>turn))append({kind:"resolution",source,request_id:"advance",observed_turn:end,
         evidence_request_id:key,effect:"unknown"});
       if(end>turn && !next)write(f.session,{...active,turn:end,saved_turn:end,saved_seq:records.length,
         saved_hash:hash,latest_save:"T0004.SAV"});
@@ -1376,7 +1377,7 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
       {op:"act",tool:"respond",id,instance_id,turn,args,dialog_id:args.dialog_id}):
       a.mutate(p,"respond",lease,{...args,request_id:key},run);
   };
-  return {...f,...a,active,head,g,p,lease,records,answer,observe,reply,register,screen};
+  return {...f,...a,active,head,g,p,lease,records,answer,observe,reply,register,screen,append};
 }
 
 test("pending action keeps its first dialog when a fresh observation supersedes A and B",async t=>{
@@ -1654,4 +1655,122 @@ test("an untyped page, an invalid upgrade and a changed option cannot authorize 
   assert.equal((await a.register("changed",a.answer(2))).ok,false);
   assert.deepEqual((await a.observe(3,palacePanel(3))).window_actions,[]);
   assert.equal(a.records.length,2);
+});
+
+async function lateTurn(a:Awaited<ReturnType<typeof changing>>, window:string|null=null,
+    bad:CliResult={}, key="confirmed") {
+  const args={id,instance_id,lease:a.lease,turn:4,request_id:key,origin_request_id:"advance"};
+  return a.mutate(a.p,"confirm_turn",a.lease,args,async()=>{
+    const auth=a.lifecycle.dispatchAuthorization(a.p,"confirm_turn",args);
+    const proof=auth.proof as CliResult;
+    assert.equal(proof?.request,"advance");
+    assert.equal(proof.window,window);
+    assert.equal(proof.tail,a.records.at(-1)!.hash);
+    a.append({kind:"arrival",request_id:"advance",confirmed_by:key,from_turn:3,turn:4,dialog_id:window,
+      turn_proof:{origin:"advance",turn_key:sha(instance_id+":advance").slice(0,32),game_pid:42,
+        from_turn:3,turn:4,arrived:true,ready:!window,input:"menu",confirmations:1},...bad});
+    return {ok:true,id,instance_id,game_pid:42,turn_before:3,turn_after:4,turn:4,verified:true,dispatched:false,
+      record_seq:a.records.length,record_hash:a.records.at(-1)!.hash,origin_request_id:"advance",observed_dialog_id:window};
+  });
+}
+
+test("late crossing requires one explicit proof before any save or action",async t=>{
+  const a=await changing(t);
+  assert.equal((await a.observe(1,clear)).waiting_turn_request,"advance");
+  assert.equal((await lateTurn(a)).ok,false);
+  const menu=await a.observe(1,{...clear,turn:4});
+  assert.equal(menu.turn_candidate,"advance");
+  assert.equal(menu.checkpoint_pending,false);
+  assert.deepEqual(menu.window_actions,[]);
+  assert.equal(a.p.snapshot().match?.turn,3);
+  assert.equal(a.gate.writeStatus().unresolved.length,1);
+  assert.equal((await a.register("old",a.answer(1))).ok,false);
+  const verified=await lateTurn(a);
+  assert.equal(verified.ok,true,JSON.stringify(verified));
+  const original=a.gate.writeStatus("advance").requested_write!;
+  assert.equal(original.effect,"unknown");
+  assert.equal(original.dialog_id,"42-1");
+  assert.equal(original.resolved,true);
+  assert.equal(a.p.snapshot().match?.turn,4);
+  assert.equal(a.records.length,3);
+  assert.equal((await lateTurn(a,null,{},"again")).ok,false);
+  const fresh=await a.observe(1,{...clear,turn:4});
+  assert.equal(fresh.checkpoint_pending,true);
+  assert.equal(JSON.parse(readFileSync(a.session,"utf8")).turn,3);
+  const save=await a.mutate(a.p,"settle_checkpoint",a.lease,{turn:4,request_id:"save"},async()=>{
+    const latest_save="T0004.SAV";
+    write(a.session,{...a.active,turn:4,saved_turn:4,latest_save,saved_seq:3,saved_hash:a.records[2].hash});
+    return {ok:true,verified:true,id,instance_id,turn:4,game_pid:42,latest_save};
+  });
+  assert.equal(save.ok,true,JSON.stringify(save));
+  assert.equal((await a.observe(1,{...clear,turn:4})).checkpoint_pending,false);
+});
+
+test("next-turn choice is observed again under the confirmed checkpoint",async t=>{
+  const a=await changing(t);
+  const next=await a.observe(2,{turn:4});
+  assert.equal(next.turn_candidate,"advance");
+  assert.deepEqual(next.window_actions,[]);
+  const confirmed=await lateTurn(a,"42-2");
+  assert.equal(confirmed.ok,true,JSON.stringify(confirmed));
+  const fresh=await a.observe(2,{turn:4});
+  assert.equal(fresh.checkpoint_pending,true);
+  assert.deepEqual(fresh.window_actions,["respond"]);
+});
+
+test("missing candidate, stale grant, wrong tail and malformed evidence never clear the old result",async t=>{
+  for(const change of [{turn:5,...clear},{turn:4},{turn:4,...clear,unidentified_modal:true}]){
+    const a=await changing(t);
+    assert.equal((await a.observe(1,change)).turn_candidate,undefined);
+    assert.equal((await lateTurn(a)).ok,false);
+  }
+  for(const bad of [{confirmed_by:"other"},{prev:"wrong"},{turn_proof:{}},{from_turn:1},{dialog_id:"42-2"}]){
+    const a=await changing(t);
+    await a.observe(1,{...clear,turn:4});
+    assert.equal((await lateTurn(a,null,bad)).ok,false);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.resolved,false);
+  }
+  const a=await changing(t);
+  await a.observe(1,{...clear,turn:4});
+  a.advance(60001);
+  assert.equal((await lateTurn(a)).ok,false);
+  assert.equal(a.records.length,2);
+});
+
+test("crossing at registration retires only the old reply and requires a fresh dialog",async t=>{
+  for(const atRegistration of [{...clear},{...clear,turn:4},{turn:4}]) {
+    const a=await changing(t);
+    await a.observe(1);
+    a.setMenu(raw(a.screen(2,atRegistration)));
+    const stale=await a.register("discarded",a.answer(1));
+    assert.equal(stale.error,"stale_dialog",JSON.stringify(stale));
+    assert.equal(stale.registered,false);
+    assert.equal(stale.dispatched,false);
+    assert.equal(a.gate.writeStatus("discarded").requested_write,null);
+    assert.equal(a.records.length,2);
+    assert.equal((await lateTurn(a)).ok,false);
+    assert.equal((await a.observe(2,{...clear,turn:4})).turn_candidate,"advance");
+    assert.equal((await lateTurn(a)).ok,true);
+  }
+  for(const bad of [{turn:5},{turn:4,game_pid:44},{turn:4,lease:{client:"lost"}}]){
+    const a=await changing(t);
+    await a.observe(1);
+    a.setMenu(raw(a.screen(2,{...clear,...bad})));
+    assert.equal((await a.register("unsafe",a.answer(1))).error,"recovery_required");
+    assert.equal(a.records.length,2);
+  }
+});
+
+test("a proven same-turn clear refusal cannot consume the pending end-turn",async t=>{
+  const a=await changing(t);
+  await a.observe(1);
+  assert.equal((await a.register("retired",a.answer(1))).registered,true);
+  const r=await a.reply("retired",1,3,0,true);
+  assert.equal(r.dispatched,false,JSON.stringify(r));
+  assert.equal(r.recovery_required,true);
+  assert.equal(a.records.length,4);
+  assert.equal((await a.observe(1,clear)).waiting_turn_request,"advance");
+  assert.equal((await a.observe(1,{...clear,turn:4})).turn_candidate,"advance");
+  assert.equal((await lateTurn(a)).ok,true);
+  assert.equal(a.records.length,5);
 });

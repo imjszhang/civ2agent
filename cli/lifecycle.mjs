@@ -534,7 +534,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,instance_id,phase,refusal,window_step,modal_step}) {
+      function archive({id,turn,sequence,instance_id,phase,refusal,window_step,modal_step,turn_step}) {
         const pre = phase==='preflight';
         const boundary = pre || ['handoff','close_game','final'].includes(phase);
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
@@ -546,6 +546,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               checked(phase==='record' && syncedHead?.pending===0 && syncedHead.seq===sequence-2,
                 'unverified_window_prefix');
               args.refusal={...refusal,prev:syncedHead.hash};
+            }
+            if (turn_step) {
+              checked(!window_step && !modal_step && !refusal && phase==='record' &&
+                syncedHead?.pending===0 && syncedHead.seq===sequence-1,'unverified_turn_prefix');
+              args.turn_step={...turn_step,prev:syncedHead.hash};
             }
             if (window_step) {
               checked(!refusal && phase===(window_step.final?'checkpoint':'record') && syncedHead?.pending===0 &&
@@ -566,6 +571,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
               (proof.seq===0 ? proof.hash==='' : /^[a-f0-9]{64}$/.test(proof.hash)) &&
               (!refusal || (proof.pending===0 && proof.seq===sequence && receipt.turn===turn &&
                 receipt.status==='active' && receipt.verified_refusal===refusal.request_id)) &&
+              (!turn_step || (receipt.verified_turn===turn_step.request_id && proof.pending===0 &&
+                proof.seq===sequence && proof.hash===turn_step.record_hash && receipt.turn===turn && receipt.status==='active')) &&
               (!modal_step || (receipt.verified_modal===modal_step.request_id && proof.pending===0 &&
                 proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
               (!window_step || (receipt.verified_window===window_step.request_id && proof.pending===0 &&
@@ -846,7 +853,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             // writer. This path cannot advance syncedHead or authorize play.
             const observed=audit.progress();
             if (segment.revoked && ['unsupported_interface','unverified_interface','unverified_modal',
-                'unverified_window_follow','unverified_window_prefix','unverified_modal_prefix'].includes(error) &&
+                'unverified_window_follow','unverified_window_prefix','unverified_modal_prefix','unverified_turn','unverified_turn_prefix'].includes(error) &&
                 revoked.id && revoked.id===observed.id && revoked.instance_id===observed.instance_id &&
                 revoked.game_pid===observed.game_pid && revoked.grant_request_id===segment.grant_request_id &&
                 revoked.title===task.title && revoked.created && revoked.turn>0) {

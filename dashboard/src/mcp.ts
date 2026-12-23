@@ -308,6 +308,9 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   };
 
   const docs = mcpTools(deps.playTools);
+  if (player) docs.push(toolDoc("confirm_turn",
+    "仅限原授权，核实先前结束回合的迟到结果。不会发出游戏输入或存档。",
+    true, { lease: LEASE_PROP, origin_request_id: REQUEST_PROP }, ["lease", "origin_request_id"]));
   if (player) docs.push(toolDoc("settle_checkpoint",
     "仅在原段已核实跨回合、窗口自行清除且仍待存盘时，完成该回合的一次自动存档。",
     true, { lease: LEASE_PROP }, ["lease"]));
@@ -323,7 +326,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 2, lease_timing: 1,
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 2, lease_timing: 1, turn_progress: 1,
     tools: [...documented.keys()],
     ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
   on("lifecycle_control", async args => lifecycle?.controlLive(args) ?? { ok: false, error: "forbidden" });
@@ -424,6 +427,13 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   });
 
   on("checkpoint", async args => mutate("checkpoint", args, lease => session(["checkpoint", ...expectedArgs(args)], CHECKPOINT_MS, lease, args.request_id)));
+
+  on("confirm_turn", async args => mutate("confirm_turn", args, lease => {
+    const auth = player && lifecycle?.dispatchAuthorization(player, "confirm_turn", args);
+    if (!auth?.ok) return Promise.resolve({ok:false,error:"forbidden",dispatched:false});
+    return session(["confirm-turn", ...expectedArgs(args), "--proof", JSON.stringify(auth.proof)],
+      CHECKPOINT_MS, lease, args.request_id);
+  }));
 
   on("settle_checkpoint", async args => mutate("settle_checkpoint", args, lease => {
     const auth = player && lifecycle?.dispatchAuthorization(player, "settle_checkpoint", args);

@@ -29,6 +29,8 @@ class LeaseTable {
   // A write with no current holder adopts id when id is set. A read never blocks.
   // A matching write refreshes the idle timer.
   LeaseDecision Check(const std::string& id, bool is_write, std::int64_t now);
+  // A progress read must not adopt, refresh or resurrect a lease.
+  bool Current(const std::string& id, std::int64_t now);
   void Retire();
   LeaseView View(std::int64_t now);
 

@@ -561,9 +561,9 @@ test("a pending city window only allows a matching close and keeps the request I
   await fixture(true);
   await writeFile(path.join(dir, "stub.py"), `import json, sys
 if sys.argv[4] == 'respond':
-    outcome = dict(ok=False, error='modal_open', effect='unknown', requires_response=True)
+    outcome = dict(ok=False, dispatched=True, error='modal_open', effect='unknown', requires_response=True)
 else:
-    outcome = dict(ok=True, action_applied=True, effect='applied', requires_response=False)
+    outcome = dict(ok=True, dispatched=True, action_applied=True, effect='applied', requires_response=False)
 print(json.dumps(outcome))
 `);
   const actions: Record<string, unknown>[] = [];

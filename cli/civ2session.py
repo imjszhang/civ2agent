@@ -393,6 +393,12 @@ def close_locked(args, path, active, session, result):
         verify_backup(path, session)
         if status.get("dialog_open"):
             note_game_over(path, session, status)
+        managed_end = session.get("record_mode") == "managed" and (
+            args.status == "ended" or session["status"] == "ended")
+        if managed_end and not (session["status"] == args.status == "ended" and not args.keep_running
+                                and args.expected_id == session["id"] and args.expected_turn == session["turn"]
+                                and args.expected_instance == session["instance_id"]):
+            raise SessionError("terminal_unconfirmed", "受管对局仅允许按同局、实例、回合及明确终局退出")
         if status["in_game"] and session["status"] != "ended":
             guard()
             if session["status"] != "active":
@@ -419,7 +425,11 @@ def close_locked(args, path, active, session, result):
             # recovered only against this exact pause, never an older receipt.
             session.update(status="closing", updated=now())
             save(path, session)
-        result["quit"] = quit_game(exit_program=True)
+        if managed_end:
+            from civ2lib import terminal_exit
+            result["quit"] = terminal_exit.close(path, session, guard)
+        else:
+            result["quit"] = quit_game(exit_program=True)
         if not result["quit"].get("ok") and game_running() is not False:
             raise SessionError("illegal", "游戏没有退出，保留备份和锁")
     else:

@@ -87,7 +87,7 @@ function receipt(body: CliResult): CliResult {
   if (typeof clean.id !== "string") delete clean.id;
   for (const field of ["warning", "warnings", "save_error", "checkpoint_error"]) if (body[field]) clean[field] = true;
   if (body.checkpoint) {
-    const cp = pick(body.checkpoint, "ok verified pending id instance_id turn year error redirected");
+    const cp = pick(body.checkpoint, "ok verified pending id instance_id turn year error redirected stage save_dispatched");
     cp.latest_save = saveName(record(body.checkpoint).latest_save, Number(cp.turn));
     clean.checkpoint = cp;
   }

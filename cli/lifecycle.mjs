@@ -282,6 +282,7 @@ function protectionSource(files,task,last,known,remote) {
 // verdict. Inspect only the game bound by the gateway to the original task.
 async function reconcile(files, task, control, sync, protect, verifyPrivate) {
   const last = task.segments.at(-1);
+  checked(!protect || !last?.game_result,'terminal_notice');
   const pending = ['running','recovery_required'].includes(task.status);
   checked(last && (pending || (protect && task.status==='active')),'nothing_to_reconcile');
   const report = {op:protect?'protect':'reconcile',time:new Date().toISOString(),runId:last.runId,ok:false};
@@ -326,7 +327,9 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
       checked(!after.granted && after.restored===true && after.progress_gap===true &&
         after.game_pid===game_pid && isDeepStrictEqual(after.exit,exit),'unverified_exit');
       Object.assign(report,{ok:true,id,turn,generation,exit,archive:proof});
+      if(last.game_result)checked(isDeepStrictEqual(last.game_result,proof.game_result),'changed_game_result');
       return {...identity,exit,status:'interrupted',reason:'process_exited',progress_gap:true,closed:true,
+        ...(proof.game_result && {game_result:proof.game_result}),
         pause_verified:false,version:proof.version,hash:exit.hash,sequence:exit.seq,
         state_sha256:undefined,continuity_sha256:undefined,protection:undefined};
     }
@@ -373,7 +376,17 @@ async function reconcile(files, task, control, sync, protect, verifyPrivate) {
       checked(['victory','defeat'].includes(remote.outcome) && remote.outcome===proof.outcome &&
         remote.restored===true,'outcome_unconfirmed');
       identity.outcome = remote.outcome;
+      if (last.game_result || proof.game_result) {
+        const f=last.game_result;
+        checked(f && last.revoked===true && last.revoke_request_id && last.reason==='terminal_notice' &&
+          isDeepStrictEqual(f,proof.game_result) && f.effect==='applied' && f.unresolved===0 &&
+          f.outcome===remote.outcome && f.id===id && f.turn===turn && f.game_pid===game_pid &&
+          f.instance_id===instance_id && f.hash===head.hash && f.sequence===head.seq &&
+          last.raw_evidence?.seq===head.seq && last.raw_evidence.hash===head.hash,'outcome_unconfirmed');
+        identity.game_result=f;
+      }
     } else if (!protect) {
+      checked(!last.game_result,'terminal_notice');
       checked(complete,'missing_observation');
       if (status==='paused') checked(pauseMatches,'pause_unconfirmed');
     }
@@ -534,7 +547,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         error ??= code;
         stop();
       }
-      function archive({id,turn,sequence,instance_id,phase,refusal,window_step,modal_step,turn_step}) {
+      function archive({id,turn,sequence,instance_id,phase,latest_save,refusal,window_step,modal_step,turn_step,pending_save}) {
         const pre = phase==='preflight';
         const boundary = pre || ['handoff','close_game','final'].includes(phase);
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
@@ -562,6 +575,12 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 syncedHead.seq===sequence-2-Number(modal_step.final)-Number(modal_step.advanced),'unverified_modal_prefix');
               args.modal_step={...modal_step,prev:syncedHead.hash};
             }
+            if (pending_save) {
+              checked(!window_step && !refusal && !turn_step && phase==='record' &&
+                syncedHead?.pending===0 && syncedHead.seq===sequence-2-Number(pending_save.advanced)-Number(!!modal_step),
+                'unverified_checkpoint_prefix');
+              args.pending_save={...pending_save,prev:syncedHead.hash};
+            }
             receipt = await sync(args);
             const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
@@ -575,6 +594,8 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 proof.seq===sequence && proof.hash===turn_step.record_hash && receipt.turn===turn && receipt.status==='active')) &&
               (!modal_step || (receipt.verified_modal===modal_step.request_id && proof.pending===0 &&
                 proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
+              (!pending_save || (receipt.verified_pending_save===pending_save.request_id && proof.pending===0 &&
+                proof.seq===sequence && receipt.turn===turn && receipt.latest_save===latest_save && receipt.status==='active')) &&
               (!window_step || (receipt.verified_window===window_step.request_id && proof.pending===0 &&
                 proof.seq===sequence && receipt.turn===turn && receipt.status==='active')) &&
               (!args.protection || (receipt.verified_protection===task.protection.reply &&
@@ -595,6 +616,11 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
           if (!valid) fail(reason);
           else {
+            if (phase==='record' && receipt.game_result) {
+              // Stop before any reply, even if the window is about to disappear.
+              // An outcome is neither an action acknowledgement nor a checkpoint.
+              fail('terminal_notice');
+            }
             syncedHead = receipt.executions;
             segment.archive = {version:receipt.version,sequence:receipt.executions.seq,turn:receipt.turn};
             if (boundary && !pre) final = receipt;
@@ -852,7 +878,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             // Capture otherwise lost results only after fencing the same
             // writer. This path cannot advance syncedHead or authorize play.
             const observed=audit.progress();
-            if (segment.revoked && ['unsupported_interface','unverified_interface','unverified_modal',
+            if (segment.revoked && ['terminal_notice','unsupported_interface','unverified_interface','unverified_modal',
                 'unverified_window_follow','unverified_window_prefix','unverified_modal_prefix','unverified_turn','unverified_turn_prefix'].includes(error) &&
                 revoked.id && revoked.id===observed.id && revoked.instance_id===observed.instance_id &&
                 revoked.game_pid===observed.game_pid && revoked.grant_request_id===segment.grant_request_id &&
@@ -867,6 +893,10 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                   raw.status==='active' && raw.version && raw.executions?.format==='v2' &&
                   raw.executions.seq>=sequence && /^[0-9a-f]{64}$/.test(raw.executions.hash),'invalid_raw_evidence');
                 segment.raw_evidence={version:raw.version,seq:raw.executions.seq,hash:raw.executions.hash};
+                const fact=raw.game_result;
+                if (fact && ['victory','defeat'].includes(fact.outcome) && fact.id===id && fact.turn===turn &&
+                  fact.instance_id===instance_id && fact.game_pid===game_pid && fact.sequence===raw.executions.seq &&
+                  fact.hash===raw.executions.hash) segment.game_result=fact;
               } catch { segment.raw_evidence_failed=true; }
               log('archive',{phase:'evidence',ok:false,raw_only:true,reason:error,id,turn,
                 captured:!!segment.raw_evidence,...segment.raw_evidence});

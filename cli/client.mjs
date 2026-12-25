@@ -89,6 +89,10 @@ export function createClient({url, credential, root, hostId}) {
   return Object.freeze({
     control: payload => invoke('control', payload),
     sync: payload => invoke('sync', payload),
+    // Read-only proof of the last visible outcome. Cannot verify a pause.
+    verifyTerminal: ({id,title,created,instance_id,game_pid,turn,sequence,hash,latest_save,version,recordMode}) =>
+      invoke('verify-local',{id,title,created,instance_id,game_pid,turn,sequence,hash,latest_save,version,
+        record_mode:recordMode,terminal_only:true}),
     verifyLocal: (task,{historical=false}={}) => verifyLocal(task,undefined,historical),
     async verifyInterruption(task, {events, archive, historical=false}) {
       const segment = task.segments.at(-1);

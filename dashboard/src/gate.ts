@@ -3,6 +3,7 @@ import { currentPrompt, windowSample, type Sample } from "../../cli/window-follo
 import { turnCandidate, verifyTurnAppend, type TurnCandidate, genericAnchor, onlyConfirmation, traceModal, type Anchor, type Prompt } from "./modal-proof.js";
 import { corroborate } from "./proof.js";
 import { provesArrival } from "./arrival-proof.js";
+import { deferredCheckpoint } from "./checkpoint-dialog.js";
 import { fingerprint, Journal } from "./journal.js";
 import type { CliResult } from "./cli.js";
 
@@ -562,14 +563,16 @@ export class Gate {
               result.unidentified_modal || (crossing && this.modal.page)) continue;
           const end = Number(result.turn_after);
           try {
-            const proof = traceModal(this.journalDir,this,this.modal.origin,
-              {source:this.lastWrite.source,turn:end,active:true,prompt:crossing});
             const cp = result.checkpoint as CliResult;
+            const deferred = end === p.turn+1 && (!crossing || cp?.error !== "modal_open") &&
+              this.lastWrite.source === "mcp" && !this.modal.page && deferredCheckpoint(result, end);
+            const proof = traceModal(this.journalDir,this,this.modal.origin,
+              {source:this.lastWrite.source,turn:end,active:true,prompt:crossing,deferred});
             if (proof.latest !== result.request_id || proof.head !== result.record_seq ||
                 proof.head !== p.head+3+Number(end>p.turn) ||
-                crossing && !(cp?.turn === end && cp.ok === false && cp.pending === true &&
-                  cp.verified === false && cp.error === "modal_open") ||
-                end>p.turn && !crossing && !(cp?.turn === end && cp.ok === true && cp.verified === true &&
+                crossing && !deferred && !(cp?.turn === end && cp.ok === false && cp.pending === true &&
+                  cp.verified === false && cp.error === "modal_open" && cp.save_dispatched !== true) ||
+                end>p.turn && !crossing && !deferred && !(cp?.turn === end && cp.ok === true && cp.verified === true &&
                   cp.id === p.id && cp.instance_id === p.instance_id)) continue;
           } catch { continue; }
         }

@@ -5,7 +5,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager, nullcontext
 
-from civ2lib import modal, receipts, record_check
+from civ2lib import modal, receipts, record_check, terminal
 from civ2lib.board import without_lease
 from civ2lib.pipe import fail
 from civ2lib.store import SessionError, now, require_active
@@ -325,6 +325,8 @@ def act(name, req, dispatch, transact, *, refused=None):
             turn = before["turn"]
             session = log.session
             _, _, pending = check_position(log.rows, session, turn)
+            if terminal.last_notice(log.rows, session):
+                return receipts.blocked(name, fail("game_over", "已记录己方终局通知，停止操作待核验"))
             witness = os.environ.get("CIV2_WINDOW_PROOF")
             if witness is not None:
                 modal.permit(log.rows, pending, session, json.loads(witness), name, req, before, source, rid, bad)
@@ -375,16 +377,22 @@ def act(name, req, dispatch, transact, *, refused=None):
                 _evidence(log, source, turn, rid, dict(result, command=name), transact)
                 result["record_seq"] = len(log.rows)
                 if cp:
-                    result["checkpoint"] = cp
+                    # A pre-action blocker is never a post-action read receipt.
+                    result["checkpoint"] = {k: v for k, v in cp.items() if k not in ("stage", "save_dispatched")}
                 if result.get("effect") not in ("unknown", "blocked") and (
                         result.get("turn_advanced") or session.get("saved_turn") != turn or name == "respond"):
                     after = receipts.observe(transact, 5)
-                    if after.get("ok") and after["turn"] != session.get("saved_turn"):
+                    target = result.get("turn_after")
+                    if not after.get("ok"):
+                        # The operation is already journaled. Only its post-action
+                        # read failed. Never infer an advance from that failure.
+                        result["checkpoint"] = saves.pending_read(session, target, after.get("error"))
+                    elif type(target) is not int or after["turn"] != target:
+                        result["checkpoint"] = dict(ok=False, verified=False, pending=True, error="wrong_game")
+                    elif after["turn"] != session.get("saved_turn"):
                         saved = saves.auto_checkpoint(path, session, after)
                         if saved:
                             result["checkpoint"] = saved
-                    elif not after.get("ok"):
-                        result["checkpoint"] = dict(verified=False, pending=True, error=after.get("error"))
             except (OSError, ValueError, SessionError, KeyError, TypeError):
                 result["record_error"] = "result_unverified"
             return result

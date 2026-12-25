@@ -566,6 +566,72 @@ class TurnRecords(unittest.TestCase):
         self.assertEqual(self.rows()[0]["snapshot"]["dialog"]["title"], "科技")
         self.assertTrue(self.rows()[0]["snapshot"]["tiles"])
 
+    def test_post_reply_timeout_preserves_the_original_arrival_for_one_settle(self):
+        def advance():
+            before = self.board
+            self.board = dict(fixture.recording_board(2), dialog=fixture.dialog("旅行者报告"), dialog_id="4242-1")
+            return receipts.receipt("end-turn", dict(ok=True), before, self.board, "applied", True)
+
+        self.assertEqual(self.act("advance", advance)["checkpoint"]["error"], "modal_open")
+        def answer():
+            before, self.board = self.board, fixture.recording_board(2)
+            return receipts.receipt("respond", dict(ok=True), before, self.board, "applied", True)
+
+        with patch.object(receipts, "observe", side_effect=[self.board, dict(ok=False,error="timeout")]), \
+                patch.object(saves, "save_game") as save:
+            result = self.act("reply", answer, name="respond")
+            save.assert_not_called()
+        self.assertTrue(result["ok"] and result["action_applied"])
+        self.assertFalse(result["requires_response"])
+        self.assertEqual(result["checkpoint"], dict(ok=False, verified=False, pending=True, turn=2,
+                                                    error="timeout", stage="pre_save", save_dispatched=False))
+        rows = self.rows()
+        self.assertEqual([r["kind"] for r in rows], ["intent","result","arrival","intent","result"])
+        self.assertFalse(record_check.unresolved(rows))
+        args = self.host.expected("checkpoint") + ["--expected-turn","2","--settle-pending","4242","5",rows[-1]["hash"]]
+        with self.game(), patch.object(saves, "save_game", wraps=saves.save_game) as save:
+            self.assertTrue(fixture.run(args)[1]["verified"])
+            self.assertFalse(fixture.run(args)[1]["ok"])
+            save.assert_called_once()
+        self.assertEqual(rows, self.rows())
+
+    def test_pre_save_timeout_on_arrival_uses_the_journaled_target(self):
+        with patch.object(receipts, "observe", side_effect=[self.board,dict(ok=False,error="timeout")]), \
+                patch.object(saves, "save_game") as save:
+            result = self.act("arrive", self.advance)
+            save.assert_not_called()
+        self.assertEqual(result["checkpoint"], dict(ok=False, verified=False, pending=True, turn=2,
+                                                    error="timeout", stage="pre_save", save_dispatched=False))
+        self.assertEqual(self.rows()[-1]["kind"], "arrival")
+        self.assertFalse((self.path/"saves/T0002.SAV").exists())
+
+    def test_pre_save_read_must_match_arrival(self):
+        with patch.object(receipts, "observe", side_effect=[self.board,fixture.recording_board(3)]), \
+                patch.object(saves, "save_game") as save:
+            result = self.act("arrive", self.advance)
+            save.assert_not_called()
+        self.assertEqual(result["checkpoint"]["error"], "wrong_game")
+        self.assertNotIn("stage", result["checkpoint"])
+
+    def test_auto_checkpoint_separates_late_window_from_save_dispatch(self):
+        self.advance()
+        for response, error in [(dict(ok=False,error="timeout"), "timeout"),
+                                (dict(self.board,human_turn=False), "not_your_turn"),
+                                (dict(self.board,dialog=fixture.dialog("新通知"),dialog_id="4242-2"), "modal_open")]:
+            with self.subTest(error=error), self.host.game(dict(ok=True,in_game=True),response), \
+                    patch.object(saves, "save_game") as save:
+                self.assertEqual(saves.auto_checkpoint(self.path,self.session,self.board),
+                                 dict(ok=False,verified=False,pending=True,turn=2,error=error,
+                                      stage="pre_save",save_dispatched=False))
+                save.assert_not_called()
+        with self.game(), patch.object(saves, "save_game", return_value=dict(ok=False,error="timeout")) as save:
+            cp = saves.auto_checkpoint(self.path,self.session,self.board)
+            save.assert_called_once()
+        self.assertEqual(cp["error"], "timeout")
+        self.assertEqual(cp["stage"], "save_attempt")
+        self.assertIsNone(cp["save_dispatched"])
+        self.assertFalse(cp["verified"])
+
     def test_arrival_after_a_snapshot_timeout_still_needs_a_separate_checkpoint(self):
         first = self.board.copy()
         box = dict(fixture.dialog("伤亡情况", ["统计", "确定"]), window=334)

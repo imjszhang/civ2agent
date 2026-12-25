@@ -7,7 +7,7 @@ import hashlib
 import struct
 import uuid
 
-from civ2lib import turn_records
+from civ2lib import record_check, terminal, turn_records
 from civ2lib.board import complete_snapshot, continuation_state, without_lease
 from civ2lib.dialogs import current_dialog, game_pid, load_game, save_game
 from civ2lib.pipe import transact
@@ -185,14 +185,22 @@ def note_game_over(path, session, status):
     if not pid or status.get("game_pid") != pid or game_pid() != pid:
         return None
     dialog = (current_dialog() or {}) if status.get("dialog_open") else {}
-    title = (dialog.get("title") or "").strip().casefold()
     text = (dialog.get("text") or "").strip()
-    outcome = None
-    if title in ("游戏结束", "game over", "胜利", "victory", "失败", "defeat"):
-        if re.fullmatch(r"(?:(?:你|您)(?:已|已经)?(?:取得了胜利|赢得了胜利|赢得了游戏|获得了胜利|获胜了)|you (?:have )?won(?: the game)?)[！!。.]*", text, re.I):
-            outcome = "victory"
-        elif re.fullmatch(r"(?:(?:你|您)(?:的文明已被消灭|被击败了|战败了|输掉了游戏)|you (?:have (?:been defeated|lost)|lost)(?: the game)?)[！!。.]*", text, re.I):
-            outcome = "defeat"
+    outcome = terminal.explicit_outcome(dialog)
+    if outcome and session.get("record_mode") == "managed":
+        if record_check.unresolved(turn_records.Records(path, session).rows):
+            raise SessionError("record_error", "明确的游戏结局不能替代未决操作的回执")
+    if not outcome and status.get("in_game") and terminal.notice(dialog, session.get("identity")):
+        # A notification is evidence of loss, not permission to skip an
+        # unresolved write or to click through the next interface.
+        rows = turn_records.Records(path, session).rows
+        fact = terminal.last_notice(rows, session)
+        if not fact or rows[-1]["dialog_id"] != dialog.get("dialog_id") or (
+                rows[-1]["dialog"] != {k: v for k, v in dialog.items() if k != "dialog_id"}):
+            return None
+        if record_check.unresolved(rows):
+            raise SessionError("record_error", "终局通知已有记录，原操作仍未核实，保留现场")
+        outcome = fact[0]
     if outcome:
         if status.get("in_game"):
             state = transact({"op": "snapshot"}, connect_s=5)
@@ -290,6 +298,17 @@ def _check_history(path, session, turn):
         raise SessionError("game_fault", "回合快照、索引与存档回执不一致，保留现场")
 
 
+def pending_read(session, turn, error):
+    """Describe a *read* failure only. This is not itself proof of an arrival."""
+    result = dict(ok=False, verified=False, pending=True, turn=turn, error=error)
+    saved = session.get("saved_turn")
+    if (type(saved) is int and session.get("turn") == saved and type(turn) is int and turn == saved + 1
+            and session.get("redirected") and session.get("status") == "active"
+            and error in ("timeout", "modal_open", "not_your_turn")):
+        result.update(stage="pre_save", save_dispatched=False)
+    return result
+
+
 def auto_checkpoint(path, session, state):
     """A managed write may discover a new turn before or after dispatch.
 
@@ -298,6 +317,7 @@ def auto_checkpoint(path, session, state):
     dispatching ordinary play. This function is never invoked by a read.
     """
     turn = state.get("turn")
+    attempted = False
     try:
         if session.get("status") != "active":
             raise SessionError("wrong_game", "仅在已核实的活动对局自动存盘")
@@ -307,7 +327,10 @@ def auto_checkpoint(path, session, state):
             if not session.get("save_receipts", {}).get(name) or not (path / "saves" / name).is_file():
                 raise SessionError("game_fault", "回合存档或回执已丢失，保留现场")
             return None
-        _check_ready(session, state)
+        try:
+            _check_ready(session, state)
+        except SessionError as exc:
+            return pending_read(session, turn, exc.response["error"])
         active, current = require_active(session["id"], session["instance_id"])
         if active != path.resolve() or current.get("game_pid") != session["game_pid"] or \
                 current.get("saved_turn") != session.get("saved_turn"):
@@ -318,6 +341,7 @@ def auto_checkpoint(path, session, state):
             raise SessionError("wrong_game", "游戏进程已变化")
         os.environ["CIV2_EXPECTED_PID"] = pid
         try:
+            attempted = True
             receipt = checkpoint(path, current, expected_turn=turn)
         finally:
             if previous is None:
@@ -326,9 +350,28 @@ def auto_checkpoint(path, session, state):
         return receipt
     except SessionError as exc:
         error = exc.response["error"]
+        if exc.response.get("stage") == "pre_save" and exc.response.get("save_dispatched") is False:
+            return pending_read(session, turn, error)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         error = "game_fault"
-    return {"ok": False, "verified": False, "pending": True, "turn": turn, "error": error}
+    result = dict(ok=False, verified=False, pending=True, turn=turn, error=error)
+    if attempted:
+        result.update(stage="save_attempt", save_dispatched=None)
+    return result
+
+
+def _read_checkpoint(path, session, expected_turn):
+    status = transact({"op": "hello"}, connect_s=5)
+    if not status.get("ok"):
+        raise SessionError(status.get("error", "not_connected"), status.get("reason", "连不上游戏"), status=status)
+    if (not status.get("in_game") or status.get("dialog_open")) and note_game_over(path, session, status):
+        raise ended_error(session)
+    if not status.get("in_game"):
+        raise SessionError("not_in_game", "游戏不在对局中", status=status)
+    if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
+        raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
+                           city_window=status.get("city_window"), tax_window=status.get("tax_window"))
+    return _checkpoint_state(session, expected_turn)
 
 
 def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
@@ -342,17 +385,13 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         raise ended_error(session)
     if session.get("status") != "active":
         raise SessionError("wrong_game", "对局进度待核实，不能存盘")
-    status = transact({"op": "hello"}, connect_s=5)
-    if not status.get("ok"):
-        raise SessionError(status.get("error", "not_connected"), status.get("reason", "连不上游戏"), status=status)
-    if (not status.get("in_game") or status.get("dialog_open")) and note_game_over(path, session, status):
-        raise ended_error(session)
-    if not status.get("in_game"):
-        raise SessionError("not_in_game", "游戏不在对局中", status=status)
-    if status.get("dialog_open") or status.get("city_window") or status.get("tax_window"):
-        raise SessionError("modal_open", "先回答对话框、关上城市或税率窗口，再存盘点", dialog=current_dialog(),
-                           city_window=status.get("city_window"), tax_window=status.get("tax_window"))
-    state = _checkpoint_state(session, expected_turn)
+    try:
+        state = _read_checkpoint(path, session, expected_turn)
+    except SessionError as exc:
+        # Only the read phase can attest that no save was sent. A timeout
+        # from save_game, including start.SAV redirection, stays uncertain.
+        exc.response.update(stage="pre_save", save_dispatched=False)
+        raise
     turn = state["turn"]
     pid = session.get("game_pid")
 

@@ -8,6 +8,9 @@ import type { Match, PlayerMemory } from "./player.js";
 
 export type CheckpointDialog = {
   confirmed?: boolean;
+  // An applied action may have no next window. Only an explicit pre-save
+  // receipt can carry an unsaved turn across that gap.
+  deferred?: boolean;
   arrival: string; request: string; epoch: string; turn: number; sequence: number; latestWindow: number;
   observed?: WindowTarget;
   // This cursor is independent of the latest observation. It cannot be
@@ -69,6 +72,16 @@ function validWindow(id: string, match: Match) {
 
 const windowGeneration = (id: string) => Number(id.split("-")[1]);
 
+/** A timeout alone does not say which side of the save dispatch failed. */
+export function deferredCheckpoint(result: CliResult, turn: number) {
+  const cp = result.checkpoint;
+  return object(cp) && cp.stage === "pre_save" && cp.save_dispatched === false &&
+    cp.ok === false && cp.pending === true && cp.verified === false && cp.turn === turn &&
+    (cp.error === "timeout" || cp.error === "not_your_turn" || cp.error === "modal_open") &&
+    (result.requires_response === true || result.requires_response === false && result.effect === "applied" &&
+      result.dialog_id === null && result.dialog === null && result.city_window === null && result.tax_window === null);
+}
+
 /** Validate the guard's newer screen only to retire the old generation.
  * This screen grants no action or checkpoint permission. */
 export function retiredWindow(result: CliResult, match: Match, target: WindowTarget) {
@@ -82,7 +95,7 @@ export function retiredWindow(result: CliResult, match: Match, target: WindowTar
 }
 
 export function checkpointDialog(gate: Gate, memory: PlayerMemory, command: string, request: string,
-    result: CliResult, previous?: CheckpointDialog): CheckpointDialog | undefined {
+    result: CliResult, previous?: CheckpointDialog, floor = 0): CheckpointDialog | undefined {
   const { match } = memory;
   const cp = result.checkpoint, sequence = result.record_seq;
   if (!match || result.ok !== true || result.game_pid !== match.game_pid ||
@@ -90,21 +103,33 @@ export function checkpointDialog(gate: Gate, memory: PlayerMemory, command: stri
       result.record_error || result.unidentified_modal || result.recovery_required !== false ||
       typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence <= 0 ||
       !object(cp) || cp.ok !== false || cp.verified !== false || cp.pending !== true ||
-      cp.error !== "modal_open" || cp.turn !== match.turn) return;
+      cp.turn !== match.turn) return;
+  const deferred = result.requires_response !== true || cp.error !== "modal_open";
+  if ((deferred || "stage" in cp || "save_dispatched" in cp) && !deferredCheckpoint(result, match.turn)) return;
   const last = gate.writeStatus().last_write;
   if (!last || last.request_id !== request || last.command !== command || last.source !== "mcp" ||
       last.id !== match.id || last.instance_id !== match.instance_id || last.turn_after !== match.turn ||
       last.status !== "completed" || last.phase !== "returned" || last.ok !== true ||
       last.dispatched !== true || last.acknowledgement !== false || last.action_applied !== true ||
       (last.effect !== "applied" && !(previous && command === "respond" && last.effect === "partial")) ||
-      last.requires_response !== true ||
-      !last.dialog_id || !validWindow(last.dialog_id, match) || last.turn !== last.turn_before) return;
+      last.requires_response !== result.requires_response || last.turn !== last.turn_before) return;
   const epoch = gate.epoch();
   if (!gate.receiptLive(epoch, request)) return;
-  const latestWindow = windowGeneration(last.dialog_id);
+  let latestWindow = previous?.latestWindow ?? floor;
+  if (last.requires_response) {
+    if (!last.dialog_id || !validWindow(last.dialog_id, match)) return;
+    latestWindow = windowGeneration(last.dialog_id);
+    if (deferred && last.effect === "applied" && latestWindow <= (previous?.latestWindow ?? floor)) return;
+  } else {
+    // Retire the acknowledged generation even if the next read returns a
+    // stale copy of it. A later observation is still required to do anything.
+    if (last.dialog_id !== null) return;
+    if (latestWindow) latestWindow++;
+  }
   if (last.turn_advanced === true && last.turn_before === match.turn - 1 && !previous)
-    return { arrival: request, request, epoch, turn: match.turn, sequence, latestWindow };
-  if (previous?.turn === match.turn && previous.sequence < sequence && latestWindow >= previous.latestWindow &&
+    return { arrival: request, request, epoch, turn: match.turn, sequence, latestWindow, deferred };
+  if (previous?.turn === match.turn && previous.sequence + 2 === sequence && latestWindow >= previous.latestWindow &&
       previous.observed?.action === command && last.turn_before === match.turn && last.turn_advanced === false)
-    return { arrival: previous.arrival, request, epoch, turn: match.turn, sequence, latestWindow };
+    return { arrival: previous.arrival, request, epoch, turn: match.turn, sequence, latestWindow,
+      deferred: deferred || previous.deferred };
 }

@@ -7,7 +7,7 @@ const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const digest = value => createHash('sha256').update(JSON.stringify(value, (_,v) => object(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest('hex');
-function generation(id, pid) {
+export function generation(id, pid) {
   if (integer(pid) && pid > 0 && typeof id === 'string' && id.startsWith(pid+'-') &&
       /^[0-9]+-[1-9][0-9]*$/.test(id) && integer(Number(id.split('-')[1]))) return Number(id.split('-')[1]);
 }

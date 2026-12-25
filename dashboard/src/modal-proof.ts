@@ -8,6 +8,8 @@ import type { CliResult } from "./cli.js";
 import { isStoredGame } from "./format.js";
 import type { Gate, GateSource } from "./gate.js";
 import { fingerprint } from "./journal.js";
+import type { CheckpointDialog } from "./checkpoint-dialog.js";
+import type { Match } from "./player.js";
 
 export type Anchor = {
   id: string; instance_id: string; game_pid: number; turn: number;
@@ -38,7 +40,8 @@ function at(root: string, origin: Anchor, active: boolean) {
   return {dir,s,head:JSON.parse(text(path.join(dir,"executions","head.json")))};
 }
 
-function pair(gate: Gate, origin: Anchor, intent: CliResult, row: CliResult, source: GateSource): Receipt {
+function pair(gate: Gate, origin: Pick<Anchor, "id" | "instance_id" | "turn">,
+    intent: CliResult, row: CliResult, source: GateSource): Receipt {
   const {id,instance_id,turn} = origin;
   const key = intent.request_id;
   requireProof(typeof key === "string" && gate.durableReceipt(key));
@@ -62,13 +65,13 @@ function pair(gate: Gate, origin: Anchor, intent: CliResult, row: CliResult, sou
 // Verify just the contiguous suffix from the original action, including
 // every refusal and intermediate reply, against the immutable v2 head.
 export function traceModal(root: string, gate: Gate, origin: Anchor,
-    finish?: {source:GateSource; turn:number; active:boolean; prompt?:boolean; resolved?:boolean}) {
+    finish?: {source:GateSource; turn:number; active:boolean; prompt?:boolean; resolved?:boolean; deferred?:boolean}) {
   const {turn,game_pid:pid,request,seq} = origin;
   const {dir,s,head} = at(root,origin,finish?.active ?? true);
   const end = finish?.turn ?? turn;
   requireProof(Number.isSafeInteger(seq) && seq >= 2 && Number.isSafeInteger(turn) && turn > 0 &&
     turn <= 9999 && (end === turn || end === turn+1 && end <= 9999) &&
-    s.turn === (finish?.prompt ? turn : end) && s.saved_turn === s.turn &&
+    s.turn === (finish?.prompt || finish?.deferred ? turn : end) && s.saved_turn === s.turn &&
     typeof s.saved_seq === "number" && Number.isSafeInteger(s.saved_seq) && s.saved_seq >= 0 && typeof s.saved_hash === "string" &&
     (s.saved_seq === 0 ? s.saved_hash === "" : /^[0-9a-f]{64}$/.test(s.saved_hash)));
   const list = rows(dir,turn,seq-2);
@@ -148,7 +151,9 @@ export function traceModal(root: string, gate: Gate, origin: Anchor,
       const arrival = list.at(-2)!;
       requireProof(arrival.kind === "arrival" && arrival.from_turn === turn && arrival.turn === end &&
         arrival.source === finish.source && arrival.request_id === latest);
-      if (!finish.prompt) requireProof(s.saved_seq === head.seq && s.saved_hash === head.hash &&
+      if (finish.deferred) requireProof(!page && finish.source === "mcp" && s.saved_seq <= seq-2 &&
+        intent.command === "end-turn" && intent.turn_key === turnKey(origin) && nativeArrival(origin, arrival));
+      else if (!finish.prompt) requireProof(s.saved_seq === head.seq && s.saved_hash === head.hash &&
         s.latest_save === "T"+String(end).padStart(4,"0")+".SAV");
     }
   }
@@ -211,8 +216,63 @@ export function turnCandidate(root: string, gate: Gate, origin: Anchor, sample?:
   return { ...origin, head: trace.head, tail: trace.tail, latest: trace.latest, window: sample?.id ?? null };
 }
 
-function turnKey(origin: Anchor) {
+type Advance = Pick<Anchor, "id" | "instance_id" | "turn" | "game_pid" | "request">;
+function turnKey(origin: Advance) {
   return createHash("sha256").update(origin.instance_id + ":" + origin.request).digest("hex").slice(0,32);
+}
+
+function nativeArrival(origin: Advance, row: CliResult) {
+  const native = row.turn_proof as CliResult;
+  return native?.origin === origin.request && native.turn_key === turnKey(origin) &&
+    native.game_pid === origin.game_pid && native.from_turn === origin.turn && native.turn === origin.turn+1 &&
+    native.arrived === true && typeof native.ready === "boolean" &&
+    (native.input === "menu" || native.input === "enter") &&
+    (native.confirmations === 0 || native.input === "menu" && native.confirmations === 1);
+}
+
+/** A delayed read is not proof of either a crossing or a save. Verify the
+ * original native arrival and the write that led to this read against the
+ * exact unsaved suffix. A resolved operation retains its unknown effect. */
+export function deferredHead(dir: string, gate: Gate, match: Match, p: CheckpointDialog, hash: string,
+    previous?: CheckpointDialog & {hash:string}) {
+  try {
+    const {id, instance_id, turn} = match;
+    const s = JSON.parse(text(path.join(dir, "session.json")));
+    requireProof(s.turn === turn-1 && s.saved_turn === s.turn && Number.isSafeInteger(s.saved_seq) && s.saved_seq >= 0 &&
+      (s.saved_seq === 0 ? s.saved_hash === "" : /^[0-9a-f]{64}$/.test(s.saved_hash)));
+    const suffix = [...rows(dir, turn-1, s.saved_seq), ...rows(dir, turn, s.saved_seq)]
+      .sort((a,b) => Number(a.seq)-Number(b.seq));
+    let prev = s.saved_hash;
+    for (const [i,row] of suffix.entries()) {
+      requireProof(row.v === 2 && row.id === id && row.instance_id === instance_id && row.source === "mcp" &&
+        row.seq === s.saved_seq+i+1 && row.prev === prev && row.hash === digest(row));
+      prev = row.hash;
+    }
+    const arrivals = suffix.filter(r => r.kind === "arrival");
+    const arrival = arrivals[0];
+    requireProof(s.saved_seq+suffix.length === p.sequence && prev === hash && arrivals.length === 1 &&
+      arrival.from_turn === turn-1 && arrival.turn === turn && (arrival.confirmed_by ?? arrival.request_id) === p.arrival);
+    const request = (arrival.turn_proof as CliResult)?.origin;
+    requireProof(typeof request === "string");
+    const origin = {...match, turn:turn-1, request};
+    const first = suffix.findIndex(r => r.kind === "intent" && r.request_id === request);
+    requireProof(first >= 0 && nativeArrival(origin, arrival) && suffix[first].command === "end-turn" &&
+      suffix[first].turn_key === turnKey(origin));
+    const advance = pair(gate, origin, suffix[first], suffix[first+1], "mcp");
+    requireProof(advance.dispatched === true && advance.acknowledgement === false &&
+      (s.record_mode === "managed" ? suffix[first].action_digest === advance.digest : !("action_digest" in suffix[first])) &&
+      (advance.resolved || advance.turn_advanced === true && advance.action_applied === true && advance.turn_after === turn));
+    if (previous) {
+      const intent = suffix.at(-2)!, row = suffix.at(-1)!;
+      const reply = pair(gate, match, intent, row, "mcp");
+      requireProof(intent.prev === previous.hash && intent.request_id === p.request &&
+        (intent.args as CliResult).dialog_id === previous.observed?.id && row.ok === true &&
+        (s.record_mode === "managed" ? intent.action_digest === reply.digest : !("action_digest" in intent)));
+    } else requireProof(arrival.seq === p.sequence || advance.resolved && arrival.seq === p.sequence-1 &&
+      suffix.at(-1)?.kind === "resolution" && suffix.at(-1)?.evidence_request_id === p.request &&
+      suffix.at(-1)?.request_id === request && suffix.at(-1)?.observed_turn === turn && suffix.at(-1)?.effect === "unknown");
+    return true;
+  } catch { return false; }
 }
 
 /** Reconcile only the single appended arrival. No action result or receipt
@@ -232,9 +292,5 @@ export function verifyTurnAppend(root: string, proof: TurnCandidate, request: st
     row.dialog_id === proof.window && row.prev === proof.tail && row.hash === digest(row) &&
     row.seq === proof.head+1 && row.seq === head.seq && head.hash === row.hash &&
     head.seq === value.record_seq && head.hash === value.record_hash &&
-    native?.origin === proof.request && native.turn_key === turnKey(proof) &&
-    native.game_pid === proof.game_pid && native.from_turn === proof.turn && native.turn === row.turn &&
-    native.arrived === true && native.ready === (proof.window === null) &&
-    (native.input === "menu" || native.input === "enter") &&
-    (native.confirmations === 0 || native.input === "menu" && native.confirmations === 1));
+    nativeArrival(proof,row) && native.ready === (proof.window === null));
 }

@@ -524,6 +524,34 @@ test('only a restored, archive-confirmed outcome can end a task',async t=>{
 });
 
 
+test('a recorded final notice only reconciles the same restored result, never a pause or continuation',async t=>{
+  const {config,tasks,calls}=simulated(t);
+  config.fault='handoff';
+  const failed=await runTask(config);
+  const r=tasks.get(failed.task_id);
+  const s=failed.segments.at(-1);
+  const hash=digest(String(r.seq));
+  const f={id:r.id,turn:r.turn,instance_id:r.instance_id,game_pid:r.game_pid,
+    outcome:'defeat',request_id:'frozen',sequence:r.seq,hash,unresolved:0,effect:'applied'};
+  Object.assign(s,{reason:'terminal_notice',game_result:f,raw_evidence:{seq:r.seq,hash,version:'pre'}});
+  writeFileSync(join(config.dir,config.name,'task.json'),JSON.stringify(failed));
+  const inspect={...config,op:'reconcile'};
+  await assert.rejects(runTask({...inspect,op:'protect'}),/terminal_notice/);
+  await assert.rejects(runTask(inspect),/terminal_notice/);
+  Object.assign(r,{status:'ended',restored:true,outcome:'defeat'});
+  await assert.rejects(runTask(inspect),/outcome_unconfirmed/);
+  const sync=game_result=>async args=>({...await config.sync(args),game_result});
+  for(const patch of [{outcome:'victory'},{sequence:0},{request_id:'other'},{unresolved:1}]){
+    await assert.rejects(runTask({...inspect,sync:sync({...f,...patch})}),/outcome_unconfirmed/);
+  }
+  const ended=await runTask({...inspect,sync:sync(f)});
+  assert.deepEqual(ended.game_result,f);
+  assert.equal(ended.status,'ended');
+  assert.equal(ended.segments.at(-1).status,'unverified');
+  await assert.rejects(runTask({...config,op:'resume'}),/reconciliation_required/);
+  assert.equal(calls.filter(op=>op==='grant').length,1);
+});
+
 test('v2 rotations and reloads require no host plans, but cannot downgrade the grant',async t=>{
   const {config,calls}=simulated(t);
   Object.assign(config,{recordMode:'managed',changeAt:undefined,target:3,budget:1});
@@ -1669,6 +1697,11 @@ function naturalChange(t, fault, protect=false, admin=false) {
       seen.push(args.turn_step);
       result.verified_turn=fault==='late-archive'?'other':args.turn_step.request_id;
     }
+    if(args.pending_save){
+      seen.push(args.pending_save);
+      result.turn=1;
+      result.verified_pending_save=fault==='deferred-archive'?'other':args.pending_save.request_id;
+    }
     if(args.protection) result.verified_protection=args.protection.reply;
     return result;
   },async interrupt({input,emit,r,state,identity,rid}){
@@ -1744,19 +1777,34 @@ function naturalChange(t, fault, protect=false, admin=false) {
       const actual=windowBinding('respond',{id:r.id,instance_id:r.instance_id,turn:r.turn,
         ...params,request_id:reply,lease:'secret-lease-1'});
       await input.onTool('respond','started',actual);
-      if(!stale)Object.assign(r,{seq:r.seq+4,turn:2,latest_save:'T0002.SAV',recovery_required:false});
+      const deferred=fault?.startsWith('deferred');
+      if(!stale)Object.assign(r,{seq:r.seq+4,turn:2,latest_save:deferred?'T0001.SAV':'T0002.SAV',recovery_required:false});
       else r.seq+=2;
       await input.onTool('respond','completed',{...common,request_id:reply,record_seq:r.seq,
         turn_after:r.turn,turn_advanced:!stale,ok:!stale,raw_ok:!stale,dispatched:!stale||fault==='dispatched',
         requires_response:stale,action_applied:!stale,recovery_required:stale,...(stale?{...panel(3),
           effect:'blocked',error:'stale_dialog',raw_error:'stale_dialog',expired_dialog_id:params.dialog_id}:
           {dialog:null,dialog_id:null,city_window:null,tax_window:null,effect:'applied',raw_error:null,
-           checkpoint:{ok:true,verified:true,...identity(),latest_save:r.latest_save}})});
+           checkpoint:deferred?{ok:false,verified:false,turn:2,pending:true,error:'timeout',stage:'pre_save',
+             save_dispatched:false}:{ok:true,verified:true,...identity(),latest_save:r.latest_save}})});
     };
     await observe(2);
     await respond(2,true);
     await observe(4);
     await respond(4,false);
+    if(fault?.startsWith('deferred')){
+      const clear={...identity(),turn:2,in_game:true,dialog:null,dialog_id:null,city_window:null,tax_window:null};
+      await emit('dialog',{...clear,checkpoint_pending:true,window_actions:[]});
+      await emit('state',{...clear,player_view:1,tiles:[],units:[],cities:[],civ:{},human_turn:true});
+      await emit('read_game',{...identity(),source:'mcp',holder:input.segment.runId,
+        connected:true,inGame:true,busy:false,recovery_required:false,pending_dialog:false});
+      const request_id=randomUUID();
+      await input.onTool('settle_checkpoint','started',windowBinding('settle_checkpoint',
+        {...identity(),request_id,lease:'secret-lease-1'}));
+      r.latest_save='T0002.SAV';
+      await input.onTool('settle_checkpoint','completed',{...identity(),request_id,ok:true,verified:true,
+        latest_save:r.latest_save,recovery_required:false});
+    }
     await state();
   }});
   function recover(first){
@@ -1769,6 +1817,19 @@ function naturalChange(t, fault, protect=false, admin=false) {
   }
   return {config,seen,recover,calls};
 }
+
+test('a reply that advances before a read timeout needs both resolution and unsaved arrival proofs',async t=>{
+  for(const fault of ['deferred','deferred-archive']){
+    const {config,seen}=naturalChange(t,fault);
+    const result=await runTask(config);
+    const proof=seen.at(-1);
+    assert.equal(proof.arrival,seen.at(-2).request_id);
+    assert.equal(proof.prev,seen.at(-2).prev);
+    const rows=readFileSync(join(config.dir,'A','events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.filter(r=>r.name==='settle_checkpoint' && r.phase==='started').length,fault==='deferred'?1:0);
+    assert.equal(result.status,fault==='deferred'?'paused':'recovery_required',result.reason);
+  }
+});
 
 test('a delayed crossing adds a single non-action receipt before a separately verified checkpoint',async t=>{
   const {config,seen}=naturalChange(t,'late');

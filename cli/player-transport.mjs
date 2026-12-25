@@ -162,8 +162,7 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
       const settling=name==='settle_checkpoint';
       const confirming=name==='confirm_turn';
       if (settling || confirming) check(typeof parameters.request_id==='string' && /^[a-f0-9-]{36}$/.test(parameters.request_id));
-      await onTool(name,'started',settling ? {request_id:parameters.request_id} :
-        journal?.started ?? windowBinding(name,parameters));
+      await onTool(name,'started',journal?.started ?? windowBinding(name,parameters));
       journal?.validate();
       let data, recovered=false;
       try {

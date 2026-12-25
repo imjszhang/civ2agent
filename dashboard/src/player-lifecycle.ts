@@ -6,7 +6,7 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, w
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { checkpointDialog, clearMenu, dialogTarget, retiredWindow, type CheckpointDialog, type WindowTarget } from "./checkpoint-dialog.js";
-import { modalAnchor, traceModal, type Anchor } from "./modal-proof.js";
+import { deferredHead, modalAnchor, traceModal, type Anchor } from "./modal-proof.js";
 import { currentPrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
 import { followWindowHead, windowRefusalHead } from "./arrival-proof.js";
 import { validRequestId } from "./gate.js";
@@ -44,7 +44,7 @@ type Grant = {
   claimedVia?: () => boolean;
   lastSwitch?: { request: SwitchRequest; epoch: string };
   checkpoint?: CheckpointDialog & { via?: () => boolean; hash: string };
-  observation?: { epoch: string; turn: number; sample?: Sample; target?: WindowTarget; clear: boolean; via?: () => boolean };
+  observation?: { epoch: string; turn: number; sample?: Sample; target?: WindowTarget; clear: boolean; ready?: boolean; via?: () => boolean };
   cursor?: { instance: string; latestWindow: number };
   unchanged?: Set<string>;
 };
@@ -356,9 +356,9 @@ export class PlayerLifecycle {
   }
 
   private checkpointLive(g: Grant, p: NonNullable<Grant["checkpoint"]>) {
-    return !this.broken && !g.stopping && this.now() < g.expires && g.scope.ownsLease() &&
+    return !this.broken && !g.stopping && !g.rotating && !g.protect && this.now() < g.expires && g.scope.ownsLease() &&
       g.claimedVia === p.via && (!p.via || p.via()) && (p.follow
-        ? !g.rotating && !g.protect && this.deps.gate.pendingWindowLive(p.epoch, p.request, p.follow.request, p.follow.target.id)
+        ? this.deps.gate.pendingWindowLive(p.epoch, p.request, p.follow.request, p.follow.target.id)
         : this.deps.gate.receiptLive(p.epoch, p.request));
   }
 
@@ -398,7 +398,8 @@ export class PlayerLifecycle {
     const last = gate.writeStatus().last_write;
     if (!match || !p || p.turn !== match.turn || !last || last.request_id !== p.request ||
         (p.confirmed ? last.command !== "confirm_turn" || last.dispatched !== false || last.ok !== true :
-          p.expired ? last.error !== "stale_dialog" || last.dispatched !== false : !last.dialog_id) ||
+          p.expired ? last.error !== "stale_dialog" || last.dispatched !== false :
+          !last.dialog_id && !(p.deferred && last.requires_response === false && last.action_applied === true)) ||
         last.turn_after !== match.turn || last.id !== match.id || last.instance_id !== match.instance_id ||
         !this.checkpointLive(g, p) || !gate.durableReceipt(p.request) ||
         (p.arrival !== p.request && !gate.durableReceipt(p.arrival))) return "recovery_required";
@@ -434,6 +435,7 @@ export class PlayerLifecycle {
     g.cursor = { instance: match.instance_id, latestWindow: floor };
     if (!checkpoint) return this.status(task.task_id, task).status === "active";
     g.checkpoint = { arrival: checkpoint.arrival, request, turn: match.turn, epoch: gate.epoch(), expired: true,
+      deferred: checkpoint.deferred,
       via, latestWindow: floor, sequence: head.seq, hash: head.hash };
     return !this.checkpointError(g);
   }
@@ -770,6 +772,7 @@ export class PlayerLifecycle {
             const match = task.memory.match;
             if (prior || !checkpoint || !match || args.id !== match.id || args.instance_id !== match.instance_id ||
                 args.turn !== match.turn || !g.observation?.clear || !this.observationLive(g) ||
+                checkpoint.deferred && !g.observation.ready ||
                 g.claimedVia !== transportLive || this.db.controls.includes(request_id) ||
                 task.registrations?.some(r => !r.consumed && r.generation === task.generation) ||
                 this.checkpointError(g)) return denied("recovery_required");
@@ -863,8 +866,11 @@ export class PlayerLifecycle {
           result.window_actions = this.windowActions(g);
         }
       }
-      if (name === "state" && g.observation?.clear && (!match || !clearMenu(result, match)))
-        delete g.observation;
+      if (name === "state" && g.observation?.clear) {
+        if (!match || !clearMenu(result, match)) delete g.observation;
+        else g.observation.ready = result.human_turn === true && !args.only && !!result.civ &&
+          Array.isArray(result.tiles) && Array.isArray(result.cities) && Array.isArray(result.units);
+      }
       if (match && !task.memory.match) {
         const row = read(path.join(this.deps.gamesDir, match.id, "session.json"));
         if (name !== "start_game" || !result.ok || !row.created || !matchesFormat(path.join(this.deps.gamesDir, match.id), row, task.record_mode) ||
@@ -961,11 +967,15 @@ export class PlayerLifecycle {
             if (args.dialog_id && actions.has(name) && result.dispatched === true && result.effect === "unchanged")
               (g.unchanged ??= new Set()).add(fingerprint("mcp", name, args));
             const pending = actions.has(name) && g.claimedVia === transportLive && scope.ownsLease()
-              ? checkpointDialog(this.deps.gate, memory, name, task.pending.request_id, result, checkpoint)
+              ? checkpointDialog(gate, memory, name, task.pending.request_id, result, checkpoint, g.cursor?.latestWindow)
               : undefined;
             g.checkpoint = undefined;
             if (pending && match) {
-              const head = read(path.join(this.deps.gamesDir, match.id, "executions", "head.json"));
+              const dir = path.join(gamesDir, match.id);
+              const head = read(path.join(dir, "executions", "head.json"));
+              if (pending.deferred && (head.seq !== pending.sequence || !sha.test(head.hash) ||
+                  !deferredHead(dir, gate, match, pending, head.hash, checkpoint)))
+                return { ...result, ok:false, record_error:"unverified_checkpoint", recovery_required:true };
               if (head.seq === pending.sequence && sha.test(head.hash))
                 g.checkpoint = { ...pending, via: transportLive, hash: head.hash };
             }

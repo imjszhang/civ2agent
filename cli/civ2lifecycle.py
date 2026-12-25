@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import civ2archive as archive
 from civ2archive import require
-from civ2lib import modal
+from civ2lib import modal, terminal
 
 
 @contextmanager
@@ -250,14 +250,69 @@ def _verify_turn(rows, step, seq, mode, session):
             "wrong turn receipt")
 
 
-def _verify_modal(rows, step, seq, mode, session):
+def _verify_pending_save(rows, step, seq, mode, session, files, modal_step):
+    """Verify the arrival and the last applied action before allowing a fresh read.
+    A timeout after SAVE was sent must never enter this path."""
+    turn, pid, key = step["turn"], step["game_pid"], step["request_id"]
+    advanced = step["advanced"]
+    tag = f"T{turn:04d}.SAV"
+    require(type(advanced) is bool and len(rows) == seq and type(pid) is int and
+            session["id"] == step["id"] and session["instance_id"] == step["instance_id"] and
+            session["game_pid"] == pid and session["status"] == "active" and not session.get("progress_gap") and
+            session["turn"] == session["saved_turn"] == turn-1 and tag not in session["save_receipts"] and
+            f"saves/{tag}" not in files and not archive.record_check.unresolved(rows), "wrong pending save")
+    # ordered_rows validated the native progress key and rejects duplicate arrivals.
+    arrival, = (r for r in rows if r["kind"] == "arrival" and r["turn"] == turn and
+                r["instance_id"] == step["instance_id"])
+    require(arrival["source"] == "mcp" and arrival["turn_proof"]["game_pid"] == pid and
+            arrival.get("confirmed_by", arrival["request_id"]) == step["arrival"] and
+            session["saved_seq"] < arrival["seq"] and (advanced or arrival["seq"] <= seq-2) and
+            (not advanced or arrival["request_id"] == key and arrival["seq"] == seq-int(bool(modal_step))) and
+            (not modal_step or advanced and modal_step["advanced"] and modal_step["request_id"] == key),
+            "wrong pending arrival")
+    stop = seq-int(advanced)-int(bool(modal_step))
+    intent, result = rows[stop-2:stop]
+    require(intent["kind"] == "intent" and result["kind"] == "result" and intent["prev"] == step["prev"] and
+            intent["source"] == "mcp" and intent["instance_id"] == step["instance_id"] and
+            intent["request_id"] == result["request_id"] == key and intent["command"] == step["command"] and
+            intent["args"].get("dialog_id") == step.get("target") and
+            (mode != "managed" or intent["action_digest"] == step["action_digest"]) and
+            intent["turn"] == result["turn_before"] == turn-int(advanced) and result["turn_after"] == turn and
+            result["turn_advanced"] is advanced and result["acknowledgement"] is False and
+            result["ok"] is result["dispatched"] is result["action_applied"] is True and
+            result["effect"] == step["effect"] and result["effect"] in ("applied", "partial") and
+            result["dialog_id"] == step["dialog_id"] and result["requires_response"] is (step["dialog_id"] is not None),
+            "wrong pending action")
+    if not advanced:
+        require(intent["snapshot"]["game_pid"] == pid and intent["snapshot"]["dialog_id"] == step["target"] and
+                intent["command"] in ("respond", "close-city", "rates"), "wrong pending window")
+    # Read-only probes may have been appended since the action. Correlate by
+    # request id, not log position. A missing or duplicate receipt is ambiguous.
+    entry, = (r for r in map(json.loads, files["log.jsonl"].splitlines()) if r.get("request_id") == key)
+    out = entry["response"]
+    cp = out["checkpoint"]
+    require(entry["session_id"] == session["id"] and entry["instance_id"] == session["instance_id"] and
+            entry["command"] == step["command"] and out["record_seq"] == seq and out["game_pid"] == pid and
+            entry["request"].get("dialog_id") == intent["args"].get("dialog_id") and
+            out["acknowledgement"] is False and not out.get("pending_action") and
+            not out.get("unidentified_modal") and not cp.get("redirected") and
+            not out.get("record_error") and all(out[k] == result[k] for k in
+                ("ok", "dispatched", "action_applied", "effect", "turn_before", "turn_after", "turn_advanced",
+                 "requires_response", "dialog_id")) and
+            cp["stage"] == "pre_save" and cp["save_dispatched"] is False and cp["turn"] == turn and
+            cp["ok"] is cp["verified"] is False and cp["pending"] is True and not cp.get("latest_save") and
+            cp["error"] == step["error"] and cp["error"] in ("timeout", "not_your_turn", "modal_open"),
+            "missing pre-save receipt")
+
+
+def _verify_modal(rows, step, seq, mode, session, pending_save=False):
     turn = step["turn"]
     final, advanced = step["final"], step["advanced"]
     stop = seq-int(final)-int(advanced)
     require(mode == "managed" and len(rows) == seq and stop >= step["seq"] >= 2
             and session["id"] == step["id"] and session["status"] == "active"
             and session["instance_id"] == step["instance_id"] and session["game_pid"] == step["game_pid"]
-            and session["turn"] == turn+int(advanced and not step["prompt"]), "wrong modal session")
+            and session["turn"] == turn+int(advanced and not step["prompt"] and not pending_save), "wrong modal session")
     proof = dict(step, hash=rows[step["seq"]-1]["hash"])
     _, latest, page = modal.replay(rows, proof, final_turn=turn+int(advanced) if final else None,
                                    arrival_prompt=step["prompt"])
@@ -276,7 +331,7 @@ def _verify_modal(rows, step, seq, mode, session):
         if advanced:
             arrive = rows[-2]
             require(arrive["kind"] == "arrival" and arrive["source"] == "mcp" and arrive["request_id"] == latest
-                    and arrive["turn"] == turn+1 and arrive["from_turn"] == turn and (step["prompt"] or
+                    and arrive["turn"] == turn+1 and arrive["from_turn"] == turn and (step["prompt"] or pending_save or
                     session["saved_seq"] == seq and session["saved_hash"] == resolution["hash"]), "wrong arrival")
 
 
@@ -355,6 +410,35 @@ def _check_interface(verify, *args):
         raise InterfaceProofError("unverified interface") from exc
 
 
+def outcome_proof(files, session):
+    # Avoid replaying an entire long game twice on every ordinary record.
+    # This is only a cheap prefilter. Never parse a notice outside the chain.
+    turn = session.get("turn")
+    if type(turn) is not int:
+        return None
+    tail = files.get(f"executions/T{turn:04d}.jsonl", b"").rstrip().rsplit(b"\n", 1)[-1]
+    if not tail or not terminal.notice(json.loads(tail).get("dialog"), session.get("identity")):
+        return None
+    rows = archive.record_check.ordered_rows(files, session["id"], mode=session["record_mode"])
+    return terminal.evidence(session, rows, files, archive.snapshot)
+
+
+def checked_end(files, session):
+    """Only a closed, restored copy with the exact reserved notice may retire a fenced run."""
+    mark = session.get("terminal_close")
+    if not mark:
+        return None
+    fact = outcome_proof(files, session)
+    require(session["status"] == "ended" and not session.get("progress_gap") and fact
+            and session.get("restored_instance") == session.get("instance_id")
+            and session.get("outcome") == (session.get("end") or {}).get("outcome") == fact["outcome"]
+            and fact["effect"] == "applied" and fact["unresolved"] == 0, "terminal mismatch")
+    row = json.loads(files[f"executions/T{fact['turn']:04d}.jsonl"].rstrip().rsplit(b"\n", 1)[-1])
+    require(row.get("action_applied") is True and mark == dict(sequence=fact["sequence"], hash=fact["hash"],
+            notice=row["dialog_id"], request_id=fact["request_id"]), "unmatched terminal exit")
+    return fact
+
+
 def sync(url, token, payload, root, host):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
@@ -366,6 +450,12 @@ def sync(url, token, payload, root, host):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
+        if "pending_save" in payload:
+            require(payload.get("phase") == "record" and s["turn"] == turn and
+                    not {"exit", "refusal", "protection", "window_step", "turn_step"}.intersection(payload),
+                    "invalid pending save phase")
+            _check_interface(_verify_pending_save, archive.record_check.ordered_rows(files, gid, mode=mode),
+                             payload["pending_save"], seq, mode, s, files, payload.get("modal_step"))
         if "turn_step" in payload:
             require(payload.get("phase") == "record" and head["seq"] == seq and s["turn"] == turn
                     and not {"exit", "refusal", "protection", "modal_step", "window_step"}.intersection(payload),
@@ -399,7 +489,8 @@ def sync(url, token, payload, root, host):
         if "modal_step" in payload:
             require("window_step" not in payload and payload.get("phase") in ("record", "checkpoint")
                     and s["turn"] == turn, "invalid modal phase")
-            _check_interface(_verify_modal, archive.record_check.ordered_rows(files, gid, mode=mode), payload["modal_step"], seq, mode, s)
+            _check_interface(_verify_modal, archive.record_check.ordered_rows(files, gid, mode=mode),
+                             payload["modal_step"], seq, mode, s, "pending_save" in payload)
         if "window_step" in payload:
             step = payload["window_step"]
             require("refusal" not in payload and payload.get("phase") == ("checkpoint" if step["final"] else "record")
@@ -410,6 +501,8 @@ def sync(url, token, payload, root, host):
             rows = archive.record_check.ordered_rows(files, gid, mode=mode)
             require(not archive.record_check.unresolved(rows), "outcome pending")
             require(all(r["turn"] <= s["turn"] for r in rows), "future execution")
+            if s["status"] == "ended":
+                checked_end(files, s)
         if payload.get("phase") == "handoff":
             require(s["turn"] == turn and s["status"] == "active", "handoff not recorded")
 
@@ -426,8 +519,14 @@ def sync(url, token, payload, root, host):
                        version=location.parent.name, retained=len(meta["retained"]), executions=meta["executions"],
                        created=meta["created"], instance_id=session.get("instance_id"), record_mode=mode,
                        latest_save=session["latest_save"], pause=session.get("pause"), outcome=session.get("outcome"))
+        if payload.get("phase") in ("record", "evidence") or "exit" in payload:
+            proof = outcome_proof(files, session)
+            if proof:
+                receipt["game_result"] = proof
         if payload.get("phase") == "evidence":
             receipt.update(raw_only=True, game_pid=session["game_pid"])
+        if session["status"] == "ended" and session.get("terminal_close"):
+            receipt.update(game_result=checked_end(files, session))
         if "turn_step" in payload:
             receipt["verified_turn"] = payload["turn_step"]["request_id"]
         if "refusal" in payload:
@@ -436,6 +535,8 @@ def sync(url, token, payload, root, host):
             receipt["verified_window"] = payload["window_step"]["request_id"]
         if "modal_step" in payload:
             receipt["verified_modal"] = payload["modal_step"]["request_id"]
+        if "pending_save" in payload:
+            receipt["verified_pending_save"] = payload["pending_save"]["request_id"]
         if receipt["pause"]:
             snapshot = archive.pause_snapshot(files, receipt["pause"]["snapshot"])
             receipt["pause_state_sha256"] = _pause_digest(snapshot)
@@ -498,16 +599,34 @@ def verify_local(root, payload, host):
     require(all(type(payload[k]) is type(v) and payload[k] == v for k, v in observed.items()),
             "resume point mismatch")
     result = dict(ok=True, status=meta["status"], **observed)
+    if payload.get("terminal_only") is True:
+        require(not historical and meta["status"] == "active" and session["game_pid"] == payload["game_pid"]
+                and not {"exit", "protection", "shutdown"}.intersection(payload), "not a frozen game")
+        fact = outcome_proof(files, session)
+        require(fact and fact["sequence"] == head["seq"] and fact["hash"] == head["hash"],
+                "missing player outcome")
+        return dict(result, game_result=fact, raw_only=True)
     if "exit" in payload:
         require(not historical and "shutdown" not in payload and "protection" not in payload
                 and session["game_pid"] == payload["game_pid"] and head["format"] == "v2"
                 and meta["status"] == "interrupted", "not an interrupted archive")
-        return dict(result, verified_exit=_verify_exit(files, session, payload["exit"]), progress_gap=True)
+        result.update(verified_exit=_verify_exit(files, session, payload["exit"]), progress_gap=True)
+        fact = outcome_proof(files, session)
+        if fact:
+            result["game_result"] = fact
+        return result
     require(head["format"] == "v2" and session.get("lifecycle") == 1 and not session.get("progress_gap")
             and (meta["status"] in ("active", "paused") or ended), "not verifiable")
     rows = archive.record_check.ordered_rows(files, gid, mode=mode)
     require(not archive.record_check.unresolved(rows)
             and all(row["turn"] <= meta["turn"] for row in rows), "pending or future action")
+    if ended:
+        end = session.get("end") or {}
+        require(end.get("outcome") == session["outcome"] and session.get("restored_instance") == session["instance_id"],
+                "terminal outcome not restored")
+        result["outcome"] = session["outcome"]
+        if session.get("terminal_close"):
+            result["game_result"] = checked_end(files, session)
     if meta["status"] == "paused":
         # read_version already validates the snapshot and save contents, including
         # historical saves, their receipts and the v2 chain. Bind those checks to

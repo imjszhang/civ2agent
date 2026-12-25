@@ -47,7 +47,7 @@ test('offline tarball installs with just the trusted client, both handbooks and 
       'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs','cli/window-follow.mjs',
       'cli/switch-receipts.mjs',
       'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py',
-      'cli/reports.mjs','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py','cli/civ2lib/modal.py',
+      'cli/reports.mjs','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py','cli/civ2lib/modal.py','cli/civ2lib/terminal.py',
       'skills/civ2agent/SKILL.md','skills/civ2agent/references/play.md',
     ].sort());
     writeFileSync(join(dir,'package.json'), '{"private":true}');

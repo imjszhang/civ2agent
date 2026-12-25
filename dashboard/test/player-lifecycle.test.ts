@@ -1300,10 +1300,16 @@ const prompt = (n:number, changes:CliResult={}) => ({
   ...clear,dialog_id:"42-"+n,dialog:{title:"通知"+n,text:"消息"+n,kind:"controls",via:"game",
     window:100+n,options:[{index:0,text:"确定"}],...changes},
 });
-async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{dialog:CliResult;dialog_id:string;city_window:null;tax_window:null}=prompt) {
+const beforeSave = (error = "timeout") => ({ok:false, verified:false, pending:true,
+  stage:"pre_save", save_dispatched:false, turn:4, error});
+const progressProof = () => ({origin:"advance",turn_key:sha(instance_id+":advance").slice(0,32),
+  game_pid:42,from_turn:3,turn:4,arrived:true,ready:false,input:"menu",confirmations:1});
+async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{dialog:CliResult;dialog_id:string;city_window:null;tax_window:null}=prompt,
+    direct?: {checkpoint:CliResult; window?:boolean; proof?:CliResult; generic?:boolean}) {
   const f=fixture(t), a=f.gateway();
-  const active = {...base,record_mode:"managed",saved_turn:turn,saved_seq:0,saved_hash:""};
-  const g=a.grant("test",{record_mode:"managed"});
+  const record_mode=direct?.generic?"generic":"managed";
+  const active = {...base,record_mode,saved_turn:turn,saved_seq:0,saved_hash:""};
+  const g=a.grant("test",{record_mode});
   const p=a.player("test"), lease=await a.claim(p);
   const r=await a.mutate(p,"start_game",lease,{request_id:"start"},async()=>{
     createGame(f.dir);
@@ -1326,22 +1332,28 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
         records.filter(x=>x.turn===n).map(x=>JSON.stringify(x)+"\n").join(""));
     write(head,{seq:records.length,hash});
   };
-  const register=(key:string,parameters:CliResult,action="respond")=>a.lifecycle.controlLive({
+  const register=(key:string,parameters:CliResult,action="respond",expected=turn)=>a.lifecycle.controlLive({
     op:"register",task_id:"a",request_id:randomUUID(),generation:g.generation,grant_request_id:g.grant_request_id,
-    id,instance_id,turn,action_request_id:key,action,parameters});
-  const initial={ok:false,error:"modal_open",raw_ok:false,raw_error:"modal_open",effect:"unknown",
+    id,instance_id,turn:expected,action_request_id:key,action,parameters});
+  const initial=direct ? {ok:true,raw_ok:true,raw_error:null,effect:"applied",dispatched:true,action_applied:true,
+    acknowledgement:false,requires_response:!!direct.window,turn_before:turn,turn_after:turn+1,turn_advanced:true,
+    ...(direct.window?panel(1):clear)} : {ok:false,error:"modal_open",raw_ok:false,raw_error:"modal_open",effect:"unknown",
     dispatched:true,action_applied:null,acknowledgement:false,requires_response:true,
     turn_before:turn,turn_after:turn,turn_advanced:false,...panel(1)};
   const params=command==="produce"?{city:1}:{};
-  assert.equal((await register("advance",params,command)).registered,true);
+  if(!direct?.generic)assert.equal((await register("advance",params,command)).registered,true);
   const start=await a.mutate(p,command,lease,{...params,request_id:"advance"},async()=>{
     append({kind:"intent",command,args:params,request_id:"advance",context:{},
       ...(command==="end-turn" && {turn_key:sha(instance_id+":advance").slice(0,32)}),
-      action_digest:fingerprint("mcp",command,{...params,id,instance_id,turn})});
+      ...(!direct?.generic && {action_digest:fingerprint("mcp",command,{...params,id,instance_id,turn})})});
     append({kind:"result",command,request_id:"advance",...initial});
+    if(direct){
+      append({kind:"arrival",request_id:"advance",from_turn:turn,turn:turn+1,turn_proof:direct.proof??progressProof()});
+      return {...initial,game_pid:42,record_seq:3,checkpoint:direct.checkpoint};
+    }
     return {...initial,game_pid:42,record_seq:2,pending_action:command};
   });
-  assert.equal(start.pending_window_request,"advance",JSON.stringify(start));
+  if(!direct)assert.equal(start.pending_window_request,"advance",JSON.stringify(start));
   const screen=(n:number,changes:CliResult={})=>({ok:true,game_pid:42,in_game:true,turn,lease:{client:"client"},
     ...panel(n),...changes});
   const observe=(n:number,changes:CliResult={})=>{
@@ -1350,7 +1362,7 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
     return p.call("dialog",{},fn);
   };
   const answer=(n:number)=>({dialog_id:"42-"+n,option:0});
-  const reply=async (key:string,n:number,end:number,next=0,stale=false,page?:string)=>{
+  const reply=async (key:string,n:number,end:number,next=0,stale=false,page?:string,delay?:CliResult)=>{
     const args=answer(n),source=page?"page":"mcp";
     const run=async()=>{
       const env=JSON.parse(a.gate.modalEnv().CIV2_WINDOW_PROOF!);
@@ -1365,20 +1377,124 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
         ...(stale?{error:"stale_dialog",raw_error:"stale_dialog",effect:"blocked",expired_dialog_id:args.dialog_id}:
           {raw_error:null,effect:"applied"}),...(next?panel(next):clear)};
       append({kind:"result",...common,...row});
-      if(end>turn)append({kind:"arrival",source,turn:end,from_turn:turn,request_id:key});
+      if(end>turn)append({kind:"arrival",source,turn:end,from_turn:turn,request_id:key,...(delay&&{turn_proof:delay})});
       if(!stale && (!next || end>turn))append({kind:"resolution",source,request_id:"advance",observed_turn:end,
         evidence_request_id:key,effect:"unknown"});
-      if(end>turn && !next)write(f.session,{...active,turn:end,saved_turn:end,saved_seq:records.length,
+      if(end>turn && !next && !delay)write(f.session,{...active,turn:end,saved_turn:end,saved_seq:records.length,
         saved_hash:hash,latest_save:"T0004.SAV"});
       return {...row,game_pid:42,record_seq:records.length,...(end>turn && {
-        checkpoint:next?modal(next,end).checkpoint:{ok:true,verified:true,id,instance_id,turn:end,latest_save:"T0004.SAV"}})};
+        checkpoint:delay?beforeSave():next?modal(next,end).checkpoint:{ok:true,verified:true,id,instance_id,turn:end,latest_save:"T0004.SAV"}})};
     };
     return page?runMutation(a.gate,"respond",page,"page",run,undefined,key,
       {op:"act",tool:"respond",id,instance_id,turn,args,dialog_id:args.dialog_id}):
       a.mutate(p,"respond",lease,{...args,request_id:key},run);
   };
-  return {...f,...a,active,head,g,p,lease,records,answer,observe,reply,register,screen,append};
+  return {...f,...a,active,head,g,p,lease,records,answer,observe,reply,register,screen,append,start};
 }
+
+for (const error of ["timeout","modal_open","not_your_turn"]) {
+  test("T185 applied reply waits for a fresh new window after pre-save "+error, async t=>{
+    const a=await changing(t,"end-turn",prompt,{checkpoint:modal(1).checkpoint,window:true});
+    const advance=structuredClone(a.gate.writeStatus("advance").requested_write);
+    assert.deepEqual((await a.observe(1,{turn:4})).window_actions,["respond"]);
+    const args=a.answer(1);
+    assert.equal((await a.register("answer",args,"respond",4)).registered,true);
+    const result=await a.mutate(a.p,"respond",a.lease,{...args,turn:4,request_id:"answer"},async()=>{
+      const common={turn:4,command:"respond",request_id:"answer"};
+      a.append({...common,kind:"intent",args,snapshot:a.screen(1,{turn:4}),
+        action_digest:fingerprint("mcp","respond",{...args,id,instance_id,turn:4})});
+      const row={...clear,ok:true,raw_ok:true,raw_error:null,turn_before:4,turn_after:4,turn_advanced:false,
+        dispatched:true,action_applied:true,effect:"applied",acknowledgement:false,requires_response:false};
+      a.append({...common,kind:"result",...row});
+      return {...row,game_pid:42,record_seq:5,checkpoint:beforeSave(error)};
+    });
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal((result.checkpoint as CliResult).stage,"pre_save");
+    assert.equal((result.checkpoint as CliResult).save_dispatched,false);
+    assert.deepEqual((await a.observe(1,{turn:4})).window_actions,[]);
+    assert.equal((await a.register("old",args,"respond",4)).ok,false);
+    const newer=await a.observe(2,{turn:4});
+    assert.equal(newer.checkpoint_pending,true);
+    assert.deepEqual(newer.window_actions,["respond"]);
+    assert.equal((await a.register("next",{},"end-turn",4)).ok,false);
+    assert.equal((await a.register("new",a.answer(2),"respond",4)).registered,true);
+    assert.deepEqual(a.gate.writeStatus("advance").requested_write,advance);
+    assert.equal(a.gate.writeStatus("answer").requested_write?.dialog_id,null);
+  });
+}
+
+test("direct arrival with an unreadable post-action screen may save once after a fresh player turn",async t=>{
+  const a=await changing(t,"end-turn",prompt,{checkpoint:beforeSave()});
+  const settle=(request_id:string,run=async ():Promise<CliResult>=>assert.fail("unexpected save"))=>
+    a.mutate(a.p,"settle_checkpoint",a.lease,{turn:4,request_id},run);
+  assert.equal(a.start.ok,true,JSON.stringify(a.start));
+  assert.equal((await a.observe(1,{...clear,turn:4})).checkpoint_pending,true);
+  assert.equal((await settle("no-state")).ok,false);
+  await a.p.call("state",{},raw({...board,turn:4,human_turn:false,...clear}));
+  assert.equal((await settle("ai-turn")).ok,false);
+  await a.p.call("state",{},raw({...board,turn:4,human_turn:true,...clear}));
+  const save=await settle("ready",async()=>{
+    const latest_save="T0004.SAV";
+    write(a.session,{...a.active,turn:4,saved_turn:4,latest_save,saved_seq:3,saved_hash:a.records[2].hash});
+    return {ok:true,verified:true,id,instance_id,game_pid:42,turn:4,latest_save};
+  });
+  assert.equal(save.verified,true,JSON.stringify(save));
+  assert.equal((await a.observe(1,{...clear,turn:4})).checkpoint_pending,false);
+  assert.equal((await settle("again")).ok,false);
+  assert.equal(a.control("status").status,"active");
+});
+
+test("a pre-save error cannot certify a dispatch, an unbound turn or a broken arrival",async t=>{
+  for(const patch of [{stage:undefined},{save_dispatched:undefined},{save_dispatched:true},
+      {stage:"save"},{turn:5},{error:"game_fault"},{verified:true}]){
+    const a=await changing(t,"end-turn",prompt,{checkpoint:{...beforeSave(),...patch}});
+    assert.deepEqual((await a.observe(2,{turn:4})).window_actions,[]);
+    assert.equal((await a.register("new",a.answer(2),"respond",4)).ok,false);
+  }
+  for(const proof of [{},{...progressProof(),game_pid:43},{...progressProof(),origin:"other"}]){
+    const a=await changing(t,"end-turn",prompt,{checkpoint:beforeSave(),proof});
+    assert.equal(a.start.record_error,"unverified_checkpoint");
+    assert.equal((await a.observe(2,{turn:4})).ok,false);
+  }
+});
+
+test("generic deferred arrival grants only the new target on the original live lease and prefix",async t=>{
+  const a=await changing(t,"end-turn",prompt,{checkpoint:beforeSave(),generic:true});
+  assert.equal(a.start.ok,true,JSON.stringify(a.start));
+  const v=await a.observe(2,{turn:4});
+  assert.equal(v.checkpoint_pending,true);
+  assert.deepEqual(v.window_actions,["respond"]);
+  const refused=async (request_id:string,action:string,args:CliResult={})=>{
+    const result=await a.mutate(a.p,action,a.lease,{turn:4,request_id,...args},
+      async()=>assert.fail("unexpected dispatch"));
+    assert.equal(result.ok,false);
+  };
+  await refused("repeat","end-turn");
+  await refused("old","respond",a.answer(1));
+  write(a.head,{seq:3,hash:sha("unrelated")});
+  await refused("damaged","respond",a.answer(2));
+  write(a.head,{seq:3,hash:a.records[2].hash});
+  assert.ok(a.gate.release(a.lease,"mcp").ok);
+  await a.claim(a.p);
+  assert.deepEqual((await a.observe(3,{turn:4})).window_actions,[]);
+});
+
+test("a response can cross before saving only with a linked native arrival and resolution",async t=>{
+  for(const proof of [progressProof(),{...progressProof(),turn_key:"foreign"}]){
+    const a=await changing(t);
+    await a.observe(1);
+    assert.equal((await a.register("last",a.answer(1))).registered,true);
+    const reply=await a.reply("last",1,4,0,false,undefined,proof);
+    const good=proof.turn_key===progressProof().turn_key;
+    assert.equal(reply.recovery_required,!good,JSON.stringify(reply));
+    const old=a.gate.writeStatus("advance").requested_write!;
+    assert.equal(old.effect,"unknown");
+    assert.equal(old.resolved,good);
+    const view=await a.observe(2,{turn:4});
+    assert.equal(view.checkpoint_pending,good);
+    assert.deepEqual(view.window_actions,good?["respond"]:[]);
+  }
+});
 
 test("pending action keeps its first dialog when a fresh observation supersedes A and B",async t=>{
   const a=await changing(t);

@@ -1,5 +1,6 @@
 """Mac corroboration for a read timeout after an applied, journalled action."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,6 +61,7 @@ def pending_case(case):
 
 
 class PendingSave(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Mac archive uses POSIX file locking")
     def test_archive_distinguishes_arrival_reply_and_modal_crossing(self):
         for case in ("direct", "reply", "crossing"):
             files, args = pending_case(case)

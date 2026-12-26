@@ -39,6 +39,34 @@ void TestOrderMenu() {
   else DestroyMenu(bar);
 }
 
+void TestDirectionImage() {
+  using namespace civ2::detail;
+  Expect(!g_base && !At<std::int8_t>(kVaPfdx) && !MapH() && !GameFn<FnCanMove>(kVaPfdx),
+         "an unloaded image never produces an address");
+  Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
+  Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");
+
+  // Make only the tables readable. The map must be checked independently.
+  const auto size = kVaMapHeader - kImageBase + sizeof(MapHeader);
+  auto* image = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+  Expect(image != nullptr, "reserve a private image");
+  if (!image) return;
+  g_base = image;
+  auto* dx = At<std::int8_t>(kVaPfdx);
+  if (VirtualAlloc(dx, kVaPfdy - kVaPfdx + 8, MEM_COMMIT, PAGE_READWRITE)) {
+    dx[0] = 1;
+    Expect(DirectionTo(0, 0, 1, 0) == -1 && StepToward(0, 0, 2, 0) == -1,
+           "readable direction tables alone cannot authorize a map read");
+    if (VirtualAlloc(MapH(), sizeof(MapHeader), MEM_COMMIT, PAGE_READWRITE)) {
+      MapH()->size_x = 10;
+      Expect(DirectionTo(0, 0, 1, 0) == 0 && StepToward(0, 0, 2, 0) == 0,
+             "a readable image supplies the expected direction and step");
+    } else Expect(false, "commit the map header");
+  } else Expect(false, "commit the direction tables");
+  g_base = nullptr;
+  VirtualFree(image, 0, MEM_RELEASE);
+}
+
 // Data-only game image. None of these paths needs an executable Civ2
 // function or a running game. Exercise the same entry points as the DLL.
 void TestPlayerGates() {
@@ -310,8 +338,7 @@ int main() {
     *reinterpret_cast<char**>(records[1] + kListNext) = records[0];
     Expect(!ChoicesFor(dialog).native, "cyclic icon chain has no answer");
   }
-  Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
-  Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");
+  TestDirectionImage();
   TestOrderMenu();
   TestPlayerGates();
   if (g_failed) {

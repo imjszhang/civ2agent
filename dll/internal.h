@@ -215,11 +215,14 @@ extern int g_rates_runs;
 
 template <typename T>
 T* At(std::uint32_t va) {
+  // With no image, an offset alone could point into unrelated committed memory.
+  if (!g_base) return nullptr;
   return reinterpret_cast<T*>(g_base + (va - kImageBase));
 }
 
 template <typename Fn>
 Fn GameFn(std::uint32_t va) {
+  if (!g_base) return nullptr;
   return reinterpret_cast<Fn>(g_base + (va - kImageBase));
 }
 

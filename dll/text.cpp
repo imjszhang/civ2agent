@@ -47,6 +47,7 @@ int DirectionTo(int ux, int uy, int tx, int ty) {
   auto* dys = At<std::int8_t>(kVaPfdy);
   if (!Readable(dxs, 8) || !Readable(dys, 8)) return -1;
   auto* map = MapH();
+  if (!Readable(map, sizeof(*map))) return -1;
   int widths[2] = {map->size_x, map->size_x * 2};
   int nwidth = map->flat ? 1 : 2;
   for (int w = 0; w < nwidth; ++w) {

@@ -56,6 +56,7 @@ int StepToward(int ux, int uy, int tx, int ty) {
   auto* dys = At<std::int8_t>(kVaPfdy);
   if (!Readable(dxs, 8) || !Readable(dys, 8)) return -1;
   auto* map = MapH();
+  if (!Readable(map, sizeof(*map))) return -1;
   int width = map->size_x * 2;
   auto distance = [&](int x, int y) {
     int dx = map->flat ? (tx - x) : NormalizeDelta(tx - x, width);

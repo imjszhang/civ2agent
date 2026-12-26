@@ -138,6 +138,8 @@ test("three live maps, isolated failures, auto-follow and pinned history share o
   ]);
   const boards = dashboards.slice(2);
   const [a, b, c] = boards;
+  const reserve = dashboards[1];
+  reserve.source.standby = true;
   const sources = dashboards.map(s => s.source);
   const origin = await listen(t, spectatorServer({ sources, webDir, key: "test-viewer" }));
   const browser = await chromium.launch({
@@ -187,10 +189,28 @@ test("three live maps, isolated failures, auto-follow and pinned history share o
   await page.getByText("T14 → T15").waitFor();
   b.send("gateway", { source: null, holder: null });
   await card(b).getByText("操作权空闲").waitFor();
-  await page.setViewportSize({ width: 390, height: 844 });
-  assert.equal(await page.locator(".overview").evaluate(el => el.scrollWidth <= el.clientWidth), true);
-  assert.equal(await page.locator(".mast").evaluate(el => el.scrollWidth <= el.clientWidth), true);
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // Start at phone dimensions to exercise the real mobile viewport rather
+  // than resize the existing desktop tab between rendered frames.
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true,
+    hasTouch: true, extraHTTPHeaders: { Authorization: "Bearer test-viewer" } });
+  phone.setDefaultTimeout(6000);
+  phone.on("pageerror", e => errors.push(e.message));
+  await phone.goto(origin);
+  await phone.getByRole("article", { name: "来源 4903" }).waitFor();
+  assert.equal(await phone.getByRole("navigation").count(), 1);
+  assert.equal(await phone.locator(".overview").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await phone.locator(".mast").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  for (const s of boards) {
+    const panel = phone.getByRole("article", { name: "来源 " + s.source.port });
+    await panel.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    assert.equal(await panel.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return box.top >= document.querySelector(".mast").getBoundingClientRect().bottom && box.bottom <= innerHeight;
+    }), true);
+    await panel.getByRole("button", { name: "固定观战 " + s.source.port }).tap({ trial: true });
+  }
+  assert.ok(await phone.locator(".overview").evaluate(el => el.scrollTop > 0));
+  await phone.close();
   b.send("gateway", { recovery_required: true });
   await card(b).getByText("写入暂停，待核对").waitFor();
   b.send("gateway", { source: null });
@@ -219,11 +239,22 @@ test("three live maps, isolated failures, auto-follow and pinned history share o
   assert.ok(dashboards.every(s => s.subscriptions === 1));
   a.start();
   await card(a).waitFor();
+  const tally = page.locator(".tally");
+  reserve.disconnect();
+  await pin(reserve).getByText("预留待机").waitFor();
+  assert.doesNotMatch(await tally.innerText(), /待核对/);
+  await pin(reserve).getByText("空闲").waitFor();
+  reserve.start();
+  await card(reserve).getByText("T13", { exact: true }).waitFor();
+  reserve.mismatch();
+  await pin(reserve).getByText("请核对来源或凭据").waitFor();
+  assert.match(await tally.innerText(), /1\s*待核对/);
   b.mismatch();
   await pin(b).getByText("请核对来源或凭据").waitFor();
   assert.equal(await card(b).count(), 0);
   c.disconnect();
   await pin(c).getByText("离线，自动重试").waitFor();
+  assert.match(await tally.innerText(), /3\s*待核对/);
   assert.equal(await card(c).count(), 0);
   assert.equal(await card(a).count(), 1);
   await pin(c).getByText("空闲").waitFor();

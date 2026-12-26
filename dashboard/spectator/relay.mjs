@@ -32,10 +32,13 @@ function publicGateway(g) {
 function update(source, event, data) {
   if (!event) {
     source.snapshot = null;
-    source.failure = data === "denied" ? "denied" : "offline";
+    // A wrong-slot stream can close immediately after the rejected snapshot.
+    // Keep the alert until a correctly routed snapshot proves recovery.
+    if (source.failure !== "denied") source.failure = data === "denied" ? "denied" : "offline";
   } else if (event === "snapshot") {
     if (data?.slot_id !== source.slotId) return update(source, null, "denied");
     if (!data?.game || !data.gateway || !Array.isArray(data.commands)) throw Error("Invalid snapshot");
+    source.failure = undefined;
     source.snapshot = { session: publicSession(data.session), game: data.game, gateway: publicGateway(data.gateway),
       commands: data.session?.status === "active" ? data.commands.slice(-80) : [] };
   } else {
@@ -98,6 +101,9 @@ function point(p) {
 
 function preview(source) {
   const row = summary(source);
+  // Standby is a display policy, never an instruction to suppress retries,
+  // select another port, or treat an unavailable source as online.
+  if (source.standby && row.state === "offline") row.standby = true;
   if (!source.snapshot) return row;
   const { gateway: g, game, session } = source.snapshot;
   row.owner = g.desktop?.phase === "foreground" ? "desktop" : g.holder === "自动玩家" ? "player" : g.source;
@@ -129,6 +135,8 @@ export function createRelay(sources, subscribe) {
   const byPort = new Map(), slots = new Set();
   for (const source of sources) {
     const { port, slotId } = source;
+    if (source.standby !== undefined && typeof source.standby !== "boolean")
+      throw Error("Invalid spectator standby flag");
     if (!Number.isInteger(port) || port < 1 || port > 65535 || byPort.has(port))
       throw Error("Invalid or duplicate source port");
     if (slotId !== undefined) {

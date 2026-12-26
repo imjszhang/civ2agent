@@ -14,7 +14,7 @@ onBeforeUnmount(() => clearInterval(timer));
 const matches = computed(() => live.watchSources.filter(s => s.serial));
 const others = computed(() => live.watchSources.filter(s => !s.serial));
 const needsReview = (s: WatchSource) =>
-  s.state === "offline" || s.state === "denied" || s.activity === "recovery" || s.activity === "stale";
+  (s.state === "offline" && !s.standby) || s.state === "denied" || s.activity === "recovery" || s.activity === "stale";
 const alerts = computed(() => live.watchSources.filter(needsReview).length);
 const occupied = computed(() => live.watchSources.filter(s => s.owner === "player").length);
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -38,6 +38,7 @@ function owner(s: WatchSource) {
   }
 }
 function status(s: WatchSource) {
+  if (s.state === "offline" && s.standby) return "预留待机";
   if (s.activity === "recovery") return "写入暂停，待核对";
   if (s.activity === "stale") return "画面待更新";
   if (s.activity === "dialog") return "等待应答";

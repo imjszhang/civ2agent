@@ -218,23 +218,26 @@ test("pool spectator rejects duplicate identifiers, unregistered ports and misro
   const route = make([source]).listeners("request")[0];
   const calls = [];
   let slot = source.slotId;
+  let body;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     calls.push([url, init.headers, init.redirect]);
-    return new Response('{"ok":true}', { headers: { "content-type": "application/json", "x-civ2-slot": slot } });
+    const catalog = { ok: true, root: "private", games: [{ id: "test", title: "A", turn: 2, dir: "private", internal: true }] };
+    return new Response(JSON.stringify(catalog), { headers: { "content-type": "application/json", "x-civ2-slot": slot } });
   });
   const get = async (url, method = "GET") => {
-    const result = { setHeader() {}, writeHead(status) { this.status = status; }, end() {} };
+    const result = { setHeader() {}, writeHead(status) { this.status = status; }, end(data) { body = data; } };
     await route({ method, url, headers: { authorization: "Bearer viewer" } }, result);
     return result.status;
   };
   for (const path of ["/4933/games", "/04932/games", "/4932/mcp", "/4932/record?part=index&part=log",
       "/events?port=4933", "/events?port=4932&port=4933", "/events?origin=http://example.invalid",
       "/events?overview=0", "/events?overview=1&catalog=1", "/events?overview=1&port=4932",
-      "/events?overview=1&overview=1", "/events?overview=1&token=bad"])
+      "/events?overview=1&overview=1", "/events?overview=1&token=bad", "/events?overview=1&standby=1"])
     assert.ok(await get(path) >= 400);
   assert.equal(await get("/4932/games", "POST"), 405);
   assert.deepEqual(calls, []);
   assert.equal(await get("/4932/games"), 200);
+  assert.deepEqual(JSON.parse(body), { ok: true, games: [{ id: "test", title: "A", turn: 2 }] });
   assert.deepEqual(calls, [[source.origin + "/games", { Authorization: "Bearer test-credential" }, "error"]]);
   slot = "different";
   assert.equal(await get("/4932/record?part=index&id=test"), 502);
@@ -328,4 +331,54 @@ test("unregistered pool streams are denied even on a legacy port", t => {
   assert.deepEqual(all.frames.at(-1), ["source", { port: 4732, state: "denied" }]);
   source.send("snapshot", board(5));
   assert.equal(all.frames.at(-1)[1].state, "live");
+});
+
+test("standby is opt-in and masks only ordinary offline status in the overview", t => {
+  const reserved = { port: 4733, standby: true }, normal = { port: 4801 };
+  const relay = createRelay([reserved, normal], (s, _, send) => { s.send = send; });
+  assert.throws(() => createRelay([{ ...reserved, standby: "false" }], () => {}), /standby/);
+  const all = viewer(t, relay, { overview: true });
+  const single = viewer(t, relay, { port: 4733, catalog: true });
+  reserved.send(null);
+  assert.deepEqual(all.frames.at(-1)[1], { port: 4733, state: "offline", standby: true });
+  assert.deepEqual(single.frames.at(-1)[1], { port: 4733, state: "offline" });
+  normal.send(null);
+  assert.deepEqual(all.frames.at(-1)[1], { port: 4801, state: "offline" });
+  reserved.send("snapshot", { ...board(7), slot_id: "111111111111" });
+  reserved.send(null);
+  assert.deepEqual(all.frames.at(-1)[1], { port: 4733, state: "denied" });
+  reserved.send("snapshot", board(7));
+  assert.equal(all.frames.at(-1)[1].state, "live");
+  assert.equal(all.frames.at(-1)[1].standby, undefined);
+  assert.equal(single.latest()[1].game.process_id, 7);
+  reserved.send("reset", {});
+  reserved.send(null);
+  assert.deepEqual(all.frames.at(-1)[1], { port: 4733, state: "offline", standby: true });
+});
+
+test("an unavailable credential or a rejected login never counts as standby", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "civ2-standby-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const origin = await start(t, createServer((_, res) => res.writeHead(401).end()));
+  const sources = [1, 2, 3].map(i => ({ port: 4700 + i, origin, standby: true, tokenFile: join(dir, String(i)) }));
+  await writeFile(sources[1].tokenFile, "   ");
+  await writeFile(sources[2].tokenFile, "invalid");
+  const base = await start(t, spectatorServer({ sources, key: "viewer", webDir: dir }));
+  const response = await fetch(base + "/events?overview=1", {
+    headers: { authorization: "Bearer viewer" }, signal: AbortSignal.timeout(5000),
+  });
+  const denied = new Set();
+  let buffer = "";
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    const events = (buffer + chunk).split("\n\n");
+    buffer = events.pop();
+    for (const event of events) {
+      if (!event.startsWith("event: source\n")) continue;
+      const row = JSON.parse(event.split("data: ")[1]);
+      assert.deepEqual(row, { port: row.port, state: "denied" });
+      denied.add(row.port);
+    }
+    if (denied.size === sources.length) break;
+  }
+  assert.deepEqual(denied, new Set(sources.map(s => s.port)));
 });

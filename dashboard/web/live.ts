@@ -33,6 +33,7 @@ const REQUEST_KEY = "atlas.pending.request";
 export type WatchSource = {
   port: number;
   slotId?: string;
+  standby?: boolean;
   state: "idle" | "checking" | "connecting" | "offline" | "denied" | "live" | "busy";
   title?: string;
   turn?: number | null;

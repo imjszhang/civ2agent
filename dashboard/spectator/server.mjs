@@ -5,9 +5,11 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRelay } from "./relay.mjs";
 
+class CredentialError extends Error {}
+
 async function get(source, path, signal) {
-  const token = (await readFile(source.tokenFile, "utf8")).trim();
-  if (!token) throw Error("Missing dashboard credential");
+  const token = (await readFile(source.tokenFile, "utf8").catch(() => "")).trim();
+  if (!token || /[^\x21-\x7e]/u.test(token)) throw new CredentialError("Invalid dashboard credential");
   // Never forward viewer headers, cookies, arbitrary paths or redirects.
   const response = await fetch(source.origin + path, {
     signal, redirect: "error", headers: { Authorization: "Bearer " + token },
@@ -54,7 +56,8 @@ async function subscribe(source, signal, emit) {
         }
         if (buffer.length > 16 * 1024 * 1024) throw Error("Event too large");
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof CredentialError) failure = "denied";
       // Disconnect only this source. In particular, never try to start a game.
     } finally {
       clearTimeout(timer);
@@ -78,11 +81,11 @@ export function spectatorServer({ sources, webDir, key }) {
   if (!key) throw Error("Missing relay credential");
   // Copy only the administrator's routing fields. A query chooses an existing
   // entry; it can never supply an origin, a credential or a path to a file.
-  sources = sources.map(({ port, origin, tokenFile, slotId }) => {
+  sources = sources.map(({ port, origin, tokenFile, slotId, standby }) => {
     const url = new URL(origin);
     if (!["https:", "http:"].includes(url.protocol) || origin !== url.origin ||
         typeof tokenFile !== "string" || !tokenFile.trim()) throw Error("Invalid spectator source");
-    return { port, origin, tokenFile, slotId };
+    return { port, origin, tokenFile, slotId, standby };
   });
   const relay = createRelay(sources, subscribe);
   const byPort = new Map(sources.map(source => [String(source.port), source]));
@@ -128,6 +131,15 @@ export function spectatorServer({ sources, webDir, key }) {
       if (!response.headers.get("content-type")?.startsWith("application/json")) {
         await response.body?.cancel();
         return fail(502, "记录暂不可用");
+      }
+      if (!record) {
+        // The control page's catalog includes local Windows paths.
+        const catalog = await response.json();
+        if (!response.ok || catalog?.ok !== true || !Array.isArray(catalog.games))
+          return fail(502, "对局列表暂不可用");
+        const games = catalog.games.map(({ id, title, status, turn, year, civ, active, review_only, turn_records, record_mode }) =>
+          ({ id, title, status, turn, year, civ, active, review_only, turn_records, record_mode }));
+        return send(res, 200, { ok: true, games });
       }
       send(res, response.status, Buffer.from(await response.arrayBuffer()));
     } catch (error) {

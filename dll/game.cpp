@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "jsonutil.h"
 #include "lease.h"
+#include "slot_image.h"
 #include "target_guard.h"
 #include "types.h"
 
@@ -40,7 +41,12 @@ void GameInit() {
   char path[MAX_PATH] = {};
   GetModuleFileNameA(nullptr, path, MAX_PATH);
   g_hash = Sha256File(path);
-  g_hash_ok = HashAllowed(g_hash);
+  const auto& slot = civ2::SlotId();
+  wchar_t image[MAX_PATH]{};
+  const DWORD length = GetModuleFileNameW(nullptr, image, MAX_PATH);
+  g_hash_ok = civ2::SlotValid() && !g_hash.empty() &&
+              (slot.empty() ? civ2::StockImageHash(g_hash)
+                            : length && length < MAX_PATH && civ2::SlotImageAllowed(image, slot));
   g_limits_ok = LimitsAllowed();
   if (!g_hash_ok) g_block = "version_mismatch";
   else if (!g_limits_ok) g_block = "unsupported_limits";
@@ -271,6 +277,20 @@ std::string GameHelloJson() {
                    g.in_game ? TaxWindowJson() : std::string("null"));
 }
 
+// One game-thread sample. Do not enumerate windows, touch the observation
+// cache or serialize a map just to find out if the player can proceed.
+std::string GamePlayerStatusJson(int expected_pid) {
+  std::string err;
+  if (Blocked(err)) return err;
+  if (expected_pid <= 0 || static_cast<DWORD>(expected_pid) != GetCurrentProcessId())
+    return ErrJson("wrong_game", "游戏进程已变化");
+  if (!MatchLive()) return ErrJson("not_in_game", "当前不在对局中");
+  return OkJson("\"protocol\":" + std::to_string(kProtocolVersion) + ",\"player_view\":1,\"in_game\":true" +
+                ",\"game_pid\":" + std::to_string(expected_pid) + ",\"turn\":" + std::to_string(G()->turn) +
+                ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
+                ",\"desktop_paused\":" + (civ2::desktopPaused ? "true" : "false"));
+}
+
 void GameCacheGate() {
   static DWORD last = 0;
   DWORD now = GetTickCount();
@@ -317,7 +337,8 @@ std::string GameSnapshotJson(bool tiles, bool omit_reports) {
   out += ",\"human\":" + std::to_string(human);
   out += std::string(",\"human_turn\":") + (HumansTurn() ? "true" : "false");
   out += ",\"difficulty\":" + std::to_string(game->difficulty);
-  out += ",\"active_unit\":" + std::to_string(ActiveOwnUnit());
+  const int active = ActiveOwnUnit();
+  out += ",\"active_unit\":" + std::to_string(active);
   out += ",\"move_unit\":" + std::to_string(MoveUnit());
   out += ",\"civ\":{\"name\":" + JsonString(CivText(kVaCivName, human));
   out += ",\"leader\":" + JsonString(CivText(kVaCivLeaderName, human));
@@ -462,6 +483,11 @@ std::string GameSnapshotJson(bool tiles, bool omit_reports) {
   out += ",\"tax_window\":" + tax;
   out += ",\"notice\":" + NoticeJson();
   out += ",\"dialog\":" + dialog;
+  const bool selected = active >= 0 && !civ2::desktopPaused && city == "null" && tax == "null" &&
+                        dialog == "null" && !GameUnregisteredLock() && Moving(active);
+  out += std::string(",\"turn_controls\":{\"wait_at_turn_end\":") +
+         (WaitAtTurnEnd(game->graphic_options) ? "true" : "false") +
+         ",\"commands\":" + (selected ? UnitCommandsJson() : "null") + "}";
   out += GameWindowFields(dialog, city, tax);
   out += std::string(",\"desktop_paused\":") + (civ2::desktopPaused ? "true" : "false") +
          ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") + ",\"lease\":" + LeaseJson();
@@ -561,6 +587,8 @@ std::string GameActJson(const ActArgs& a) {
   if (name == "activate" || name == "move" || name == "goto" || name == "order" ||
       name == "found_city") {
     if (!OwnUnit(unit, err)) return err;
+    if (!WaitAtTurnEnd(G()->graphic_options))
+      return ErrJson("illegal", "当前局未启用提示回合结束，未操作单位").insert(1, "\"dispatched\":false,");
   }
 
   if (name == "activate") {
@@ -591,30 +619,23 @@ std::string GameActJson(const ActArgs& a) {
     return {};
   }
 
-  if (name == "order") {
-    const std::string& order = a.order;
-    const wchar_t* shortcut = OrderShortcut(order);
-    if (!shortcut) return ErrJson("illegal", "未知命令 " + order);
-    std::string refused = SelectForCommand(unit);
-    if (!refused.empty()) return refused;
-    MenuCommand cmd = FindCommand(shortcut);
-    if (!cmd.id) return ErrJson("illegal", "命令菜单里没有这一项，当前单位不能执行 " + order);
-    if (!cmd.enabled) return ErrJson("illegal", "命令菜单里这一项是灰的，当前单位不能执行 " + order);
-    BeginUnitPending(PendingKind::Order, unit, 0, 0);
-    PostMessageA(MainWindow(), WM_COMMAND, cmd.id, 0);
-    return {};
-  }
-
-  if (name == "found_city") {
-    auto& u = Units()[unit];
-    if (u.type >= 62 || Types()[u.type].role != 5) return ErrJson("illegal", "只有拓荒者或工程师能建城");
-    std::string refused = SelectForCommand(unit);
-    if (!refused.empty()) return refused;
-    MenuCommand cmd = FindCommand(L"b");
-    if (!cmd.id) return ErrJson("illegal", "命令菜单里没有建立新城市");
-    if (!cmd.enabled) return ErrJson("illegal", "建立新城市现在是灰的，这里不能建城");
-    BeginUnitPending(PendingKind::FoundCity, unit, 0, 0);
-    PostMessageA(MainWindow(), WM_COMMAND, cmd.id, 0);
+  if (name == "order" || name == "found_city") {
+    const bool found = name == "found_city";
+    if (found) {
+      const auto& u = Units()[unit];
+      if (u.type >= 62 || Types()[u.type].role != 5) return ErrJson("illegal", "只有拓荒者或工程师能建城");
+    } else if (a.order == "found_city") return ErrJson("illegal", "请使用 found-city 建城");
+    // Auto-selection can wake a defender or stop work before we know what
+    // this key currently means. Require a separate, intentional activation.
+    if (!Moving(unit) || GameCityWindowOpen() || GameTaxWindowOpen())
+      return ErrJson("illegal", "需先选中该单位并重读当前命令菜单").insert(1, "\"dispatched\":false,");
+    HWND main = MainWindow();
+    const auto id = EnabledCommand(UnitCommands(main), found ? "found_city" : a.order);
+    if (!id)
+      return ErrJson("illegal", "当前菜单未启用该命令或同键含义已变，请重读 state").insert(1, "\"dispatched\":false,");
+    if (!PostMessageA(main, WM_COMMAND, id, 0))
+      return ErrJson("game_fault", "单位命令未投递").insert(1, "\"dispatched\":false,");
+    BeginUnitPending(found ? PendingKind::FoundCity : PendingKind::Order, unit, 0, 0);
     return {};
   }
 
@@ -668,6 +689,8 @@ std::string GameBeginEndTurnJson(const std::string& key, const std::string& leas
   if (!g_turn.MayStart(game->turn, expected, key))
     return ErrJson("wrong_game", "上次结束回合尚未核实或请求已过期").insert(1, "\"dispatched\":false,");
   if (!HumansTurn()) return ErrJson("not_your_turn", "尚未轮到玩家").insert(1, "\"dispatched\":false,");
+  if (!WaitAtTurnEnd(game->graphic_options))
+    return ErrJson("illegal", "当前局未启用提示回合结束，未推进").insert(1, "\"dispatched\":false,");
   g_turn = {key, lease, game->turn, Human()};
   if (!PostEndTurn(g_turn.menu)) {
     // Partial keyboard delivery cannot be declared safe to retry.

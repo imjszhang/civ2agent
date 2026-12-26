@@ -3,7 +3,7 @@
 // CIV2AGENT_LEASE is a one-call token and is never taken from the file.
 import { readFileSync } from "node:fs";
 
-const SKIP = new Set(["CIV2AGENT_LEASE"]);
+const SKIP = new Set(["CIV2AGENT_LEASE", "CIV2AGENT_SLOT_DIR"]);
 
 function valueOf(raw) {
   if (raw.startsWith("'") || raw.startsWith('"')) {
@@ -59,7 +59,7 @@ export function loadDotenv(file) {
     const parsed = assignment(line.endsWith("\r") ? line.slice(0, -1) : line);
     if (!parsed) continue;
     const [key, value] = parsed;
-    if (SKIP.has(key) || process.env[key] !== undefined) continue;
+    if (SKIP.has(key.toUpperCase()) || process.env[key] !== undefined) continue;
     process.env[key] = value;
     applied.push(key);
   }

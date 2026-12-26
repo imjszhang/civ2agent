@@ -1,10 +1,11 @@
 import type { CliResult } from "./cli.js";
 import { EMPTY, readGame, VIEW_DEADLINE_MS, type ReadCursor } from "./game.js";
 import type { Gate } from "./gate.js";
+import type { PipeTarget } from "./pipe.js";
 import type { GameView, Snapshot } from "./types.js";
 
 export function createGameFollower(
-  pipePath: string,
+  pipePath: PipeTarget,
   snapshot: Snapshot,
   gate: Gate,
   showGame: (next: GameView) => void,
@@ -68,7 +69,7 @@ export function createGameFollower(
         const reuse = snapshot.game.connected && (snapshot.game.id ?? null) === (session?.id ?? null) &&
           (snapshot.game.instance_id ?? null) === (session?.instance_id ?? null);
         const read = await readGame(pipePath, reuse ? snapshot.game : null,
-          reuse ? cursor : { tilesAt: 0, protocol: null }, afterWrite, Date.now(),
+          reuse ? cursor : { tilesAt: 0, protocol: null }, afterWrite, performance.now(),
           gate.view().desktop?.phase === "foreground");
         if (!valid()) return;
         const same = await sameSession();

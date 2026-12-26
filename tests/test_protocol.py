@@ -42,7 +42,7 @@ class Schema(unittest.TestCase):
         self.assertEqual(write, {name for name, op in SCHEMA["ops"].items() if op["write"]})
 
     def test_response_fields_are_written_by_the_dll(self):
-        missing = [name for op in ("hello", "menu", "desktop") for name in SCHEMA["responses"][op] if not quoted(name)]
+        missing = [name for op in ("hello", "player_status", "menu", "desktop") for name in SCHEMA["responses"][op] if not quoted(name)]
         snap = SCHEMA["responses"]["snapshot"]
         metrics = (ROOT / "dll" / "national_reports.h").read_text().split("kMetrics[] = {")[1].split("};")[0]
         from civ2lib.reports import METRICS
@@ -53,6 +53,13 @@ class Schema(unittest.TestCase):
                 continue
             missing += [f"{section}.{name}" for name in names if not quoted(name)]
         self.assertEqual(missing, [])
+
+    def test_order_bindings_match_the_native_menu_and_cli(self):
+        from civ2lib.commands import ORDERS
+        bindings = json.loads((ROOT / "cli/civ2lib/turn_commands.json").read_text(encoding="utf-8"))
+        source = (ROOT / "dll/turn_controls.h").read_text(encoding="utf-8")
+        self.assertEqual(bindings, [list(m) for m in re.findall(r'\{"([^"]+)", "([^"]+)", "([^"]+)"\}', source)])
+        self.assertEqual({action for _, _, action in bindings}, set(ORDERS) | {"found_city"})
 
     def test_desktop_control_stays_internal_and_omits_the_pause_key(self):
         self.assertNotIn("desktop", {c.name for c in civ2ctl.COMMANDS})

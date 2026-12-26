@@ -2,6 +2,7 @@
 import { nextTick, ref, watch } from "vue";
 import { useAtlas } from "./atlas";
 import { useLive } from "./live";
+import { spectator } from "./api";
 import Icon from "./Icon.vue";
 
 const a = useAtlas(), live = useLive();
@@ -42,7 +43,7 @@ watch(() => live.commands,
         <dd>{{ live.gateway.command }}</dd>
       </template>
     </dl>
-    <button class="link" @click="a.controls = true">打开操作台<Icon name="arrow" /></button>
+    <button v-if="!spectator" class="link" @click="a.controls = true">打开操作台<Icon name="arrow" /></button>
     <h3>对局命令</h3>
     <div class="stream" ref="feed">
       <p v-if="!live.commands.length" class="hint">暂无命令记录</p>

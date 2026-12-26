@@ -2,7 +2,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import type { GameView } from "../src/types";
 import { boardRow, changes, emptyGame, position, uniqueNamed, type Book, type Point, type Row } from "./model";
-import { loadBook, loadFrame, message } from "./api";
+import { loadBook, loadFrame, message, spectator, watchScope } from "./api";
 import { useLive } from "./live";
 import { demoBook, demoFrame } from "./demo";
 
@@ -11,10 +11,13 @@ export type Panel = "journal" | "cities" | "tile" | "run" | "recap";
 export type Mode = "demo" | "live" | "record";
 export type Source = { mode: Mode; id: string };
 
+function turnKey(id: string) {
+  return "atlas.turn." + (spectator ? "watch/" + watchScope.value + "/" : "") + id;
+}
 export function lastSeen(id: string) {
   if (!id) return;
   try {
-    const n = localStorage.getItem("atlas.turn." + id);
+    const n = localStorage.getItem(turnKey(id));
     if (n !== null && /^\d+$/u.test(n)) return Number(n);
   } catch {
     /* storage is optional */
@@ -105,11 +108,12 @@ export const useAtlas = defineStore("atlas", () => {
     if (saved[0]?.turn !== beforeVisit.value) return [];
     return saved.slice(1).flatMap((r, i) => changes(saved[i], r).map((c) => ({ ...c, turn: r.turn })));
   });
+  let bookScope = "";
   function markRead() {
     beforeVisit.value = undefined;
-    if (latest.value == null || !source.value.id) return;
+    if (latest.value == null || !source.value.id || bookScope !== watchScope.value) return;
     try {
-      localStorage.setItem("atlas.turn." + source.value.id, String(latest.value));
+      localStorage.setItem(turnKey(source.value.id), String(latest.value));
     } catch {
       /* private mode */
     }
@@ -206,6 +210,7 @@ export const useAtlas = defineStore("atlas", () => {
   }
   async function open(mode: Mode, id = "", t?: number) {
     navigate("map");
+    bookScope = watchScope.value;
     ++fetchTicket;
     source.value = { mode, id };
     book.value = main.value = base.value = undefined;
@@ -271,8 +276,21 @@ export const useAtlas = defineStore("atlas", () => {
     }
   );
   watch(
-    () => live.session?.id ?? "",
-    (id) => {
+    [() => live.session?.id ?? "", watchScope, () => live.session?.instance_id],
+    ([id, scope, instance], [oldId, oldScope, oldInstance]) => {
+      // IDs can collide on different ports and a reload has a new instance.
+      if (spectator && ((oldScope && scope !== oldScope) ||
+          (atLive.value && oldId === id && oldInstance && instance !== oldInstance))) {
+        notice.value = "";
+        target.value = undefined;
+        // Source changes must also refresh a library or comparison in place.
+        // This includes a delayed automatic switch after opening the library.
+        if (page.value === "games" || page.value === "lab") {
+          if (scope !== oldScope) void live.refreshGames();
+          return;
+        }
+        return watchLive();
+      }
       const last = source.value.id;
       if (!atLive.value || page.value !== "map" || id === last) return;
       // Stay on the game being reviewed. Live viewers follow the next session.

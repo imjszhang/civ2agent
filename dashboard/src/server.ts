@@ -1,5 +1,6 @@
 import { createServer, type ServerResponse } from "node:http";
 import { rm } from "node:fs/promises";
+import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,10 +13,12 @@ import { createSessionFollower } from "./follow-session.js";
 import { Desktop } from "./desktop.js";
 import { desktopHost, type DesktopHost } from "./desktop-host.js";
 import { Gate } from "./gate.js";
-import { DEFAULT_PIPE, pipeRequest } from "./pipe.js";
+import { DEFAULT_PIPE, pipeRequest, managedPipe } from "./pipe.js";
+import { ownSlot, privateProfileReady, selectedSlot, SLOT_PROFILE } from "./slot.js";
 import { listenLines } from "./lan.js";
 import { createLeaseSync } from "./lease-sync.js";
-import { bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
+import { bearerOk, bindAllowed, createMcpHandler, type McpDeps } from "./mcp.js";
+import { sendJson } from "./http.js";
 import { loadPlayTools } from "./play.js";
 import { createRouter } from "./routes.js";
 import { independentSession } from "./recovery.js";
@@ -41,6 +44,8 @@ export type DashboardOptions = {
   desktop?: string | DesktopHost;
   /** For isolated fixtures with no injected DLL. Never set by optionsFromEnv. */
   skipLeaseSync?: boolean;
+  /** Supplied only by a supervised, dedicated slot worker. */
+  pool?: { poolId: string; slotId: string; blocked: () => string | null };
 };
 
 export type RunningDashboard = {
@@ -55,16 +60,45 @@ function sleep(ms: number) {
 }
 
 export async function startDashboard(options: DashboardOptions): Promise<RunningDashboard> {
+  const slot = selectedSlot();
+  const pool = options.pool;
+  if (pool && (!slot || pool.slotId !== slot.id || !/^[a-f0-9]{12}$/.test(pool.poolId) ||
+      options.port === 4733 || options.port < 1024 || !/^[a-f0-9]{64}$/.test(options.token)))
+    throw Error("受管实例与登记配置不符");
+  if (slot) {
+    if (!Number.isInteger(options.port) || options.port <= 0 || options.port > 65535 || options.port === 4732) {
+      throw Error("实例需要显式指定独立的 DASHBOARD_PORT，保留默认端口 4732");
+    }
+    if (!options.token) throw Error("实例需要单独设置 DASHBOARD_TOKEN");
+    options = { ...options, gamesDir: slot.gamesDir, desktop: undefined, skipLeaseSync: false };
+  }
   if (options.token !== options.token.trim()) throw Error("DASHBOARD_TOKEN 不能带首尾空格");
   if (!bindAllowed(options.host, options.token)) {
     throw new Error("监听局域网地址时必须设置 DASHBOARD_TOKEN");
   }
-  const lan = options.host !== "127.0.0.1" && options.host !== "::1" && options.host !== "localhost";
-  const playTools = await loadPlayTools(options.python, options.ctl, options.gamesDir);
+  const playTools = await loadPlayTools(options.python, options.ctl, options.gamesDir, slot?.id);
+  if (pool && !playTools.length) throw Error("受管实例未提供可用工具，拒绝加入实例池");
   if (playTools.length === 0) console.error("没有读到 civ2ctl 工具表，代打工具未注册");
-  await rm(path.join(options.gamesDir, ".lease"), { force: true });
+  // The lifecycle constructor can reconcile the on-disk registry. Claim
+  // exclusive ownership before constructing the gate, not after listening.
+  const release = slot && await ownSlot(slot.gamesDir);
+  try {
+    return await startOwned(options, slot, playTools, release);
+  } catch (error) {
+    await release?.();
+    throw error;
+  }
+}
 
-  const pipePath = options.pipe ?? DEFAULT_PIPE;
+async function startOwned(options: DashboardOptions, slot: ReturnType<typeof selectedSlot>,
+    playTools: McpDeps["playTools"], release?: () => Promise<void>): Promise<RunningDashboard> {
+  const pool = options.pool;
+  const lan = options.host !== "127.0.0.1" && options.host !== "::1" && options.host !== "localhost";
+  const marker = (name: string) => !!lstatSync(path.join(options.gamesDir, name), { throwIfNoEntry: false });
+  if (!slot) await rm(path.join(options.gamesDir, ".lease"), { force: true });
+  else if (marker(".lease")) throw Error("仍有实例操作权文件，请先核实原网关");
+
+  const pipePath = slot ? managedPipe(slot, options.python) : options.pipe ?? DEFAULT_PIPE;
   let stopped = false;
   let gate!: Gate;
   const lease = createLeaseSync(pipePath, options.idleMs, () => gate, () => stopped);
@@ -112,6 +146,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     if (command && result?.ok === true && result.unlocked === true &&
         (command === "close_game" || command === "recover_exited")) {
       // Publish the confirmed exit as the first new board, before the session reset.
+      if (pool && result.exited === true && result.restored === true && result.active === false) lease.confirmedExit();
       followSession.reset(() => game.markWrite(command, result));
     } else if (command) {
       if (result?.ok === true && (command === "start_game" || command === "resume_game")) followSession.reset();
@@ -120,7 +155,14 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     publish();
   }
 
+  // The trusted player performs a final independent status read after the
+  // revocation reply. Allow it to finish even if the operator is draining.
+  let allowShutdownAt = 0;
+  const poolBlock = pool && (() => pool.blocked() ??
+    (privateProfileReady(options.gamesDir, pool.slotId) ? null : "profile_unavailable"));
   const deps: McpDeps = {
+    poolBlock,
+    onRevoked: pool ? () => { allowShutdownAt = performance.now() + 60_000; } : undefined,
     python: options.python,
     ctl: options.ctl,
     session: options.session,
@@ -128,6 +170,9 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     gate,
     playTools,
     readSnapshot: () => snapshot.game,
+    readPlayerStatus: (pid, lease) => pipeRequest({
+      op: "player_status", expected_pid: pid, lease, timeout_ms: 1000,
+    }, { path: pipePath, connectMs: 500, timeoutMs: 2000 }),
     readMenu: async () => {
       const result = await pipeRequest({ op: "menu" }, { path: pipePath });
       return result.ok ? result.response : { ok: false };
@@ -135,19 +180,34 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     onActivity: markWrite,
   };
   const mcp = createMcpHandler(deps, options.token);
-  const host = typeof options.desktop === "string" ? desktopHost(options, pipePath, options.desktop) : options.desktop;
+  const host = typeof options.desktop === "string" ? desktopHost(options, options.pipe ?? DEFAULT_PIPE, options.desktop) : options.desktop;
   const desktop = new Desktop(gate, options.gamesDir, host, () => {
     game.markWrite("desktop");
     publish();
   }, lease.syncLease);
   publish();
   const route = createRouter({
+    slotId: slot?.id,
     desktop,
     options, playTools, gate, mcp, snapshot, clients, send, publish, markWrite,
   });
   let requests = 0;
   const server = createServer((req, res) => {
     if (stopped) { res.writeHead(503).end(); return; }
+    if (pool && req.url === "/pool/status") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "GET" || !bearerOk(req.headers.authorization, options.token)) {
+        res.writeHead(403).end(); return;
+      }
+      try {
+        const reason = poolBlock!() ?? (gate.view().recovery_required ? "recovery_required" :
+          marker(".active") || marker(".lease") || !gate.idleForRestart(gate.epoch()) || !mcp.idleForRestart()
+            ? "busy" : null);
+        sendJson(res, 200, { ok: true, poolId: pool.poolId, slotId: pool.slotId, profile: SLOT_PROFILE,
+          available: !reason, ...(reason && {reason}) });
+      } catch { res.writeHead(503).end(); }
+      return;
+    }
     requests++;
     void route(req, res).finally(() => { requests--; });
   });
@@ -161,17 +221,26 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
   const pageHost = options.host === "0.0.0.0" || options.host === "::" ? "127.0.0.1" : options.host;
 
   void (async function loops() {
-    let lastGame = 0;
+    let lastGame = -Infinity;
     while (!stopped) {
-      const now = Date.now();
+      const now = performance.now();
+      let delay = 400;
       try {
         publish();
         await followSession();
-        if (!stopped && (game.refreshDue() || now - lastGame >= 1000)) { lastGame = now; await game.followGame(); }
+        // Empty pool lanes have no board. Only the lifecycle launch can
+        // activate one. Don't spawn observers just to prove idle repeatedly.
+        const empty = pool && !snapshot.session && !snapshot.game.connected && !marker(".active");
+        if (empty && !clients.size && !gate.activity()) delay = 2000;
+        const interval = slot && !clients.size ? 4000 : 1000;
+        if (!stopped && !empty && (game.refreshDue() || now - lastGame >= interval)) {
+          lastGame = now;
+          await game.followGame();
+        }
       } catch (cause) {
         showGame({ ...snapshot.game, fresh: false, running: null, busy: true, reason: cause instanceof Error ? cause.message : "观察中断" });
       }
-      await sleep(400);
+      await sleep(delay);
     }
   })();
 
@@ -180,7 +249,9 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
     url: `http://${pageHost}:${bound}`,
     async requestShutdown() {
       const epoch = gate.epoch();
-      const idle = () => !stopped && !requests && gate.idleForRestart(epoch) && mcp.idleForRestart();
+      const idle = () => !stopped && !requests && (!pool ||
+        (performance.now() >= allowShutdownAt && !marker(".active") && !marker(".lease"))) &&
+        gate.idleForRestart(epoch) && mcp.idleForRestart();
       if (!idle() || !await independentSession(options) || !idle()) return false;
       await dashboard.close();
       return true;
@@ -191,6 +262,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
       const held = gate.leaseId();
       if (held) lease.queueRelease(held);
       if (lease.hasPending()) await lease.syncLease().catch(() => undefined);
+      if (typeof pipePath !== "string") pipePath.close();
       for (const client of clients) client.end();
       clients.clear();
       await mcp.close();
@@ -199,6 +271,7 @@ export async function startDashboard(options: DashboardOptions): Promise<Running
         // EventSource clients can start reconnecting during teardown.
         server.closeAllConnections();
       });
+      await release?.();
     },
   };
   return dashboard;
@@ -233,8 +306,10 @@ function dataHome() {
 }
 
 if (invokedDirectly()) {
-  loadDotenv(path.join(AGENT, ".env"));
-  loadDotenv(path.join(dataHome(), ".env"));
+  if (process.env.CIV2AGENT_SLOT_DIR === undefined) {
+    loadDotenv(path.join(AGENT, ".env"));
+    loadDotenv(path.join(dataHome(), ".env"));
+  }
   const options = optionsFromEnv();
   startDashboard(options).then(running => {
     for (const line of listenLines(options.host, running.port)) console.log(line);

@@ -74,6 +74,21 @@ label>select,label>input:not([type=checkbox]),label>textarea { margin-top:7px }
 .mast-end .state { font-size:14px; min-width:0; overflow:hidden; flex-shrink:1; justify-content:flex-start }
 .state i { width:7px; height:7px; border-radius:50%; background-color:#86d7b1; flex-shrink:0 }
 .state.offline i { background-color:#e0956d }
+.state.spectator { display:flex; align-items:center; gap:8px; white-space:nowrap }
+.state.spectator .demo-label { overflow:hidden; text-overflow:ellipsis }
+.mast .source-select {
+  color:var(--cream); background:#15383e; border:1px solid #eac58266;
+  font-size:13px; width:clamp(145px,16vw,270px); min-height:34px; padding:4px 8px;
+}
+.with-sources .state { flex-shrink:0 }
+@media (max-width:1250px) { .with-sources .demo-label { display:none } }
+@media (max-width:540px) {
+  .with-sources .brand span { display:none }
+  .with-sources .source-select { width:min(45vw,200px); padding-inline:4px }
+  .with-sources .mast-end { gap:8px }
+  .with-sources .focus-button { padding-left:7px }
+}
+@media (max-width:900px) { .state.spectator .demo-label { display:none } }
 .demo-label { color:#b8c8c3; font-size:13px; padding-left:2px }
 .mast-end .focus-button { color:var(--cream); font-size:14px; padding-left:clamp(16px,1.8vw,30px); border-left:1px solid #ffffff2f }
 .mast-end .control-button { height:38px; width:28px }

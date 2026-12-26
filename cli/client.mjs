@@ -1,5 +1,6 @@
 // Trusted side of the player boundary. Never pass this client to a model.
 import { execFile } from 'node:child_process';
+import { validTurnControls } from './turn-controls.mjs';
 import { validReports } from './reports.mjs';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -42,6 +43,7 @@ export function stateDigest(state) {
   const {lease, desktop_paused, background, ...board} = state;
   if (Object.hasOwn(board, 'player_view') && board.player_view !== 1) throw Error('unknown player view');
   if (state.in_game === true && state.player_view === 1 && !validReports(state)) throw Error('invalid reports');
+  if ('turn_controls' in state && !validTurnControls(state)) throw Error('invalid turn controls');
   const sorted = (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value;
   return createHash('sha256').update(JSON.stringify(board.player_view === 1 ? playerBoard(board) : board, sorted)).digest('hex');

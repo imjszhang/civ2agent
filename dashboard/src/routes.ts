@@ -20,6 +20,7 @@ import type { Snapshot } from "./types.js";
 const PAGE_TOOLS = new Set(["close-city", "respond", "end-turn", "move", "produce", "rates", "checkpoint"]);
 
 export type RouteDeps = {
+  slotId?: string;
   options: DashboardOptions;
   playTools: CtlTool[];
   gate: Gate;
@@ -37,8 +38,12 @@ export type RouteDeps = {
 
 export function createRouter(deps: RouteDeps) {
   const { options, gate } = deps;
+  // Browsers share cookies across ports on the same host.
+  const suffix = deps.slotId ? `_${deps.slotId}` : "";
+  const pageCookie = PAGE_COOKIE + suffix;
+  const leaseCookie = LEASE_COOKIE + suffix;
   const allowed = (req: IncomingMessage) =>
-    pageAllowed(header(req, "authorization"), header(req, "cookie"), options.token);
+    pageAllowed(header(req, "authorization"), header(req, "cookie"), options.token, pageCookie);
 
   function deny(req: IncomingMessage, res: ServerResponse, page: boolean): boolean {
     if (allowed(req)) return false;
@@ -51,7 +56,7 @@ export function createRouter(deps: RouteDeps) {
 
   async function handlePlay(req: IncomingMessage, res: ServerResponse) {
     if (req.method === "GET") {
-      const held = cookieValue(header(req, "cookie"), LEASE_COOKIE);
+      const held = cookieValue(header(req, "cookie"), leaseCookie);
       const id = new URL(req.url!, "http://localhost").searchParams.get("request_id");
       if (id !== null && !validRequestId(id)) return sendJson(res, 400, { ok: false, error: "usage" });
       sendJson(res, 200, { ok: true, holding: gate.owns(held, "page"), ...(id ? gate.writeStatus(id) : {}) });
@@ -75,7 +80,7 @@ export function createRouter(deps: RouteDeps) {
       sendJson(res, 400, { ok: false, error: "usage", reason: cause instanceof Error ? cause.message : "请求不是 JSON" });
       return;
     }
-    const lease = (typeof body.lease === "string" && body.lease) || cookieValue(header(req, "cookie"), LEASE_COOKIE);
+    const lease = (typeof body.lease === "string" && body.lease) || cookieValue(header(req, "cookie"), leaseCookie);
     if (body.op === "request_desktop") {
       const result = await deps.desktop.request(body);
       sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") });
@@ -92,14 +97,14 @@ export function createRouter(deps: RouteDeps) {
         : gate.takeover(body.revision as number);
       deps.publish();
       const extra = result.ok === true && typeof result.lease === "string"
-        ? { "set-cookie": setCookie(LEASE_COOKIE, result.lease) } : undefined;
+        ? { "set-cookie": setCookie(leaseCookie, result.lease) } : undefined;
       sendJson(res, 200, { ...result, holding: result.ok === true }, extra);
       return;
     }
     if (body.op === "release") {
       const result = gate.release(lease, "page");
       deps.publish();
-      const extra = result.ok === true ? { "set-cookie": setCookie(LEASE_COOKIE, "") } : undefined;
+      const extra = result.ok === true ? { "set-cookie": setCookie(leaseCookie, "") } : undefined;
       sendJson(res, 200, { ...result, holding: gate.owns(lease, "page") }, extra);
       return;
     }
@@ -154,7 +159,7 @@ export function createRouter(deps: RouteDeps) {
         }
         sendHtml(res, 302, "", {
           location: withoutToken(url),
-          "set-cookie": setCookie(PAGE_COOKIE, options.token, PAGE_COOKIE_MAX_AGE),
+          "set-cookie": setCookie(pageCookie, options.token, PAGE_COOKIE_MAX_AGE),
         });
       },
     },
@@ -173,7 +178,7 @@ export function createRouter(deps: RouteDeps) {
           sendHtml(res, 401, loginPage(true));
           return;
         }
-        sendHtml(res, 302, "", { location: "/", "set-cookie": setCookie(PAGE_COOKIE, options.token, PAGE_COOKIE_MAX_AGE) });
+        sendHtml(res, 302, "", { location: "/", "set-cookie": setCookie(pageCookie, options.token, PAGE_COOKIE_MAX_AGE) });
       },
     },
     {
@@ -196,12 +201,12 @@ export function createRouter(deps: RouteDeps) {
     {
       test: (url, req) => url.pathname === "/logout" && req.method === "POST",
       run: async (req, res) => {
-        const lease = cookieValue(header(req, "cookie"), LEASE_COOKIE);
+        const lease = cookieValue(header(req, "cookie"), leaseCookie);
         if (lease) { gate.release(lease, "page"); deps.publish(); }
         const next = options.token ? "/login" : "/";
         res.writeHead(302, {
           location: next,
-          "set-cookie": [setCookie(PAGE_COOKIE, ""), setCookie(LEASE_COOKIE, "")],
+          "set-cookie": [setCookie(pageCookie, ""), setCookie(leaseCookie, "")],
         });
         res.end();
       },
@@ -216,7 +221,7 @@ export function createRouter(deps: RouteDeps) {
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
-        deps.send(res, "snapshot", deps.snapshot);
+        deps.send(res, "snapshot", deps.slotId ? { ...deps.snapshot, slot_id: deps.slotId } : deps.snapshot);
         deps.clients.add(res);
         const beat = setInterval(() => res.write(": ping\n\n"), 15000);
         req.on("close", () => { clearInterval(beat); deps.clients.delete(res); });
@@ -251,6 +256,7 @@ export function createRouter(deps: RouteDeps) {
       test: (url, req) => url.pathname === "/games" && req.method === "GET",
       run: async (req, res) => {
         if (deny(req, res, false)) return;
+        if (deps.slotId) res.setHeader("X-Civ2-Slot", deps.slotId);
         const listed = await runSession(options.python, options.session, options.gamesDir, ["list"], 8000);
         sendJson(res, listed.ok === true ? 200 : 400, listed);
       },
@@ -259,6 +265,7 @@ export function createRouter(deps: RouteDeps) {
       test: (url, req) => url.pathname === "/record" && req.method === "GET",
       run: async (req, res, url) => {
         if (deny(req, res, false)) return;
+        if (deps.slotId) res.setHeader("X-Civ2-Slot", deps.slotId);
         const result = await pageRecord(options.gamesDir, url.searchParams);
         sendJson(res, result.ok === true ? 200 : 400, result);
       },
@@ -323,6 +330,15 @@ export function createRouter(deps: RouteDeps) {
       return;
     }
     const url = new URL(req.url ?? "/", `http://${options.host}`);
+    // Supervised slots have no writable web UI or browser admin cookies.
+    // The spectator forwards only authenticated reads. Player operations
+    // must go through lifecycle_control and the existing MCP scope.
+    if (options.pool && url.pathname !== "/mcp" &&
+        !(req.method === "GET" && (["/games", "/record", "/events"].includes(url.pathname) ||
+          url.pathname.startsWith("/pack/")) && header(req, "authorization"))) {
+      sendJson(res, 403, { ok: false, error: "forbidden" });
+      return;
+    }
     // Player credentials cannot inherit a page cookie or reach raw exports.
     if (url.pathname !== "/mcp" && deps.mcp.isPlayerBearer(header(req, "authorization"))) {
       sendJson(res, 403, { ok: false, error: "forbidden" });

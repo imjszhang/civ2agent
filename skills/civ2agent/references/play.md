@@ -7,6 +7,8 @@
 ## 局面与可见性
 
 - `read_game` 是受限状态摘要。用 `read_game` 或 `game_status` 核对局号与实例，用 `status` 和 `state` 核对 `player_view=1`、进程号和回合，用 `dialog` 读取窗口。分组调用 `state(only="civ,cities,units")` 不返回未请求的分组。缺少字段或 `null` 都不能按 0 处理。`[]` 仅表示在该次观察范围内没有项目。
+- 要求逐回合控制时先核实 `server_info.turn_controls=1`，再对完整 `state` 核实 `turn_controls.wait_at_turn_end=true`。缺失、未知或关闭均不能当作等待已启用。不要代改偏好。
+- `state(only="units,turn_controls")` 的 `turn_controls.commands` 仅反映本次 `active_unit` 已选中时的单位命令菜单。`null` 无法证明命令可用。`order` 和 `found-city` 要求先选中目标，核实同一行 `enabled=true` 和 `action`，建城对应 `found_city`，其他值对应 `order` 参数，`action=null` 没有受支持的映射。选中其他目标须单独 `activate` 后再读，这可能唤醒单位或中断工作。不要为枚举菜单逐个激活单位。不要把建要塞当作设防、建筑铁路当作铺路、加入城市当作建城，也不要把 `skip` 当作全局 `end-turn`。
 - `cities[].size` 表示城市规模，合计仍是规模。`building_name` 是当前生产项。`output` 中的 `food`、`shields`、`trade` 是本回合三项产出。`improvement_names` 只列已建设施。旧的顶层城市 `food`、`shields` 和 `improvements` 为空，不推断库存、进度、已建奇观或维护费。
 - `civ.tech_names` 与 `civ.techs` 逐项对应，保留同名项。`research_name` 是当前研究。仅当 `beakers` 和 `research_cost` 同时有效时才报告精确进度。产出、设施、科技名、进度与下列三张报表默认关闭，需由主机独立核实原生界面并启用。遇到弹窗或不稳定时点仍可能为空。不要为获取报告主动改变局面。
 - 完整 `state` 或 `state(only="reports")` 提供 `reports`。F9 `score` 是总分和分项，`technology` 是界面上的得分。F11 `demographics` 给出本方 13 项的 `value` 和 `rank`，`family_size_tenths` 除以 10 得儿童数。不要据此还原对手数据。

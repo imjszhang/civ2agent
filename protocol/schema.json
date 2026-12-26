@@ -2,6 +2,7 @@
   "protocol": 6,
   "ops": {
     "hello": { "write": false, "fields": [] },
+    "player_status": { "write": false, "fields": ["expected_pid"] },
     "snapshot": { "write": false, "fields": ["tiles", "windows", "omit_reports"] },
     "desktop": { "write": false, "fields": ["action", "switch_id", "expected_pid", "created", "client", "idle_ms"] },
     "events": { "write": true, "fields": [] },
@@ -17,7 +18,7 @@
     "skip-intro": { "write": false, "fields": [] },
     "lease": { "write": false, "fields": ["action", "client", "idle_ms"] }
   },
-  "common": ["op", "id", "lease", "timeout_ms"],
+  "common": ["op", "id", "lease", "timeout_ms", "slot_id"],
   "local_ops": ["save_game", "load_game", "quit_game", "config"],
   "local_fields": ["file", "exit"],
   "acts": ["activate", "move", "goto", "order", "found_city", "produce", "close_city", "respond", "rates", "revolt"],
@@ -27,11 +28,14 @@
     "effects": ["blocked", "unchanged", "partial", "applied", "unknown"]
   },
   "responses": {
+    "player_status": ["ok", "protocol", "player_view", "in_game", "game_pid", "turn", "background", "desktop_paused"],
     "desktop": ["ok", "game_pid", "created", "session", "desktop", "background", "busy", "paused", "matches", "unsafe"],
     "menu": ["ok", "game_pid", "dialog_id", "turn", "in_game", "city_window", "tax_window", "notice", "dialog"],
-    "hello": ["player_view", "ok", "error", "reason", "protocol", "desktop_paused", "background", "game_pid", "exe_hash", "uia_loaded", "in_game", "limits_ok", "multi_type", "dialog_open", "city_window", "tax_window", "lease", "client", "idle_s"],
+    "hello": ["slot_id", "player_view", "ok", "error", "reason", "protocol", "desktop_paused", "background", "game_pid", "exe_hash", "uia_loaded", "in_game", "limits_ok", "multi_type", "dialog_open", "city_window", "tax_window", "lease", "client", "idle_s"],
     "snapshot": {
-      "top": ["player_view", "ok", "desktop_paused", "background", "game_pid", "dialog_id", "error", "reason", "in_game", "turn", "year", "human", "human_turn", "difficulty", "active_unit", "move_unit", "civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy", "reports", "city_window", "tax_window", "notice", "dialog", "lease"],
+      "top": ["player_view", "ok", "desktop_paused", "background", "game_pid", "dialog_id", "error", "reason", "in_game", "turn", "year", "human", "human_turn", "difficulty", "active_unit", "move_unit", "turn_controls", "civ", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy", "reports", "city_window", "tax_window", "notice", "dialog", "lease"],
+      "turn_controls": ["wait_at_turn_end", "commands"],
+      "unit_command": ["caption", "shortcut", "action", "enabled"],
       "civ": ["tech_names", "name", "leader", "title", "gold", "tax_rate", "science_rate", "lux_rate", "government", "research", "research_name", "beakers", "research_cost", "future_techs", "techs"],
       "units": ["index", "id", "x", "y", "type", "name", "role", "moves_left", "orders", "hp_lost", "veteran", "att", "def", "home"],
       "cities": ["output", "improvement_names", "index", "id", "name", "x", "y", "size", "building", "building_name", "food", "shields", "improvements"],

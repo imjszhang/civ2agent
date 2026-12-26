@@ -91,6 +91,7 @@ void SnapshotUnit() {
 void BeginUnitPending(PendingKind kind, int unit, int tx, int ty) {
   g_pending = {};
   g_pending.kind = kind;
+  g_pending.turn = G()->turn;
   g_pending.unit = unit;
   g_pending.target_x = tx;
   g_pending.target_y = ty;

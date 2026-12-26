@@ -1,12 +1,37 @@
 import type { GameView } from "../src/types";
 import { emptyGame, type Book, type Index, type Row } from "./model";
+import { ref } from "vue";
+
+// Only the separate read-only build is mounted below a gateway prefix.
+export const spectator = import.meta.env.MODE === "spectator";
+export const watchPort = ref<number>();
+export const watchScope = ref("");
+let sourceReads: AbortController | undefined;
+
+// A switch invalidates the entire group of pending history reads, including
+// multi-page loads. IDs, turns and filenames can all be identical elsewhere.
+export function bindSource(port?: number, slotId?: string) {
+  const scope = port ? port + "/" + (slotId || "") : "";
+  if (scope === watchScope.value) return false;
+  sourceReads?.abort();
+  sourceReads = new AbortController();
+  watchScope.value = scope;
+  watchPort.value = port;
+  return true;
+}
 
 export async function api<T>(url: string, data?: unknown, keepOutcome = false) {
+  if (spectator) {
+    if (data !== undefined) throw new Error("仅限观战");
+    if (!watchPort.value) throw new Error("等待游戏主机连接");
+    url = "./" + watchPort.value + url;
+  }
+  const signal = spectator ? sourceReads?.signal : undefined;
   const zip = data instanceof File;
   const response = await fetch(
     url,
     data === undefined
-      ? { cache: "no-store" }
+      ? { cache: "no-store", signal }
       : {
           method: "POST",
           headers: { "content-type": zip ? "application/zip" : "application/json" },
@@ -15,6 +40,7 @@ export async function api<T>(url: string, data?: unknown, keepOutcome = false) {
   );
   if (response.status === 401) throw new Error("登录已失效，请刷新页面");
   const result = await response.json();
+  signal?.throwIfAborted();
   if (!response.ok || (!keepOutcome && !result.ok)) throw new Error(result.reason || result.error || "读取失败");
   return result as T;
 }

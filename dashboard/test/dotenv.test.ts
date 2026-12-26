@@ -10,6 +10,20 @@ const cases = JSON.parse(readFileSync(path.join(
   path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tests", "fixtures", "dotenv_cases.json",
 ), "utf8"));
 
+test("dotenv cannot select an instance, including case-insensitive Windows keys", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "civ2-dotenv-"));
+  const file = path.join(dir, ".env");
+  const original = process.env;
+  process.env = {};
+  try {
+    writeFileSync(file, "CIV2AGENT_SLOT_DIR=one\nciv2agent_slot_dir=two");
+    assert.deepEqual(loadDotenv(file), []);
+  } finally {
+    process.env = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a .env file fills only unset keys and keeps quotes", () => {
   const saved = Object.fromEntries(cases.keys.map((key: string) => [key, process.env[key]]));
   for (const key of cases.keys) delete process.env[key];

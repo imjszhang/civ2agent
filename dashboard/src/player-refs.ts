@@ -81,6 +81,10 @@ export class PlayerRefs {
       }
     }
     const output=render(body);
+    // A partial read without this frame's unit table cannot bind the
+    // selection to a player reference. Do not reuse a previous slot owner.
+    if (isRow(output.turn_controls) && !Array.isArray(body.units))
+      output.turn_controls={...output.turn_controls,commands:null};
     for (const k of ["cities","units"] as const) {
       const list=body[k];
       if (Array.isArray(list)) output[k]=list.map(x=>{

@@ -1,3 +1,4 @@
+import { validTurnControls } from "../../cli/turn-controls.mjs";
 import { validReports } from "../../cli/reports.mjs";
 
 /** Imported frames are untrusted. Allowlist each nested field. */
@@ -52,6 +53,10 @@ export function visibleBoard(source: Row): Row {
   }
   // A partial state need not contain reports. If supplied, require the
   // complete allowlisted group before projection, including imported frames.
+  if ("turn_controls" in source) {
+    if (!validTurnControls(source)) throw Error("回合设置或单位菜单证据不符");
+    out.turn_controls = source.turn_controls;
+  }
   if ("reports" in source) {
     if (!validReports(source)) throw Error("报表字段或合计不符");
     out.reports = source.reports;

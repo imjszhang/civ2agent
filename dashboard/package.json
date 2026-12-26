@@ -12,6 +12,8 @@
     "test": "tsx --test test/*.test.ts",
     "prestart": "npm run build",
     "build": "vite build",
+    "build:spectator": "vite build --mode spectator --base ./ --outDir ../build/spectator",
+    "test:spectator": "npm run build:spectator && node --test spectator/relay.test.mjs spectator/browser.test.mjs",
     "check": "tsc --noEmit -p . && vue-tsc -p tsconfig.web.json",
     "test:ui": "npm run build && playwright test"
   },

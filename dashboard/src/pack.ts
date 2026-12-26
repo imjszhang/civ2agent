@@ -11,6 +11,12 @@ export const PACK_LIMIT = 128 * 1024 * 1024;
 
 type Entry = { name: string; data: Buffer };
 
+function unbind(session: Record<string, unknown>) {
+  delete session.game_pid;
+  delete session.game_created;
+  delete session.slot_id;
+}
+
 function usage(reason: string): CliResult {
   return { ok: false, error: "usage", reason };
 }
@@ -200,7 +206,6 @@ export async function packGame(dir: string, review = false): Promise<{ zip: Buff
   if (!(isStoredGame(dir, session) || isReview(session)) ||
       !supported(review ? reviewSession(session) : session, files)) throw new Error("对局记录格式未知或混入了其他记录");
   if (session.review_only && !review) throw new Error("仅复盘包不能导出游戏原件");
-  const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
   // Recheck names and contents before publishing a live directory.
   const check = await filesOf(dir, review);
   await checkPending();
@@ -208,6 +213,15 @@ export async function packGame(dir: string, review = false): Promise<{ zip: Buff
     f.name !== files[i]?.name || !f.data.equals(files[i]!.data))) {
     throw new Error("对局正在更新，请重试");
   }
+  if (!review && ("slot_id" in session || "game_created" in session)) {
+    // A managed archive proves *which* process produced the recorded
+    // turns. The PID alone grants no authority. Imports discard it too.
+    if ("slot_id" in session && session.record_mode !== "managed") delete session.game_pid;
+    delete session.slot_id;
+    delete session.game_created;
+    files.find(file => file.name === "session.json")!.data = Buffer.from(JSON.stringify(session));
+  }
+  const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
   const zip = zipFiles(files);
   return { zip, files: files.length, bytes, sha256: createHash("sha256").update(zip).digest("hex") };
 }
@@ -264,7 +278,7 @@ export async function unpackGame(gamesDir: string, zip: Buffer, activeId: string
     return usage("不接受程序或脚本");
   if (!["paused","active","ended","interrupted"].some(status => status === session.status)) return usage("无法导入这种对局状态");
   if (session.status === "active") session.status = "paused";
-  delete session.game_pid;
+  unbind(session);
   sessionFile.data = Buffer.from(JSON.stringify(session));
   const root = path.resolve(placed.dir);
   await mkdir(gamesDir, { recursive: true });

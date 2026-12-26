@@ -58,6 +58,7 @@ bool GameCouncilOpen();
 bool GameUnregisteredLock();
 
 std::string GameHelloJson();
+std::string GamePlayerStatusJson(int expected_pid);
 std::string GameMenuJson();
 // Tokens identify an observed window generation, including its visible controls.
 std::string GameWindowId(const std::string& dialog, const std::string& city, const std::string& tax);

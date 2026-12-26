@@ -18,6 +18,13 @@ test('player digest preserves relationships across reference changes', () => {
   assert.equal(stateDigest(board), expected);
   assert.equal(stateDigest({...board,game_pid:18,lease:'new',background:false}), expected);
   assert.notEqual(stateDigest({...board,move_unit:2}), expected);
+  const command = {shortcut:'r',caption:'铺设道路(R)',enabled:true,action:'road'};
+  const observed = {...board,human_turn:true,turn_controls:{wait_at_turn_end:true,commands:[command]}};
+  assert.equal(stateDigest(observed),'7cf8d02574e6bc14ff75cfc8682109ff5d3c1b6afe19f5151a631b727564cbe9');
+  assert.notEqual(stateDigest({...observed,turn_controls:{...observed.turn_controls,wait_at_turn_end:false}}),
+    stateDigest(observed));
+  assert.throws(()=>stateDigest({...observed,turn_controls:{...observed.turn_controls,commands:[
+    {...command,caption:'建筑铁路(R)'}]}}),/invalid turn controls/);
   assert.notEqual(stateDigest({...board,notice:{text:'new'}}), expected);
   assert.throws(() => stateDigest({...board,active_unit:11}), /missing player reference/);
   assert.throws(() => stateDigest({...board,units:[{id:11,index:11,home:11}]}), /invalid player reference/);
@@ -47,7 +54,7 @@ test('offline tarball installs with just the trusted client, both handbooks and 
       'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs','cli/window-follow.mjs',
       'cli/switch-receipts.mjs',
       'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py',
-      'cli/reports.mjs','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py','cli/civ2lib/modal.py','cli/civ2lib/terminal.py',
+      'cli/reports.mjs','cli/turn-controls.mjs','cli/civ2lib/turn_commands.json','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py','cli/civ2lib/modal.py','cli/civ2lib/terminal.py',
       'skills/civ2agent/SKILL.md','skills/civ2agent/references/play.md',
     ].sort());
     writeFileSync(join(dir,'package.json'), '{"private":true}');

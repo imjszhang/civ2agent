@@ -16,6 +16,29 @@ void Expect(bool ok, const char* what) {
   ++g_failed;
 }
 
+// Only a hidden test window. Never enumerate or interact with a real match.
+void TestOrderMenu() {
+  using namespace civ2::detail;
+  HMENU bar = CreateMenu(), orders = CreatePopupMenu();
+  AppendMenuW(orders, MF_STRING, 10, L"建立要塞(F)\tf");
+  AppendMenuW(orders, MF_STRING | MF_GRAYED, 11, L"设防(F)\tf");
+  AppendMenuW(orders, MF_STRING, 12, L"铺设道路(&R)\tr");
+  AppendMenuW(orders, MF_STRING, 13, L"结束全部回合(N)\tCtrl+N");
+  AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(orders), L"命令(O)");
+  HWND window = CreateWindowW(L"STATIC", L"test", WS_OVERLAPPEDWINDOW, 0, 0, 1, 1,
+                              nullptr, bar, GetModuleHandleW(nullptr), nullptr);
+  auto rows = UnitCommands(window);
+  Expect(rows.size() == 3 && !EnabledCommand(rows, "fortify") && EnabledCommand(rows, "road") == 12,
+         "Win32 disabled state and mnemonic in displayed caption");
+  EnableMenuItem(orders, 11, MF_BYCOMMAND | MF_ENABLED);
+  ModifyMenuW(orders, 12, MF_BYCOMMAND | MF_STRING, 12, L"建筑铁路(&R)\tr");
+  rows = UnitCommands(window);
+  Expect(!EnabledCommand(rows, "road") && EnabledCommand(rows, "fortify") == 11,
+         "live re-read detects same shortcut and changed meaning");
+  if (window) DestroyWindow(window);
+  else DestroyMenu(bar);
+}
+
 // Data-only game image. None of these paths needs an executable Civ2
 // function or a running game. Exercise the same entry points as the DLL.
 void TestPlayerGates() {
@@ -43,6 +66,30 @@ void TestPlayerGates() {
   game->some_civ = 3;
   Expect(ActiveOwnUnit() == -1, "selection hidden outside the player's turn");
   game->some_civ = 2;
+  // All unit commands and the explicit turn command must fail before any
+  // input when this particular game would auto-advance.
+  for (const auto* name : {"activate", "move", "goto", "order", "found_city"}) {
+    ActArgs args;
+    args.name = name;
+    args.unit = 0;
+    args.order = "wait";
+    const auto refusal = GameActJson(args);
+    Expect(refusal.find("未启用提示回合结束") != std::string::npos &&
+           refusal.find("\"dispatched\":false") != std::string::npos && !GamePendingActive(),
+           "wait disabled prevents input before activation");
+  }
+  const auto turn = GameBeginEndTurnJson("", "", 10);
+  Expect(turn.find("\"dispatched\":false") != std::string::npos &&
+         turn.find("未启用提示回合结束") != std::string::npos && !GamePendingActive(),
+         "wait disabled prevents end-turn");
+  game->graphic_options = 0x4000;
+  ActArgs order;
+  order.name = "order";
+  order.unit = 0;
+  order.order = "road";
+  const auto select = GameActJson(order);
+  Expect(select.find("先选中") != std::string::npos && select.find("\"dispatched\":false") != std::string::npos,
+         "orders do not auto-select an unverified target");
   std::string first_unit, first_city;
   for (int i : {1, 2, 3, -1}) {
     std::string err;
@@ -69,6 +116,14 @@ void TestPlayerGates() {
   {
     const int pid = static_cast<int>(GetCurrentProcessId());
     const auto city = GameWindowId("null", CityWindowJson(), "null");
+    const auto status = GamePlayerStatusJson(pid);
+    Expect(status.find("\"ok\":true") != std::string::npos && status.find("\"turn\":10") != std::string::npos &&
+           status.find("\"player_view\":1") != std::string::npos && status.find("\"background\":false") != std::string::npos &&
+           status.find("Allowed") == std::string::npos && status.find("lease") == std::string::npos &&
+           GameWindowId("null", CityWindowJson(), "null") == city,
+           "player status is a minimal read even inside a modal, preserving the window generation");
+    Expect(GamePlayerStatusJson(pid + 1).find("wrong_game") != std::string::npos &&
+           GamePlayerStatusJson(-1).find("wrong_game") != std::string::npos, "player status requires the current PID");
     auto check = [&](int turn, int id) { return CheckGameTarget(turn, city, id, pid, "close_city"); };
     Expect(check(10, 1).empty(), "current window passes the final guard");
     *At<int>(kVaCityWindow + kCityWinHidden) = 1;
@@ -127,6 +182,17 @@ void TestPlayerGates() {
 // Only this worker changes its own desktop association. Never switch the
 // interactive desktop or create any windows on it.
 void TestBackgroundDesktop() {
+  const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+  const auto slot = civ2::ParseSlotDirectory(L"D:\\slots\\abcdef012345");
+  const auto other = civ2::ParseSlotDirectory(L"D:\\slots\\abcdef012346");
+  const auto privateName = civ2::DesktopPrefix(slot) + suffix;
+  HDESK owned = CreateDesktopW(privateName.c_str(), nullptr, nullptr, 0,
+                              DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS, nullptr);
+  Expect(owned && civ2::BackgroundDesktop(slot, owned), "verify private desktop without opening the input desktop");
+  Expect(!civ2::BackgroundDesktop(other, owned) && !civ2::BackgroundDesktop(slot, nullptr),
+         "reject another slot or an unverifiable desktop");
+  if (owned) Expect(CloseDesktop(owned) != FALSE, "release private test desktop");
+
   HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
   if (!input) {
     Expect(!civ2::BackgroundDesktop(), "an unverifiable input desktop cannot accept writes");
@@ -137,7 +203,6 @@ void TestBackgroundDesktop() {
   if (original == civ2::DesktopName(GetThreadDesktop(GetCurrentThreadId())))
     Expect(!civ2::BackgroundDesktop(), "never write on the input desktop");
 
-  const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   for (const bool game : {false, true}) {
     const std::wstring name = (game ? civ2::kDesktopPrefix : L"Civ2Test-") + suffix;
     HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
@@ -247,6 +312,7 @@ int main() {
   }
   Expect(DirectionTo(0, 0, 1, 0) == -1, "direction needs the game's table");
   Expect(StepToward(0, 0, 2, 0) == -1, "a step needs the game's table");
+  TestOrderMenu();
   TestPlayerGates();
   if (g_failed) {
     std::cerr << g_failed << " failed\n";

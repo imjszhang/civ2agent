@@ -6,7 +6,8 @@ import Timeline from "./Timeline.vue";
 import Journal from "./Journal.vue";
 import Film from "./Film.vue";
 import { useAtlas } from "./atlas";
-import { useLive } from "./live";
+import { sourceLabel, sourceStatus, useLive } from "./live";
+import { spectator } from "./api";
 import { number, year } from "./model";
 
 const a = useAtlas(),
@@ -87,14 +88,24 @@ function hold(e: PointerEvent) {
     <section class="standby paper">
       <div class="eyebrow">观战　/　{{ live.connected ? "已连接游戏主机" : live.state }}</div>
       <h2>{{ live.gateway.command ? "等待游戏画面" : "等待对局" }}</h2>
-      <p v-if="live.gateway.command">游戏主机正在执行 {{ live.gateway.command }}。画面就绪后将自动显示。</p>
+      <template v-if="spectator">
+        <p v-if="live.pinnedPort">已选定 {{ live.pinnedPort }}，核实对局后将显示现场地图。可切换到其他来源。</p>
+        <p v-else>确认对局后会自动显示现场地图。多局同时进行时，可以指定观战来源。</p>
+        <ul class="sources" aria-label="观战来源">
+          <li v-for="s in live.watchSources" :key="s.port">
+            <button :aria-pressed="s.port === live.pinnedPort" @click="live.watchSource(s.port)">{{ sourceLabel(s) }}</button>
+            <span :class="{ bad: s.state === 'denied' }">{{ sourceStatus[s.state] }}</span>
+          </li>
+        </ul>
+      </template>
+      <p v-else-if="live.gateway.command">游戏主机正在执行 {{ live.gateway.command }}。画面就绪后将自动显示。</p>
       <p v-else>请在 MCP 客户端开局或续玩。对局开始后，这里会自动显示现场地图。</p>
-      <label>MCP 服务地址<input readonly :value="endpoint" @click="($event.target as HTMLInputElement).select()" /></label>
+      <label v-if="!spectator">MCP 服务地址<input readonly :value="endpoint" @click="($event.target as HTMLInputElement).select()" /></label>
       <p class="hint" v-if="live.connected && !live.gateway.lan">当前仅限主机本机连接。远端客户端需要先在主机上启用局域网访问。</p>
-      <p class="hint">自动操作由 MCP 客户端决定。需要手动干预时，打开操作台查看操作权并接管。</p>
+      <p class="hint" v-if="!spectator">自动操作由 MCP 客户端决定。需要手动干预时，打开操作台查看操作权并接管。</p>
       <div class="buttons">
         <button class="primary" @click="a.navigate('games')"><Icon name="history" />历史对局</button>
-        <button class="secondary" @click="a.controls = true"><Icon name="controls" />打开操作台</button>
+        <button v-if="!spectator" class="secondary" @click="a.controls = true"><Icon name="controls" />打开操作台</button>
       </div>
     </section>
   </div>
@@ -139,11 +150,11 @@ function hold(e: PointerEvent) {
               openGame ? "游戏连接后会自动显示已探索的区域。" : "本回合及此前没有可用地图。可在年表查看局面记录。"
             }}
           </p>
-          <button class="primary" v-if="openGame" @click="a.controls = true">打开操作台</button>
+          <button class="primary" v-if="openGame && !spectator" @click="a.controls = true">打开操作台</button>
           <button class="primary" v-else-if="a.error" @click="a.refresh()">重新加载</button>
         </div>
-        <button v-if="info" class="map-note glass" @click="openGame ? (a.controls = true) : a.refresh()">
-          {{ info }} <Icon name="chev" :size="14" />
+        <button v-if="info" class="map-note glass" :disabled="spectator && openGame" @click="openGame ? (a.controls = true) : a.refresh()">
+          {{ info }} <Icon v-if="!spectator || !openGame" name="chev" :size="14" />
         </button>
         <div
           v-if="stale || a.comparing || (openGame && !a.current && a.board.turn != null)"

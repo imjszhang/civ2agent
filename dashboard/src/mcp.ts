@@ -19,10 +19,13 @@ import { packGame } from "./pack.js";
 import { readRecord } from "./record.js";
 import { CHECKPOINT_MS, SESSION_MS, expectedArgs, closeArgs, openGame, resolveGameDir, runSession, sessionEnv, startArgs } from "./session.js";
 import type { GameView } from "./types.js";
+import type { PipeResult } from "./pipe.js";
 
 type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 export type McpDeps = {
+  poolBlock?: () => string | null;
+  onRevoked?: () => void;
   python: string;
   ctl: string;
   session: string;
@@ -32,6 +35,7 @@ export type McpDeps = {
   readSnapshot: () => GameView;
   /** Query the DLL directly. A cached dashboard snapshot cannot authorize a response. */
   readMenu?: () => Promise<CliResult>;
+  readPlayerStatus?: (pid: number, lease: string) => Promise<PipeResult>;
   onActivity: (command?: string, result?: CliResult) => void;
 };
 
@@ -69,9 +73,9 @@ function secretOk(given: string, token: string): boolean {
 }
 
 /** A page, event stream or /play call. Bearer or the login cookie. No token means loopback. */
-export function pageAllowed(authorization: string | undefined, cookie: string | undefined, token: string): boolean {
+export function pageAllowed(authorization: string | undefined, cookie: string | undefined, token: string, pageCookie = PAGE_COOKIE): boolean {
   if (!token) return true;
-  return bearerOk(authorization, token) || secretOk(cookieValue(cookie, PAGE_COOKIE), token);
+  return bearerOk(authorization, token) || secretOk(cookieValue(cookie, pageCookie), token);
 }
 
 export function setCookie(name: string, value: string, maxAge?: number): string {
@@ -215,7 +219,7 @@ export function sessionTools(): McpToolDoc[] {
     toolDoc("game_status", "一局的状态。不给 id 时是进行中的那局。", false, {
       id: { type: "string", description: "games 目录下的一层目录名" },
     }, []),
-    toolDoc("read_game", "读取网关缓存和操作权，可查请求结果。查无记录不能证明未执行。source 为 page 时请等用户交回操作权。desktop 表示本机人工接管进度。recheck 时重新领权并用 recover_game 核对，丢弃先前计划。", false,
+    toolDoc("read_game", "读取操作权和状态，持权玩家在局内直接核验进程与回合。传 request_id 可查请求结果。查无记录不能证明未执行。source 为 page 时请等用户交回操作权。desktop 表示本机人工接管进度。recheck 时重新领权并用 recover_game 核对，丢弃先前计划。", false,
       { request_id: REQUEST_PROP }, []),
     toolDoc("recover_game", "持当前租约只读核对现场，检查 recovery_required 判断能否继续。核对结果再决定下一步，勿重放原命令。", true, {
       lease: LEASE_PROP, id: { type: "string", description: "预期当前局的 id，仅确认无活动局时用空字符串" },
@@ -326,7 +330,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
       : await handler(args, extra)));
   };
 
-  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 2, lease_timing: 1, turn_progress: 1,
+  on("server_info", async () => ({ ok: true, protocol: GAME_PROTOCOL, execution_records: 2, lifecycle_receipts: 1, game_reports: 2, lease_timing: 1, turn_progress: 1, turn_controls: 1,
     tools: [...documented.keys()],
     ...(player && { access: "player", player_view: 1, record_mode: player.recordMode }) }));
   on("lifecycle_control", async args => lifecycle?.controlLive(args) ?? { ok: false, error: "forbidden" });
@@ -405,6 +409,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   });
 
   on("start_game", async (args, extra) => {
+    if (deps.poolBlock && !player) return { ok: false, error: "forbidden", dispatched: false };
     const id = optText(args.id);
     if (id) {
       const found = resolveGameDir(deps.gamesDir, id);
@@ -414,6 +419,7 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
     if (mode !== "managed" && mode !== "generic") return {ok:false,error:"usage"};
     const result = await mutate("start_game", args, async lease => {
       await notify(extra, "正在开局");
+      if (deps.poolBlock?.()) return { ok: false, error: "busy", dispatched: false, effect: "blocked" };
       const argv = startArgs(recordValue(args.spec), mode, optText(args.title), id);
       return session(argv, SESSION_MS, lease, args.request_id);
     });
@@ -421,9 +427,12 @@ export function createMcpServer(deps: McpDeps, player?: PlayerScope, lifecycle?:
   });
 
   on("resume_game", async args => {
+    if (deps.poolBlock && !player) return { ok: false, error: "forbidden", dispatched: false };
     const found = openGame(deps.gamesDir, text(args.id));
     if (found.ok !== true) return found;
-    return mutate("resume_game", args, lease => session(["resume", found.dir], SESSION_MS, lease, args.request_id));
+    return mutate("resume_game", args, lease => deps.poolBlock?.()
+      ? Promise.resolve({ ok: false, error: "busy", dispatched: false, effect: "blocked" })
+      : session(["resume", found.dir], SESSION_MS, lease, args.request_id));
   });
 
   on("checkpoint", async args => mutate("checkpoint", args, lease => session(["checkpoint", ...expectedArgs(args)], CHECKPOINT_MS, lease, args.request_id)));

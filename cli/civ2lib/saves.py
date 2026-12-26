@@ -14,7 +14,7 @@ from civ2lib.pipe import transact
 from civ2lib.registry import IDENTITY_KEYS, identity_of, same_identity
 from civ2lib.preservation import fingerprint, reconcile
 from civ2lib.store import (
-    SessionError, append_jsonl, now, read_jsonl, require_active, save, started, write_json,
+    SessionError, append_jsonl, check_save_path, now, read_jsonl, require_active, save, started, write_json,
 )
 
 SNAPSHOT_EVERY = 10
@@ -50,6 +50,7 @@ def latest_file(path, session):
     if not re.fullmatch(r"(?:[TP]\d{4}(?:-[0-9a-f]{8})?|import)\.SAV", name):
         raise SessionError("game_fault", "没有可核实的最新存档")
     file = path / "saves" / name
+    check_save_path(path, file)
     expected = session.get("save_receipts", {}).get(name)
     if not expected:
         raise SessionError("game_fault", "最新存档缺少写入回执")
@@ -61,6 +62,10 @@ def progress(state):
     # Ignore only transient entity IDs that the game regenerates on reload.
     board = {k: state.get(k) for k in ("turn", "year", "human", "difficulty", "civ", "reports", "diplomacy", "tiles",
                                        "active_unit", "move_unit")}
+    # A changed match preference must not reuse the previous save. Preserve
+    # historical digests when the source predates turn_controls.
+    if "turn_controls" in state:
+        board["turn_controls"] = state["turn_controls"]
     for k in ("cities", "units", "foreign_cities", "foreign_units"):
         board[k] = [{key: value for key, value in row.items() if key != "id"} for row in state.get(k, [])]
     return hashlib.sha256(json.dumps(board, sort_keys=True).encode()).hexdigest()

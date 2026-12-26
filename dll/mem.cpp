@@ -33,54 +33,6 @@ void LogFile(const char* line) {
   fclose(f);
 }
 
-std::string Sha256File(const char* path) {
-  HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return {};
-  HCRYPTPROV prov = 0;
-  HCRYPTHASH hash = 0;
-  std::string out;
-  if (!CryptAcquireContextA(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
-    CloseHandle(file);
-    return {};
-  }
-  if (!CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
-    CryptReleaseContext(prov, 0);
-    CloseHandle(file);
-    return {};
-  }
-  BYTE buf[1 << 15];
-  DWORD got = 0;
-  BOOL ok = TRUE;
-  while (ReadFile(file, buf, sizeof(buf), &got, nullptr) && got) {
-    if (!CryptHashData(hash, buf, got, 0)) {
-      ok = FALSE;
-      break;
-    }
-  }
-  if (ok) {
-    BYTE dig[32];
-    DWORD n = 32;
-    if (CryptGetHashParam(hash, HP_HASHVAL, dig, &n, 0)) {
-      static const char* hexd = "0123456789abcdef";
-      out.resize(64);
-      for (DWORD i = 0; i < n; ++i) {
-        out[i * 2] = hexd[dig[i] >> 4];
-        out[i * 2 + 1] = hexd[dig[i] & 0xF];
-      }
-    }
-  }
-  CryptDestroyHash(hash);
-  CryptReleaseContext(prov, 0);
-  CloseHandle(file);
-  return out;
-}
-
-bool HashAllowed(const std::string& h) {
-  return h == "1516bd707462413bcacab0b00007474311532676379a16c29effc70e62838ad2" ||
-         h == "b4d05d8755ab4e8813bbc00157b2b8a4604abe8b44955c3c4f325acffdcd3763";
-}
-
 bool LimitsAllowed() {
   char path[MAX_PATH] = {};
   GetModuleFileNameA(nullptr, path, MAX_PATH);

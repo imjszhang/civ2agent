@@ -224,6 +224,7 @@ struct RulesCivilize {
 #pragma pack(pop)
 
 static_assert(sizeof(Game) == 0x14A, "TGame");
+static_assert(offsetof(Game, graphic_options) == 0x02, "graphic and game options");
 static_assert(offsetof(Game, turn) == 0x10, "turn");
 static_assert(offsetof(Game, year) == 0x12, "year");
 static_assert(offsetof(Game, active_unit) == 0x16, "active unit");

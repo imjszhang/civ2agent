@@ -4,6 +4,7 @@
 #include "lease.h"
 #include "player_view.h"
 #include "types.h"
+#include "turn_controls.h"
 #include "turn_progress.h"
 
 #include <windows.h>
@@ -225,7 +226,6 @@ Fn GameFn(std::uint32_t va) {
 bool Readable(const void* p, size_t n);
 void LogFile(const char* line);
 std::string Sha256File(const char* path);
-bool HashAllowed(const std::string& h);
 bool LimitsAllowed();
 int SehCan(int unit, int* ret);
 int SehYear(int turn, int* ret);
@@ -336,7 +336,8 @@ bool MenuHasStartGame();
 std::string SkipIntroJson(bool skipped);
 MenuCommand FindCommand(const wchar_t* shortcut);
 MenuCommand FindCaption(const wchar_t* prefix);
-const wchar_t* OrderShortcut(const std::string& order);
+std::vector<UnitCommand> UnitCommands(HWND main);
+std::string UnitCommandsJson();
 UINT DirectionKey(int dir);
 int StepToward(int ux, int uy, int tx, int ty);
 void SnapshotUnit();

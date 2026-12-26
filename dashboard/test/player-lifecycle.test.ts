@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { CliResult } from "../src/cli.js";
-import { EMPTY } from "../src/game.js";
+import { EMPTY, GAME_PROTOCOL } from "../src/game.js";
+import type { McpDeps } from "../src/mcp.js";
 import { Gate, runMutation } from "../src/gate.js";
 import { fingerprint } from "../src/journal.js";
 import { PlayerLifecycle } from "../src/player-lifecycle.js";
@@ -38,8 +39,11 @@ function fixture(t: TestContext) {
   function gateway(confirm?: (lease: string) => Promise<boolean>, onHolder?: () => void) {
     const gate = new Gate(60000, clock, onHolder, confirm, gamesDir);
     let menu = raw({ ok: false });
+    let status: NonNullable<McpDeps["readPlayerStatus"]> = async () => ({ ok: true, response: liveStatus });
+    let snapshot = EMPTY;
     const lifecycle = new PlayerLifecycle({ gamesDir, gate, playTools: [], session: "", python: "",
-      ctl: "", readSnapshot: () => EMPTY, readMenu: () => menu(), onActivity() {} }, "admin", clock);
+      ctl: "", readSnapshot: () => snapshot, readMenu: () => menu(),
+      readPlayerStatus: (pid, lease) => status(pid, lease), onActivity() {} }, "admin", clock);
     const control = (op: string, args: CliResult = {}) =>
       lifecycle.control({ op, task_id: "a", request_id: randomUUID(), ...args });
     const grant = (token: string, args?: CliResult) => control("grant", { token_sha256: sha(token), record_mode: "generic", ...args });
@@ -71,10 +75,111 @@ function fixture(t: TestContext) {
       return { p, lease };
     }
     return { lifecycle, control, grant, player, claim, mutate, start, gate,
+      setStatus(read: typeof status) { status = read; },
+      setSnapshot(value: typeof snapshot) { snapshot = value; },
       setMenu(read: typeof menu) { menu = read; } };
   }
   return { gateway, file, session, lock, dir, advance(ms: number) { now += ms; } };
 }
+
+const liveStatus = { ok: true, protocol: GAME_PROTOCOL, player_view: 1, game_pid: base.game_pid,
+  turn, in_game: true, desktop_paused: false, background: true };
+
+test("owner checks the game directly even if the spectator never refreshes, without renewing the lease", async t => {
+  const f = fixture(t), a = f.gateway();
+  const { p, lease } = await a.start();
+  // Reproduce the incident: a connected, running, identified game kept
+  // returning busy with no fresh turn for all 13 observations.
+  const stalled = { ...EMPTY, busy: true, connected: true, running: true, inGame: true,
+    id, instance_id, process_id: base.game_pid, reason: "private" };
+  a.setSnapshot(stalled);
+  const calls: unknown[] = [];
+  a.setStatus(async (pid, key) => {
+    calls.push([pid, key]);
+    f.advance(100);
+    return { ok: true, response: liveStatus };
+  });
+  for (let i = 1; i <= 15; ++i) {
+    if (i === 14) a.setSnapshot({ ...stalled, id: "unrelated", instance_id: "old", process_id: 700, turn: 99 });
+    const r = await p.call("read_game", {}, raw({}));
+    assert.deepEqual([r.ok, r.busy, r.fresh, r.live_probe, r.view_busy, r.connected, r.inGame, r.running],
+      [true, false, true, true, true, true, true, true]);
+    assert.deepEqual([r.id, r.instance_id, r.game_pid, r.turn], [id, instance_id, base.game_pid, turn]);
+    assert.deepEqual([r.lease_remaining_ms, r.grant_remaining_ms], [60000-i*100, 10000-i*100]);
+    assert.doesNotMatch(JSON.stringify(r), /unrelated|private|"old"|"lease"/);
+    assert.equal(JSON.stringify(r).includes(lease), false);
+    assert.deepEqual(calls[i-1], [base.game_pid, lease]);
+  }
+  assert.equal((await p.call("read_game", { request_id: "start" }, raw({}))).live_probe, undefined);
+  assert.equal(calls.length, 15);
+});
+
+test("no stale success when the spectator looks healthy but game-thread proof fails", async t => {
+  const a = fixture(t).gateway();
+  const { p } = await a.start();
+  a.setSnapshot({ ...EMPTY, connected: true, running: true, inGame: true, fresh: true,
+    id, instance_id, process_id: base.game_pid, turn });
+  for (const error of ["timeout", "busy", "not_connected"] as const) {
+    a.setStatus(async () => ({ ok: false, error, reason: "private" }));
+    const r = await p.call("read_game", {}, raw({}));
+    assert.deepEqual([r.busy, r.fresh, r.busy_reason, r.turn, r.id], [true, false, error, undefined, undefined]);
+    assert.doesNotMatch(JSON.stringify(r), /private/);
+  }
+  a.setStatus(async () => ({ ok: false, error: "cli_fault", reason: "private" }));
+  assert.equal((await p.call("read_game", {}, raw({}))).error, "wrong_game");
+  a.setStatus(async () => ({ ok: true, response: { ok: false, error: "modal_open" } }));
+  const blocked = await p.call("read_game", {}, raw({}));
+  assert.deepEqual([blocked.busy, blocked.busy_reason, blocked.turn], [true, "system_dialog", undefined]);
+  for (const data of [{ game_pid: 7 }, { protocol: 0 }, { player_view: 0 }, { in_game: false },
+    { desktop_paused: true }, { desktop_paused: undefined }, { background: false }, { background: undefined },
+    { turn: turn-1 }, { turn: null }, { ok: false, error: "lease_unsynced" }]) {
+    a.setStatus(async () => ({ ok: true, response: { ...liveStatus, ...data } }));
+    const r = await p.call("read_game", {}, raw({}));
+    assert.deepEqual([r.ok, r.id, r.turn, r.holder], [false, undefined, undefined, undefined]);
+  }
+  a.setStatus(async () => ({ ok: true, response: { ...liveStatus, turn: turn+1 } }));
+  assert.equal((await p.call("read_game", {}, raw({}))).busy_reason, "turn_changed");
+  assert.equal(p.snapshot().match?.turn, turn);
+});
+
+test("discard an in-flight player sample after any authority, session or write change", async t => {
+  for (const race of ["expiry", "release", "revoke", "disconnect", "swap", "restart", "write", "pause"]) {
+    const f = fixture(t), a = f.gateway();
+    const { p, lease } = await a.start();
+    assert.ok((await p.call("state", {}, raw(board))).ok);
+    let connected = true, sampled = false;
+    a.setStatus(async () => {
+      sampled = true;
+      if (race === "expiry") f.advance(10000);
+      if (race === "release") a.gate.release(lease, "mcp");
+      if (race === "revoke") a.control("revoke");
+      if (race === "disconnect") connected = false;
+      if (race === "swap") write(f.lock, { id, dir: f.dir, instance_id: "2".repeat(32) });
+      if (race === "restart") write(f.session, { ...base, game_pid: 123 });
+      if (race === "pause") a.gate.freeze(a.gate.epoch());
+      if (race === "write") await a.mutate(p, "rates", lease, { request_id: "changed" }, raw({ ok: true }));
+      return { ok: true, response: liveStatus };
+    });
+    const result = await p.call("read_game", {}, raw({}), () => connected);
+    assert.deepEqual([sampled, result.ok, result.id, result.turn, result.holder],
+      [true, false, undefined, undefined, undefined], race);
+  }
+});
+
+test("an in-flight write holds the player without waiting for the pipe or blocking receipt lookup", async t => {
+  const a = fixture(t).gateway();
+  const { p, lease } = await a.start();
+  assert.ok((await p.call("state", {}, raw(board))).ok);
+  let probes = 0, read: CliResult = {}, proof: CliResult = {};
+  a.setStatus(async () => { probes++; return { ok: true, response: liveStatus }; });
+  await a.mutate(p, "rates", lease, { request_id: "changing" }, async () => {
+    read = await p.call("read_game", {}, raw({}));
+    proof = await p.call("read_game", { request_id: "start" }, raw({}));
+    return { ok: true };
+  });
+  assert.deepEqual([read.busy, read.busy_reason, probes], [true, "writing", 0]);
+  assert.equal((proof.requested_write as CliResult).command, "start_game");
+});
 
 test("a lost start reply and a crash after journal commit restore one owner, never the old bearer", async t => {
   const f = fixture(t), first = f.gateway();

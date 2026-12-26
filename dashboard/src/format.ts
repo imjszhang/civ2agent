@@ -1,5 +1,6 @@
 import { existsSync, lstatSync } from "node:fs";
 import path from "node:path";
+import { selectedSlot } from "./slot.js";
 
 /** Persistent sessions and review bundles are distinct formats. Neither is
  * inferred from missing metadata or the absence of private files. */
@@ -22,6 +23,8 @@ export function isReview(row: Row) {
  * A header alone must never turn an old directory into a playable game. */
 export function isStoredGame(dir: string, row: Row): row is Row & {record_mode: RecordMode; turn_records: 2} {
   if (!isGame(row)) return false;
+  // Imported saves are unbound until resumed. Live games must belong here.
+  if (("slot_id" in row || row.status === "active") && row.slot_id !== selectedSlot()?.id) return false;
   const executions = path.join(dir, "executions");
   try {
     return lstatSync(dir).isDirectory() && lstatSync(path.join(dir,"session.json")).isFile() &&

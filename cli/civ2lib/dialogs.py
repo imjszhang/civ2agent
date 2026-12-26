@@ -1,10 +1,9 @@
 """Dialogs, background controls and the menu paths for save, load and quit."""
-import csv
-import subprocess
 import time
 from pathlib import Path
 
-from civ2lib import receipts
+from civ2lib import receipts, slot_process
+from civ2lib.config import GamePathError, check_location, slot
 from civ2lib.modal import dialog_type, palace_upgraded
 from civ2lib.pipe import fail, transact
 
@@ -258,6 +257,11 @@ def answer_file_dialog(path, overwrite, dialog=None):
 def save_game(path, overwrite=False, connect_s=10.0):
     """Game > 储存游戏, the file name, Save, then OK on the game's message."""
     path = Path(path)
+    if slot():
+        from civ2lib.store import check_save_path, require_active
+        check_save_path(require_active()[0], path)
+    else:
+        check_location(path)
     if not path.is_absolute() or path.suffix.upper() != ".SAV":
         return fail("usage", "存档文件名要用绝对路径，扩展名 .SAV")
     if not path.parent.is_dir():
@@ -294,6 +298,11 @@ def load_game(path, connect_s=10.0):
     """Game > 载入游戏 in a match, or 读取进度 on the main menu; the file name,
     Open, then OK on the game's message (困难程度: ...)."""
     path = Path(path)
+    if slot():
+        from civ2lib.store import check_save_path, require_active
+        check_save_path(require_active()[0], path)
+    else:
+        check_location(path)
     if not path.is_absolute() or not path.is_file():
         return fail("usage", "要读取的存档要用绝对路径，并且文件必须存在")
     status = transact({"op": "hello"}, connect_s=connect_s)
@@ -355,38 +364,21 @@ def to_main_menu(timeout_s=60):
 
 
 def game_pids():
-    """Return [] only for a valid process snapshot with no game or pending launch."""
+    """Only a complete snapshot can confirm that this installation is idle."""
     try:
-        # A filtered tasklist prints a localized message when there is no match.
-        # Use the unfiltered CSV so an error/empty answer never means "exited".
-        result = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                capture_output=True, text=True, errors="replace", timeout=5,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if result.returncode or result.stderr.strip():
-            return None
-        pids = []
-        saw_tasklist = False
-        for row in csv.reader(result.stdout.splitlines(), strict=True):
-            if not row:
-                continue
-            if len(row) != 5 or not row[1].isdecimal():
-                return None
-            name = row[0].lower()
-            if name == "civ2agent-launch.exe":
-                return None  # It can still create a new game after the snapshot.
-            if name == "tasklist.exe":
-                saw_tasklist = True
-            if name == "civ2.exe":
-                pids.append(int(row[1]))
-        return pids if saw_tasklist else None
-    except (OSError, subprocess.SubprocessError, csv.Error):
+        process = slot_process.current(slot())
+        return [process.pid] if process else []
+    except (OSError, GamePathError):
         return None
 
 
 def game_pid():
-    """The one civ2.exe process, or None when there is none, several, or no tasklist."""
-    pids = game_pids()
-    return pids[0] if pids and len(pids) == 1 else None
+    """The one verified civ2.exe for this installation, or None when uncertain."""
+    from civ2lib.store import SessionError
+    try:
+        return slot_process.active_pid(slot())
+    except (OSError, GamePathError, SessionError):
+        return None
 
 
 def game_running():
@@ -420,8 +412,13 @@ def quit_game(exit_program=False, connect_s=10.0):
     result = transact(target(menu, text="取消"), connect_s=connect_s)
     if receipts.refused(result):
         return result
-    deadline = time.time() + 30
-    while game_running() and time.time() < deadline:
+    # During concurrent exits Windows can still list a process that no
+    # longer has a queryable image. Unknown is neither running nor exited.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        running = game_running()
+        if running is False:
+            break
         time.sleep(0.5)
     if game_running() is not False:
         return fail("timeout", "按了取消，仍未确认游戏已退出")

@@ -50,13 +50,16 @@ test("a pipe reply drops the id and a missing pipe is not connected", async () =
 });
 
 test("a delayed retry cannot turn an absent pipe into a busy connection at the deadline", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
   const connect = t.mock.method(net.Socket.prototype, "connect");
   const pending = pipeRequest({ op: "hello" }, { path: pipeName(), connectMs: 500, timeoutMs: 2000 });
   const first = connect.mock.calls[0].this as net.Socket;
   const [error] = await once(first, "error");
   assert.equal(error.code, "ENOENT");
   // The event loop wakes up with both the retry and the connect deadline due.
+  elapsed = 500;
   t.mock.timers.tick(500);
   const result = await pending;
   assert.equal(result.ok, false);

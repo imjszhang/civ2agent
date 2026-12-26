@@ -102,6 +102,7 @@ def preflight(url, token, payload):
         require(required <= names, "missing lifecycle tools")
         info = _call(rpc, "server_info")
         require(info["ok"] and info["protocol"] == 6 and "turn_records" not in info
+                and ("turn_controls" not in info or type(info["turn_controls"]) is int and info["turn_controls"] == 1)
                 and type(info.get("turn_progress")) is int and info["turn_progress"] == 1
                 and type(info.get("lease_timing")) is int and info["lease_timing"] == 1
                 and type(info.get("game_reports")) is int and info["game_reports"] == 2
@@ -119,7 +120,7 @@ def preflight(url, token, payload):
         busy = view["busy"] or game.get("error") == "busy"
         require(idle or game["ok"] or busy, "unknown game state")
         return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=len(names),
-                    busy=busy, held=held, active=not idle)
+                    busy=busy, held=held, active=not idle, **({"turn_controls": 1} if "turn_controls" in info else {}))
 
 
 def _pause_digest(state):

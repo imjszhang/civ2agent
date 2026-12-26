@@ -26,6 +26,7 @@ add_library(civ2agent SHARED
   dll/lease.cpp
   dll/state.cpp
   dll/mem.cpp
+  dll/slot_image.cpp
   dll/text.cpp
   dll/windows.cpp
   dll/dialog.cpp
@@ -52,17 +53,29 @@ if(CIV2_REPORT_PROFILE)
   endif()
 endif()
 
-add_executable(civ2agent-launch launch/main.cpp)
+add_executable(civ2agent-launch launch/main.cpp dll/slot_image.cpp)
 target_compile_definitions(civ2agent-launch PRIVATE UNICODE _UNICODE)
 target_compile_options(civ2agent-launch PRIVATE /W3 /utf-8)
 target_link_options(civ2agent-launch PRIVATE /ENTRY:wmainCRTStartup)
-target_link_libraries(civ2agent-launch PRIVATE kernel32 user32)
+target_link_libraries(civ2agent-launch PRIVATE kernel32 user32 advapi32)
 
 enable_testing()
+foreach(t slot slot_image)
+  add_executable(${t}_test tests/cpp/${t}_test.cpp)
+  target_include_directories(${t}_test PRIVATE dll)
+  target_compile_options(${t}_test PRIVATE /W3 /utf-8 /EHsc)
+  add_test(NAME ${t} COMMAND ${t}_test)
+endforeach()
+
 add_executable(turn_progress_test tests/cpp/turn_progress_test.cpp)
 target_include_directories(turn_progress_test PRIVATE dll)
 target_compile_options(turn_progress_test PRIVATE /W3 /utf-8 /EHsc)
 add_test(NAME turn_progress COMMAND turn_progress_test)
+
+add_executable(turn_controls_test tests/cpp/turn_controls_test.cpp)
+target_include_directories(turn_controls_test PRIVATE dll)
+target_compile_options(turn_controls_test PRIVATE /W3 /utf-8 /EHsc)
+add_test(NAME turn_controls COMMAND turn_controls_test)
 
 add_executable(lease_test tests/cpp/lease_test.cpp dll/lease.cpp)
 target_include_directories(lease_test PRIVATE dll)
@@ -79,6 +92,7 @@ add_executable(logic_test
   dll/lease.cpp
   dll/state.cpp
   dll/mem.cpp
+  dll/slot_image.cpp
   dll/text.cpp
   dll/windows.cpp
   dll/dialog.cpp

@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { readActive, readSession } from "./follow.js";
+import { GAME_PROTOCOL } from "./game.js";
 import type { McpDeps, McpToolDoc } from "./mcp.js";
 import type { PlayerLifecycle } from "./player-lifecycle.js";
 import { PlayerRefs } from "./player-refs.js";
@@ -190,7 +191,47 @@ export class PlayerScope {
       && saved.status === "paused" && saved.latest_save === match.pausedSave && matchesFormat(path.dirname(file), saved, this.recordMode);
   }
 
-  private readGame(request: unknown): CliResult {
+  /** Only the owner can sample the running game. The observer can be a
+   * whole poll behind (or waiting for a map) even after a successful write. */
+  private async ownerStatus(match: Match, lease: string): Promise<CliResult> {
+    const { gate, readPlayerStatus } = this.deps;
+    const epoch = gate.epoch(), turn = match.turn;
+    const unchanged = () => this.match === match && !match.pausedSave && match.turn === turn &&
+      this.lease === lease && gate.owns(lease, "mcp") && gate.epoch() === epoch &&
+      !gate.desktopPaused && !gate.activity();
+    if (!readPlayerStatus || !await this.live(match) || !unchanged()) return unavailable;
+    const started = performance.now();
+    const result = await readPlayerStatus(match.game_pid, lease);
+    const probe_ms = Math.round(performance.now() - started);
+    if (!await this.live(match) || !unchanged()) return unavailable;
+    const view = gate.view();
+    const remaining = gate.remainingLeaseMs(lease, "mcp");
+    if (remaining === undefined) return unavailable;
+    const observer = this.deps.readSnapshot();
+    const diagnostic = { live_probe: true, probe_ms, view_busy: observer.busy };
+    const owner = { ...diagnostic, ok: true, holder: view.holder, source: view.source,
+      lease_remaining_ms: remaining, recovery_required: view.recovery_required, pending_dialog: view.pending_dialog };
+    // No cached identity or turn is admissible on failure. Expose only fixed
+    // codes, never the wire response, slot, lease or a diagnostic string.
+    const retry = (busy_reason: string) => ({ ...owner, busy: true, fresh: false, busy_reason });
+    const invalid = { ...unavailable, ...diagnostic };
+    if (!result.ok) return result.error === "cli_fault" ? invalid : retry(result.error);
+    const sample = result.response;
+    if (sample.ok === false && sample.error === "modal_open") return retry("system_dialog");
+    if (sample.ok === false && sample.error === "lease_unsynced") return { ...invalid, error: "lease_unsynced" };
+    if (sample.ok !== true || sample.protocol !== GAME_PROTOCOL || sample.player_view !== 1 ||
+        sample.game_pid !== match.game_pid || sample.in_game !== true || !Number.isSafeInteger(sample.turn))
+      return invalid;
+    if (sample.desktop_paused === true) return { ...pausedDesktop, ...diagnostic };
+    if (sample.desktop_paused !== false || sample.background !== true) return { ...invalid, error: "desktop_unverified" };
+    // The caller must read the new window/board and resolve any turn receipt.
+    // This read alone can never move the authorization forward.
+    if (sample.turn !== turn) return sample.turn === turn + 1 ? retry("turn_changed") : invalid;
+    return { ...owner, busy: false, fresh: true, connected: true, running: true, inGame: true,
+      id: match.id, instance_id: match.instance_id, game_pid: match.game_pid, turn };
+  }
+
+  private async readGame(request: unknown): Promise<CliResult> {
     const { gate } = this.deps;
     const view = gate.view();
     // A manual load can replace a board without changing the process or
@@ -198,6 +239,9 @@ export class PlayerScope {
     if (gate.desktopPaused) return { ok: true, busy: true, desktop_paused: true,
       desktop: { phase: view.desktop?.phase }, recovery_required: true };
     const match = this.match;
+    const writing = !!gate.activity();
+    if (request === undefined && match && !match.pausedSave && this.lease && gate.owns(this.lease, "mcp") && !writing)
+      return this.ownerStatus(match, this.lease);
     const snapshot = this.deps.readSnapshot();
     const current = match && !match.pausedSave && match.id === snapshot.id &&
       match.instance_id === snapshot.instance_id && match.game_pid === snapshot.process_id;
@@ -210,7 +254,8 @@ export class PlayerScope {
     const proof = requested && match && requested.id === match.id && requested.instance_id === match.instance_id
       ? pick(requested, "request_id id instance_id status phase command ok source turn turn_before turn_after " +
         "turn_advanced effect action_applied raw_ok error raw_error dispatched acknowledgement resolved requires_response dialog_id") : null;
-    return { ok: true, busy: !!gate.activity() || snapshot.busy || (!current && (snapshot.inGame || !!snapshot.id)),
+    return { ok: true, busy: writing || snapshot.busy || (!current && (snapshot.inGame || !!snapshot.id)),
+      ...(writing && { busy_reason: "writing" }),
       holder: own ? view.holder : view.holder ? "occupied" : null, source: view.source,
       ...(remaining !== undefined && { lease_remaining_ms: remaining }),
       connected: snapshot.connected, inGame: snapshot.inGame, running: snapshot.running,

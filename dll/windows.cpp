@@ -107,9 +107,7 @@ BOOL CALLBACK KickWindow(HWND hwnd, LPARAM flags) {
   return TRUE;
 }
 
-// Menu items are found by the shortcut shown after the tab, e.g. "b" for
-// 建立新城市 or "Ctrl+N" for 结束全部回合. Item captions change with the active
-// unit and terrain, the shortcuts do not.
+// Only for fixed global commands, never for the context-sensitive unit menu.
 MenuCommand FindCommand(const wchar_t* shortcut) {
   MenuCommand found;
   HWND main = MainWindow();
@@ -165,16 +163,67 @@ MenuCommand FindCaption(const wchar_t* prefix) {
   return found;
 }
 
-const wchar_t* OrderShortcut(const std::string& order) {
-  if (order == "fortify") return L"f";
-  if (order == "sleep") return L"s";
-  if (order == "road") return L"r";
-  if (order == "irrigate") return L"i";
-  if (order == "mine") return L"m";
-  if (order == "clean") return L"p";
-  if (order == "wait") return L"w";
-  if (order == "skip") return L"SPACE";
-  return nullptr;
+// Read the already rendered orders menu. Do not select a unit, open the
+// menu, send WM_INITMENU or pump messages while observing the board.
+std::vector<UnitCommand> UnitCommands(HWND main) {
+  HMENU bar = main ? GetMenu(main) : nullptr;
+  if (!bar || !IsWindowEnabled(main)) return {};
+  std::vector<UnitCommand> found;
+  const int count = GetMenuItemCount(bar);
+  for (int i = 0; i < count; ++i) {
+    HMENU menu = GetSubMenu(bar, i);
+    const UINT parent = GetMenuState(bar, i, MF_BYPOSITION);
+    if (!menu || parent == UINT(-1) || (parent & (MF_DISABLED | MF_GRAYED))) continue;
+    const int n = GetMenuItemCount(menu);
+    if (n < 1 || n > 64) continue;
+    std::vector<UnitCommand> rows;
+    bool orders = false;
+    for (int j = 0; j < n; ++j) {
+      const UINT state = GetMenuState(menu, j, MF_BYPOSITION);
+      if (state == UINT(-1)) return {};
+      if (state & (MF_POPUP | MF_SEPARATOR)) continue;
+      wchar_t wide[128] = {};
+      const int len = GetMenuStringW(menu, j, wide, 128, MF_BYPOSITION);
+      if (len <= 0 || len >= 127 || !wcschr(wide, L'\t')) continue;
+      char text[512] = {};
+      if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, text, sizeof(text), nullptr, nullptr))
+        return {};
+      std::string line(text);
+      auto tab = line.find('\t');
+      if (tab == std::string::npos) continue;
+      std::string caption;
+      for (size_t k = 0; k < tab; ++k) {
+        if (line[k] != '&') caption += line[k];
+        else if (k + 1 < tab && line[k+1] == '&') { caption += '&'; ++k; }
+      }
+      auto shortcut = line.substr(tab + 1);
+      if (shortcut == "Ctrl+N" && caption == "结束全部回合(N)") {
+        if (orders || !found.empty()) return {};
+        orders = true;
+      } else {
+        rows.push_back({GetMenuItemID(menu, j), caption, shortcut, !(state & (MF_DISABLED | MF_GRAYED))});
+      }
+    }
+    if (orders) {
+      if (!UniqueCommands(rows)) return {};
+      found = std::move(rows);
+    }
+  }
+  return found;
+}
+
+std::string UnitCommandsJson() {
+  const auto rows = UnitCommands(MainWindow());
+  if (rows.empty()) return "null";
+  std::string out = "[";
+  for (const auto& row : rows) {
+    if (out.size() > 1) out += ',';
+    const auto action = row.Action();
+    out += "{\"caption\":" + JsonString(row.caption) + ",\"shortcut\":" + JsonString(row.shortcut) +
+           ",\"action\":" + (action.empty() ? "null" : JsonString(action)) +
+           ",\"enabled\":" + (row.enabled ? "true" : "false") + "}";
+  }
+  return out + "]";
 }
 
 UINT DirectionKey(int dir) {

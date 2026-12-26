@@ -2,7 +2,7 @@ import { computed, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
 import type { GameView, GatewayView, SessionView, CommandView, Snapshot } from "../src/types";
 import { retainCommands } from "../src/retain";
-import { api, message } from "./api";
+import { api, bindSource, message, spectator, watchPort } from "./api";
 import { emptyGame, type Game } from "./model";
 
 export type PlayResult = {
@@ -30,7 +30,40 @@ function requestId() {
 }
 
 const REQUEST_KEY = "atlas.pending.request";
+export type WatchSource = {
+  port: number;
+  slotId?: string;
+  state: "idle" | "checking" | "connecting" | "offline" | "denied" | "live" | "busy";
+  title?: string;
+  turn?: number | null;
+  serial?: number;
+  started?: number;
+  year?: number;
+  civ?: string;
+  cities?: number;
+  units?: number;
+  gold?: number;
+  owner?: "desktop" | "player" | "page" | "mcp" | null;
+  activity?: "recovery" | "working" | "dialog" | "stale";
+  explored?: number;
+  markers?: [number, number][];
+  map?: string;
+};
+export const sourceStatus = {
+  idle: "空闲", checking: "核对对局中", connecting: "连接中", offline: "离线，自动重试",
+  denied: "请核对来源或凭据", live: "进行中", busy: "处理中",
+};
+export function sourceLabel(s: WatchSource) {
+  const title = s.title || (s.slotId ? "实例 " + s.slotId : s.port === 4732 ? "正式" : "测试");
+  return [s.port, title, s.turn != null ? "T" + s.turn : undefined].filter(Boolean).join(" · ");
+}
+const online = (s: WatchSource) => !["connecting", "offline", "denied"].includes(s.state);
+
 export const useLive = defineStore("live", () => {
+  const watchSources = ref<WatchSource[]>([]);
+  const pinnedPort = ref<number>();
+  const overview = ref(spectator && location.hash !== "#demo");
+  let initialView = overview.value;
   const connected = ref(false),
     ready = ref(false),
     holding = ref(false),
@@ -143,16 +176,122 @@ export const useLive = defineStore("live", () => {
       pending.value = false;
     }
   }
+  const byPort = new Map<number, number>();
+  function setCatalog(sources: WatchSource[]) {
+    watchSources.value = sources;
+    byPort.clear();
+    sources.forEach((s, i) => byPort.set(s.port, i));
+  }
+  function changeSource(port?: number, slotId?: string) {
+    if (!bindSource(port, slotId)) return;
+    ++gamesRequest;
+    games.value = [];
+    gamesError.value = "";
+  }
+  function standby(sources: WatchSource[]) {
+    setCatalog(sources);
+    const port = pinnedPort.value ?? watchPort.value;
+    let chosen = sources.find(s => s.port === port);
+    if (!pinnedPort.value && (!chosen || !online(chosen))) chosen = sources.find(online) ?? chosen;
+    connected.value = !!chosen && online(chosen);
+    ready.value = true;
+    if (overview.value) changeSource();
+    else changeSource(chosen?.port, chosen?.slotId);
+    gateway.value = { lan: true, revision: 0, source: null, command: null, last: null,
+      holder: null, since: null, recovery_required: false, pending_dialog: false };
+    game.value = emptyGame();
+    session.value = null;
+    commands.value = [];
+  }
+  let activeStream: EventSource | undefined;
+  let retiring: EventSource | undefined;
+  let retirement: ReturnType<typeof setTimeout> | undefined;
+  function retire() {
+    clearTimeout(retirement);
+    retiring?.close();
+    retiring = undefined;
+  }
+  function watchSource(choice?: number | "all") {
+    if (!spectator || (typeof choice === "number" && !byPort.has(choice))) return;
+    initialView = false;
+    if (overview.value ? choice === "all" : choice === pinnedPort.value) return;
+    overview.value = choice === "all";
+    pinnedPort.value = choice === "all" ? undefined : choice;
+    standby(watchSources.value);
+    connect();
+  }
   function connect() {
-    const stream = new EventSource("/events");
+    // Overlap only the handshake. Switching the last viewer should not tear
+    // down and restart every upstream subscription. Ignore old events below.
+    retire();
+    retiring = activeStream;
+    if (retiring) retirement = setTimeout(retire, 2000);
+    const pin = pinnedPort.value;
+    const path = overview.value ? "./events?overview=1" :
+      spectator ? "./events?catalog=1" + (pin ? "&port=" + pin : "") : "/events";
+    const stream = activeStream = new EventSource(path);
+    stream.onopen = () => { if (stream === activeStream) retire(); };
     stream.onerror = () => {
+      if (stream !== activeStream) return;
+      retire();
+      if (spectator) standby(watchSources.value.map(s => ({ port: s.port, slotId: s.slotId, state: "offline" })));
       connected.value = false;
       holding.value = false;
     };
     function listen<T>(event: string, apply: (data: T) => void) {
-      stream.addEventListener(event, (e) => apply(JSON.parse((e as MessageEvent).data)));
+      stream.addEventListener(event, (e) => {
+        if (stream === activeStream) apply(JSON.parse((e as MessageEvent).data));
+      });
     }
-    listen<Snapshot>("snapshot", (s) => {
+    function disconnect() {
+      retire();
+      activeStream?.close();
+      activeStream = undefined;
+    }
+    if (overview.value) {
+      // Keep the legacy one- and two-host landing page on automatic follow.
+      // Only the overview protocol may update these cards, never a board delta.
+      listen<WatchSource[]>("sources", rows => {
+        setCatalog(rows);
+        connected.value = ready.value = true;
+        if (initialView && rows.length < 3 && !rows.some(row => row.slotId)) watchSource();
+        initialView = false;
+      });
+      listen<WatchSource>("source", row => {
+        const i = byPort.get(row.port);
+        if (i === undefined) return;
+        const previous = watchSources.value[i];
+        if (row.slotId !== previous.slotId) {
+          watchSources.value[i] = { port: row.port, slotId: previous.slotId, state: "denied" };
+          return;
+        }
+        if (row.serial && previous.serial === row.serial && row.map === undefined) row.map = previous.map;
+        watchSources.value[i] = row;
+      });
+      return disconnect;
+    }
+    if (spectator) {
+      listen<WatchSource[]>("sources", setCatalog);
+      listen<WatchSource[]>("standby", standby);
+      listen<WatchSource>("source", row => {
+        const i = byPort.get(row.port);
+        if (i === undefined) return;
+        watchSources.value[i] = row;
+        if (present.value || (pin && row.port !== pin)) return;
+        if (pin || row.port === watchPort.value || (!connected.value && online(row))) {
+          const chosen = pin || online(row) ? row : watchSources.value.find(online) ?? row;
+          changeSource(chosen.port, chosen.slotId);
+          connected.value = online(chosen);
+        }
+      });
+    }
+    listen<Snapshot & { port?: number; slotId?: string }>("snapshot", (s) => {
+      if (spectator) {
+        if (overview.value || !s.port || (pin && s.port !== pin)) return;
+        const index = byPort.get(s.port);
+        if (index === undefined || watchSources.value[index].slotId !== s.slotId) return;
+        changeSource(s.port, s.slotId);
+      }
       game.value = s.game;
       session.value = s.session;
       gateway.value = s.gateway;
@@ -160,15 +299,17 @@ export const useLive = defineStore("live", () => {
       const reconnecting = ready.value;
       connected.value = ready.value = true;
       revision.value++;
-      void checkLease();
-      if (reconnecting) void refreshGames();
+      if (!spectator) {
+        void checkLease();
+        if (reconnecting) void refreshGames();
+      }
     });
     listen<GameView>("game", (data) => {
       game.value = data;
     });
     listen<SessionView>("session", (data) => {
       session.value = data;
-      void refreshGames();
+      if (!spectator) void refreshGames();
     });
     listen<GatewayView>("gateway", (data) => {
       const changed = gateway.value.revision !== data.revision;
@@ -176,7 +317,7 @@ export const useLive = defineStore("live", () => {
       if (changed) {
         ++leaseRequest;
         holding.value = false;
-        if (data.source === "page") void checkLease();
+        if (!spectator && data.source === "page") void checkLease();
       }
     });
     listen("reset", () => { commands.value = []; });
@@ -187,9 +328,13 @@ export const useLive = defineStore("live", () => {
     listen<{ id: string }>("revision", (data) => {
       if (session.value?.id === data.id) revision.value++;
     });
-    return () => stream.close();
+    return disconnect;
   }
   return {
+    watchSources,
+    overview,
+    pinnedPort,
+    watchSource,
     connected,
     ready,
     busy,

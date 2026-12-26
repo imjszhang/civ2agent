@@ -32,7 +32,7 @@ from civ2lib.commands import (
     manifest, quote_trap, renamed_hint, replay, run,
 )
 from civ2lib.dialogs import overwrite_choice
-from civ2lib.config import AGENT_ROOT, GAME_FILE, GamePathError, game_root, load_dotenv
+from civ2lib.config import AGENT_ROOT, GAME_FILE, GamePathError, check_location, game_root, load_dotenv, validate_environment
 from civ2lib.pipe import PIPE, PROTOCOL, fail, summarize, with_lease
 
 def main(argv):
@@ -42,9 +42,22 @@ def main(argv):
         if hint:
             raise UsageError(hint)
         args = build_parser().parse_args(argv)
+        selected = validate_environment()
         record, timeout = args.record, args.timeout
+        if selected and (args.cmd == "replay" or record is not None):
+            return emit(fail("illegal", "实例模式不支持调试录制或回放", dispatched=False))
+        for path in (record, getattr(args, "out", None), getattr(args, "file", None)):
+            if path:
+                check_location(path)
         if args.cmd == "tools":
-            return emit(manifest())
+            tools = manifest()
+            if selected:
+                from civ2lib.slot_process import require_profile
+                from civ2lib.slot_profile import PROFILE
+                require_profile(selected)
+                tools["slot_id"] = selected.id
+                tools["profile"] = PROFILE
+            return emit(tools)
         if args.cmd == "replay":
             with writer_guard():
                 return replay(args.file, record, timeout or 10.0)
@@ -58,7 +71,7 @@ def main(argv):
         return emit(response, record, req, name)
     except SessionError as exc:
         return emit(exc.response)
-    except UsageError as exc:
+    except (UsageError, GamePathError) as exc:
         return emit(fail("usage", str(exc)))
     except Exception as exc:  # report, never a bare traceback
         return emit(fail("cli_fault", f"{type(exc).__name__}: {exc}"), name=name)

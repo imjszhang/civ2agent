@@ -1,4 +1,7 @@
 """The same stable-turn contract is checked at capture and on the offline client."""
+import json
+from pathlib import Path
+
 from .reports import REPORTS, consistent_reports
 
 
@@ -115,6 +118,34 @@ _BOARD = dict(**_MENU, player_view=int, turn=int, year=int, human=int, difficult
               foreign_cities=[_FOREIGN_CITY], tiles=[_TILE], diplomacy=[_DIPLOMACY])
 
 
+_COMMAND = dict(shortcut=str, caption=str, action=(_NULL, str), enabled=bool)
+_CONTROLS = dict(wait_at_turn_end=bool, commands=(_NULL, [_COMMAND]))
+_BINDINGS = {(key, label): action for key, label, action in
+             json.loads(Path(__file__).with_name("turn_commands.json").read_text(encoding="utf-8"))}
+
+
+def _consistent_controls(state):
+    rows = state.get("turn_controls", {}).get("commands")
+    if rows is None:
+        return True
+    active = state["active_unit"]
+    if (not 0 < len(rows) <= 64 or not state["human_turn"] or state["desktop_paused"] or active < 0
+            or sum(unit["index"] == active for unit in state["units"]) != 1
+            or any(state[k] is not None for k in ("dialog", "dialog_id", "city_window", "tax_window"))):
+        return False
+    seen = set()
+    for row in rows:
+        key = row["shortcut"], row["caption"]
+        if any(not 0 < len(s) < 127 or any(ord(c) < 32 for c in s) for s in key):
+            return False
+        action = row["action"]
+        if _BINDINGS.get(key) != action or action in seen:
+            return False
+        if action is not None:
+            seen.add(action)
+    return True
+
+
 def _progress(civ):
     current, total = civ.get("beakers"), civ.get("research_cost")
     return ((current is None and total is None) or
@@ -123,12 +154,12 @@ def _progress(civ):
 
 def player_snapshot(state):
     """Validate an in-game v1 read, including reads between stable saves."""
-    if not _fields(state, _BOARD, {"lease": _LEASE}) or not player_windows(state):
+    if not _fields(state, _BOARD, {"lease": _LEASE, "turn_controls": _CONTROLS}) or not player_windows(state):
         return False
     if not state["ok"] or not state["in_game"] or state["player_view"] != 1 or state["game_pid"] <= 0:
         return False
     civ = state["civ"]
-    if not consistent_reports(state):
+    if not _consistent_controls(state) or not consistent_reports(state):
         return False
     if not _progress(civ) or (civ["tech_names"] is not None and len(civ["tech_names"]) != len(civ["techs"])):
         return False
@@ -145,6 +176,12 @@ def player_read(op, response):
     """Check the complete wire read before any --only filtering, logs or saves."""
     if not player_windows(response) or type(response.get("ok")) is not bool:
         return False
+    if op == "player_status":
+        if not response["ok"]:
+            return _fields(response, dict(ok=bool, error=str, reason=str), {"dispatched": bool, "dialog": _NULL})
+        return (_shape(response, dict(ok=bool, protocol=int, player_view=int, in_game=bool,
+                                      game_pid=int, turn=int, background=bool, desktop_paused=bool))
+                and response["player_view"] == 1 and response["in_game"])
     if op == "turn_status":
         if not response["ok"]:
             return _fields(response, dict(ok=bool, error=str, reason=str), {"dispatched": bool})

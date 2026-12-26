@@ -217,7 +217,14 @@ export class PlayerLifecycle {
   }
 
   idleForRestart() {
-    return !this.busy && !this.current && !this.broken && !this.db.tasks.some(task => task.pending);
+    if (this.busy || this.broken || this.db.tasks.some(task => task.pending)) return false;
+    const g = this.current;
+    // A worker can disappear between getting a token and even attempting
+    // a launch. Only an expired, entirely unused grant may drain this way.
+    // Never revoke on a status read, or clear the scheduler reservation.
+    return !g || Boolean(this.deps.poolBlock && this.now() >= g.expires &&
+      !g.task.memory.match && !g.task.memory.requests.length && !g.task.switches?.length &&
+      !g.task.registrations?.length && !g.scope.ownsLease());
   }
 
   authenticate(token: string) {
@@ -506,8 +513,11 @@ export class PlayerLifecycle {
     if (args.generation !== undefined && args.generation !== task?.generation) return denied("wrong_generation");
     try {
       if (op === "grant") {
+        // Preflight can race draining or pressure. Enforce the same check
+        // synchronously at actual grant, never block cleanup or receipts.
+        if (args.protect !== true && this.deps.poolBlock?.()) return denied("busy");
         const mode = args.record_mode;
-        if (mode !== "managed" && mode !== "generic") return denied("usage");
+        if (mode !== "managed" && (this.deps.poolBlock || mode !== "generic")) return denied("usage");
         if (task && task.record_mode !== mode) return denied("wrong_record_mode");
         if (!positive(ttl_seconds) || ttl_seconds > 86400 || (turn_limit !== undefined && !positive(turn_limit)) ||
             (action_turn_limit !== undefined && !positive(action_turn_limit)) ||
@@ -561,6 +571,7 @@ export class PlayerLifecycle {
             this.deps.gate.trackModal(task.debt.origin,true);
           }
           this.current = undefined;
+          this.deps.onRevoked?.();
         } else return denied("usage");
       }
       this.db.controls.push(request_id);
@@ -710,6 +721,7 @@ export class PlayerLifecycle {
     if (this.broken || this.current !== g || this.now() >= g.expires) return denied("forbidden");
     if (!writes.has(name) || name === "close_game") return;
     if (g.protect) return denied("protected");
+    if ((name === "start_game" || name === "resume_game") && this.deps.poolBlock?.()) return denied("busy");
     if (g.checkpoint?.follow && (g.stopping || g.rotating || name !== g.checkpoint.follow.target.action ||
         args.dialog_id !== g.checkpoint.follow.target.id)) return denied("recovery_required");
     if (g.stopping && g.observation?.target?.modal === false) return denied("segment_stopped");
@@ -730,7 +742,14 @@ export class PlayerLifecycle {
     if (!g || scope !== g.scope) return denied("forbidden");
     const refused = this.blocked(g, name, args);
     if (refused) return refused;
-    if (name === "read_game") return { ...await authorize(run), ...this.budget(g) };
+    if (name === "read_game") {
+      // Receipt lookup must stay available during a write. A live status
+      // read can span a revocation, expiry or transport disconnect.
+      const result = await authorize(run);
+      const stale = this.blocked(g, name, args);
+      if (stale || (transportLive && !transportLive())) return stale ?? denied("forbidden");
+      return { ...result, ...this.budget(g) };
+    }
     // A renewal can keep the original transport alive. It cannot transfer a
     // pending decision to a different connection, even with the same token.
     if (name === "claim" && g.task.debt && (g.claimedVia !== transportLive ||

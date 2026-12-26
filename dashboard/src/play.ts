@@ -1,5 +1,6 @@
 import { runCli, type CliResult } from "./cli.js";
 import { sessionEnv } from "./session.js";
+import { SLOT_PROFILE } from "./slot.js";
 
 export type SchemaProp = {
   type?: string;
@@ -55,8 +56,14 @@ function isTool(value: unknown): value is CtlTool {
     && typeof tool.description === "string" && typeof tool.input_schema === "object" && tool.input_schema !== null;
 }
 
-export async function loadPlayTools(python: string, ctl: string, gamesDir: string): Promise<CtlTool[]> {
+export async function loadPlayTools(python: string, ctl: string, gamesDir: string, slotId?: string): Promise<CtlTool[]> {
   const result: CliResult = await runCli(python, ctl, ["tools"], 8000, sessionEnv(gamesDir));
+  // Even a default gateway can be misconfigured to point into a prepared slot.
+  if (result.error === "usage") throw Error(String(result.reason ?? "civ2ctl 拒绝当前游戏目录"));
+  if (result.slot_id !== slotId || (slotId && (result.ok !== true || result.profile !== SLOT_PROFILE ||
+      !Array.isArray(result.tools)))) {
+    throw Error("civ2ctl 未确认当前游戏实例，请核对副本、清单及 CLI 版本");
+  }
   if (result.ok !== true || !Array.isArray(result.tools)) return [];
   return visiblePlayTools(result.tools.filter(isTool));
 }

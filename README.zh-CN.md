@@ -115,6 +115,20 @@ python cli\civ2ctl.py skip-intro
 
 管道 `\\.\pipe\civ2agent-v6-player1-reports2` 就绪时启动器直接返回。否则，如已有游戏或启动器在运行，就拒绝接管。用 `status` 核实 `protocol=6`、`player_view=1`、`background=true` 和 `desktop_paused=false`。专用桌面用于隔离输入，本机管道依然没有身份校验。
 
+### 同一 Windows 会话运行多局（实验）
+
+[P3 实例池](docs/instance-pool.md)按配置准备 N 个独立副本，由 Mac 排队调度玩家，保留既有的 4732 和 4733。下面的双副本实机检查独立于实例池。
+
+在未运行游戏的测试机上编译本版，用两个空的独立副本验证。先准备本地测试父目录，放在原游戏和正式数据目录之外。以下 PowerShell 命令只在新副本内开局、调税、存盘、退出和重载，保留测试局供核对。
+
+```powershell
+$a = python cli\civ2slot.py --source D:\Civ2 --parent D:\Civ2Tests | ConvertFrom-Json
+$b = python cli\civ2slot.py --source D:\Civ2 --parent D:\Civ2Tests | ConvertFrom-Json
+python tests\dual_slot_check.py $a.slot_dir $b.slot_dir
+```
+
+日常操作时每局使用一个独立进程，将其 `CIV2AGENT_SLOT_DIR` 设为对应的 `slot_dir`。用 `civ2session.py new` 或 `resume` 启动，`civ2ctl.py config` 核对目录，`status` 核对进程。具体边界见[实例隔离](protocol.md#实例隔离)。
+
 ## 自己操作
 
 `civ2ctl.py` 就是全部工具。`tools` 打出每个命令的 JSON Schema。`call` 用一个 JSON 对象跑一条命令。退出码：0 成功，1 游戏拒绝，2 参数错误（`usage`），3 连不上游戏或超时（`not_connected`、`timeout`）。
@@ -198,11 +212,13 @@ npm start
 
 ### 跨会话接续一局游戏
 
-macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.12.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
+macOS 或 Linux 上的可信进程可以安装独立客户端。在产品仓根目录运行 `npm pack --pack-destination "$OUT"`，将私有安装包输出至现有目录。到使用方项目中运行 `npm install --offline "$OUT/civ2agent-client-2.23.0.tgz"`。运行需要 Node.js 20+ 和 Python 3.9+，安装包已包含操作手册和 Python 标准库客户端，无需检出产品仓源码。
 
 按目标回合新开任务时可设置 `singleSession: true`，单段回合预算须覆盖目标。到时请求暂停，不自动轮换。macOS 同步归档时会尝试克隆内容相同且不小于 64 KiB 的文件，不支持时正常写入。各版本独立读取并校验。
 
-客户端 2.12.0 要求 `lease_timing=1`。持有人可只读查询剩余租期和授权时间，查询不会续租。客户端在领取租约前核对受限玩家能力。改产后可能留下 `modal: false` 的城市窗口。先确认本方城市身份及当前关闭权限。同回合和跨回合的窗口应答均按 `dialog.window_actions` 核验。登记前被明确拒绝时，旧意图作废。若登记已消费，须由网关与同步到本机的 v2 执行记录共同证明仅新增这次意图和派发前拒绝，才能废弃旧答复。随后重新观察现场与操作权。证据不足时停写。已推进回合的窗口自行消失时，原授权玩家可用 `settle_checkpoint` 核实并补齐这一回合缺少的存档。读取不会触发存盘。
+能力标记 `turn_controls=1` 表示网关认识这份证据。逐回合控制还需核对当前局 `state.turn_controls.wait_at_turn_end`。下达 `order` 或 `found-city` 前需显式选中目标，再按当次菜单的文字、映射和启用状态核对。详见[协议](protocol.md#turn_controls)。
+
+客户端 2.23.0 要求 `lease_timing=1`。持有人可只读查询剩余租期和授权时间，查询不会续租。客户端在领取租约前核对受限玩家能力。改产后可能留下 `modal: false` 的城市窗口。先确认本方城市身份及当前关闭权限。同回合和跨回合的窗口应答均按 `dialog.window_actions` 核验。登记前被明确拒绝时，旧意图作废。若登记已消费，须由网关与同步到本机的 v2 执行记录共同证明仅新增这次意图和派发前拒绝，才能废弃旧答复。随后重新观察现场与操作权。证据不足时停写。已推进回合的窗口自行消失时，原授权玩家可用 `settle_checkpoint` 核实并补齐这一回合缺少的存档。读取不会触发存盘。
 
 受管模式调用 `runTask` 时提供 `verifyPrivate(task)`，核实本地决定和最终归档，验证失败时抛错。包内 `skillText()` 说明玩家接口。v2 的指令由玩家提供，详见[协议](protocol.md#独立执行记录-v2)。
 

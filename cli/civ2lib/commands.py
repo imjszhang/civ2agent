@@ -7,11 +7,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from civ2lib.config import GamePathError, game_root, games_dir
+from civ2lib.config import GamePathError, check_location, game_root, games_dir, slot
 from civ2lib.dialogs import (
     choose, load_game, quit_game, save_game,
 )
-from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
+from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PIPE, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
 from civ2lib.store import SessionError, live_lock, require_active, started
 from civ2lib import receipts, turn_records
 
@@ -73,7 +73,7 @@ def build_respond(command, args):
     return request("act", "respond")(command, args)
 
 
-STATE_FIELDS = ("civ", "reports", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
+STATE_FIELDS = ("turn_controls", "civ", "reports", "units", "foreign_units", "cities", "foreign_cities", "tiles", "diplomacy",
                 "city_window", "tax_window", "notice", "dialog")
 STATE_ALWAYS = ("player_view", "ok", "error", "reason", "in_game", "turn", "year", "human", "difficulty", "active_unit",
                 "move_unit", "game_pid", "dialog_id", "human_turn")
@@ -172,7 +172,15 @@ def local_config(_args, _connect_s):
         games = str(games_dir())
     except GamePathError as exc:
         return {"op": "config"}, fail("usage", str(exc))
-    return {"op": "config"}, {"ok": True, "game": game, "games_dir": games}
+    config = {"ok": True, "game": game, "games_dir": games}
+    selected = slot()
+    if selected:
+        from civ2lib.slot_process import require_profile
+        from civ2lib.slot_profile import PROFILE, filename
+        require_profile(selected)
+        config.update(slot_id=selected.id, pipe=PIPE + "-" + selected.id,
+                      profile=PROFILE, civ_ini=str(filename(selected.root)))
+    return {"op": "config"}, config
 
 
 WINDOW = Param("dialog_id", "string", "最新 dialog 或 state 返回的窗口编号，窗口已变时拒绝执行")
@@ -212,10 +220,10 @@ COMMANDS = (
             params=(UNIT, TARGET_X, TARGET_Y), build=request("act", "move")),
     Command("goto", "act", "让单位这一回合朝目标一步步走，每一步都是一次方向键，走不动就停下。",
             params=(UNIT, TARGET_X, TARGET_Y), build=request("act", "goto")),
-    Command("order", "act", "给单位下命令，相当于点单位菜单里的一项；菜单里是灰的就拒绝。",
+    Command("order", "act", "向已选中的单位下令。先核实 turn_controls.commands，菜单改义、缺失或灰色时拒绝。",
             params=(UNIT, Param("order", "string", "命令", required=True, choices=ORDERS)),
             build=request("act", "order")),
-    Command("found-city", "act", "用拓荒者或工程师建城，相当于点「建立新城市」；接着弹出的命名框用 respond 回答。",
+    Command("found-city", "act", "仅对选中的拓荒者或工程师点「建立新城市」，同键「加入城市」会拒绝；接着弹出的命名框用 respond 回答。",
             params=(UNIT,), build=request("act", "found_city")),
     Command("produce", "act",
             "改城市的生产，和玩家一样：打开城市窗口，按「更改」，从游戏给的列表里选，再关上窗口。"
@@ -491,16 +499,24 @@ def run(command, args, connect_s):
 
 def replay(path, record, connect_s):
     """Re-send the requests of a --record file. Prints one line per request."""
+    if slot():
+        return emit(fail("illegal", "实例模式不支持回放", dispatched=False))
+    check_location(path)
     code = EXIT_OK
     with open(path, encoding="utf-8") as handle:
+        requests = []
         for raw in handle:
             raw = raw.strip()
             if not raw:
                 continue
             item = json.loads(raw)
             req = item.get("request", item)
+            if any(isinstance(part, dict) and "slot_id" in part for part in (item, req, item.get("response"))):
+                return emit(fail("wrong_game", "不能回放实例记录", dispatched=False))
             if req.get("op") in ("lease", "desktop") or "lease" in req or "switch_id" in req:
                 return emit(fail("illegal", "不能回放操作权或桌面控制命令", dispatched=False))
+            requests.append(req)
+        for req in requests:
             name = "end-turn" if req.get("op") in ("end_turn", "end-turn") else \
                 str(req.get("name", "")).replace("_", "-") if req.get("op") == "act" else ""
             if name == "respond" and not req.get("dialog_id"):

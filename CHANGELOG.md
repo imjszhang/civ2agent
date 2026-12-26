@@ -9,6 +9,9 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
+- Add an opt-in pool of isolated Windows games, bounded admission and per-slot credentials, saves, settings and process checks. The existing single-game gateway remains available.
+- Give authorized player status checks a separate read path during slow operations. Validate ownership on both sides of the read. A status read cannot renew a lease or replay an action.
+- Add a read-only spectator overview with simultaneous maps and per-game navigation. Pair the gateway, DLL and command-line tools with client 2.23.0 for turn controls and pooled sessions.
 - A verified turn advance can now stay pending across a city or mandatory tax prompt that opens a different dialog. The gateway and Mac client verify each new target and the final automatic save. The original effect stays unknown, and the player cannot repeat the unresolved command.
 
 - Add an opt-in Windows desktop visit with local approval, a return button, Ctrl+Alt+F11 and an independent watchdog. During a visit the gateway, CLI and DLL pause game writes. Resuming requires a new lease and a live readback. The experimental feature is disabled by default until attended verification.

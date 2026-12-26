@@ -36,7 +36,8 @@ def sample():
 
 
 def receive(op, body):
-    with patch("builtins.open") as opened:
+    with patch("builtins.open") as opened, \
+            patch.object(pipe.slot_process, "verify", return_value=body.get("game_pid", 2)):
         stream = opened.return_value
         stream.read.return_value = encode(body) + b"\n"
         result = pipe.exchange({"op": op}, 1)
@@ -45,6 +46,19 @@ def receive(op, body):
 
 
 class PlayerReads(unittest.TestCase):
+    def test_player_status_is_closed_and_contains_no_lease_or_board(self):
+        sample = dict(ok=True, protocol=6, player_view=1, game_pid=42, turn=3,
+                      background=True, desktop_paused=False, in_game=True)
+        self.assertEqual(receive("player_status", sample), sample)
+        for key in sample:
+            self.assertFalse(board.player_read("player_status", {k: v for k, v in sample.items() if k != key}))
+        for fields in (dict(turn=True), dict(game_pid=True), dict(in_game=False), dict(player_view=2),
+                       dict(background=1), dict(lease="private"), dict(tiles=[]), dict(dialog={})):
+            self.assertEqual(receive("player_status", dict(sample, **fields))["error"], "protocol_mismatch")
+        blocked = dict(ok=False, error="lease_unsynced", reason="unverified")
+        self.assertEqual(receive("player_status", blocked), blocked)
+        self.assertFalse(board.player_read("player_status", dict(blocked, holder="other")))
+
     def test_compatible_wire_and_stable_board(self):
         s = sample()
         s["lease"] = dict(client="player", idle_s=1)
@@ -64,6 +78,27 @@ class PlayerReads(unittest.TestCase):
                        dialog=dict(title="文件", text="", via="windows", kind="file", file="T.SAV",
                                    options=[dict(button=5, index=0, text="打开")]))
         self.assertEqual(receive("snapshot", blocked), blocked)
+
+    def test_turn_controls_are_bound_to_the_active_visible_menu(self):
+        road = dict(caption="铺设道路(R)", shortcut="r", action="road", enabled=True)
+        other = dict(caption="加入城市(J)", shortcut="b", action=None, enabled=True)
+        controls = dict(wait_at_turn_end=True, commands=[road, other])
+        state = dict(sample(), active_unit=1, turn_controls=controls)
+        self.assertEqual(receive("snapshot", state), state)
+        self.assertTrue(board.complete_snapshot(dict(state, turn_controls=dict(controls, wait_at_turn_end=False))))
+        self.assertTrue(board.player_snapshot(dict(state, active_unit=-1, turn_controls=dict(controls, commands=None))))
+        for changes in [dict(active_unit=-1), dict(active_unit=2), dict(dialog=DIALOG),
+                        dict(desktop_paused=True), dict(human_turn=False), dict(units=[])]:
+            self.assertFalse(board.player_snapshot(dict(state, **changes)))
+        for altered in (dict(controls, wait_at_turn_end=1), dict(controls, hidden=True),
+                        dict(controls, commands=[]), dict(controls, commands=[road, road]),
+                        dict(controls, commands=[dict(road, id=2)]), dict(controls, commands=[dict(road, enabled=1)]),
+                        dict(controls, commands=[dict(other, action="found_city")]),
+                        dict(controls, commands=[dict(road, caption="建筑铁路(R)")])):
+            with self.subTest(altered=altered):
+                malformed = dict(state, turn_controls=altered)
+                self.assertFalse(board.player_snapshot(malformed))
+                self.assertEqual(receive("snapshot", malformed)["error"], "protocol_mismatch")
 
     def test_marker_does_not_authorize_unknown_or_nested_data(self):
         for change in (
@@ -121,7 +156,7 @@ class PlayerReads(unittest.TestCase):
         self.assertEqual(receive("hello", dict(hello, player_view=True))["error"], "protocol_mismatch")
 
     def test_duplicate_fields_never_echo_rejected_bytes(self):
-        with patch("builtins.open") as opened:
+        with patch("builtins.open") as opened, patch.object(pipe.slot_process, "verify", return_value=2):
             opened.return_value.read.return_value = (
                 b'{"ok":true,"protocol":6,"player_view":{"hidden":"secret"},"player_view":1}\n')
             result = pipe.exchange({"op": "hello"}, 1)

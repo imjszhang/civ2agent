@@ -447,3 +447,20 @@ test('unknown, stale, mismatched, and malformed lookups fence the segment and pr
     assert.doesNotMatch(readFileSync(s.file(s.base+'-lookup.json'),'utf8'),/sensitive/);
   }
 });
+
+test('turn controls validate the exact key and label before audit or dispatch', async t => {
+  const row = {caption:'建立新城市(B)',shortcut:'b',action:'found_city',enabled:true};
+  const full = {...partial,human_turn:true,active_unit:1,units:[{index:1}],reports,
+    turn_controls:{wait_at_turn_end:true,commands:[row]}};
+  const replies = [full,{...full,turn_controls:{wait_at_turn_end:true,commands:[{...row,caption:'加入城市(J)'}]}}];
+  const m=await gateway(t,(res,id)=>res.writeHead(200,{'content-type':'application/json'})
+    .end(packet(id,tool(replies.shift()))),{serverInfo:{...info,turn_controls:1}});
+  const p=await openPlayer(m.args);
+  t.after(()=>p.close());
+  assert.equal((await p.call('server_info')).turn_controls,1);
+  assert.deepEqual(await p.call('state'),full);
+  await assert.rejects(p.call('state'),{lifecycle:'invalid_turn_controls'});
+  await assert.rejects(p.call('found-city',{unit:1}),/player_unavailable/);
+  assert.deepEqual(m.audit.at(-1),['state','started',undefined]);
+  assert.deepEqual(m.calls.map(c=>c.name),['server_info','state','state']);
+});

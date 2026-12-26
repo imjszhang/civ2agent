@@ -127,7 +127,8 @@ struct UnitFlow : Flow {
       return OkJson(std::string("\"cities_before\":") + std::to_string(before) +
                     ",\"cities_after\":" + std::to_string(OwnCityCount()) + ",\"changed\":true");
     }
-    if (g_pending.kind == PendingKind::Goto && UnitAlive() && game->active_unit == unit) {
+    if (g_pending.kind == PendingKind::Goto && UnitAlive() && HumansTurn() && Moving(unit) &&
+        game->turn == g_pending.turn && WaitAtTurnEnd(game->graphic_options)) {
       auto& u = Units()[unit];
       bool moved = u.x != g_pending.x || u.y != g_pending.y;
       int can = 0;

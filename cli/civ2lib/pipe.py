@@ -5,6 +5,8 @@ import re
 import time
 
 from civ2lib.board import player_read, without_lease
+from civ2lib.config import GamePathError, check_location, slot
+from civ2lib import slot_process
 
 PIPE = r"\\.\pipe\civ2agent-v6-player1-reports2"
 PROTOCOL = 6
@@ -80,6 +82,10 @@ def transact(payload, connect_s=10.0):
     The DLL serves one client and recreates its pipe between clients, so a
     missing pipe can be a gap, and any other open error is another client.
     Only a pipe that never showed up means the game is not running."""
+    if "slot_id" in payload:
+        selected = slot()
+        if not selected or selected.id != payload["slot_id"]:
+            return fail("wrong_game", "请求与实例不匹配", dispatched=False)
     payload = with_lease(payload)
     expected = os.environ.get("CIV2_EXPECTED_PID")
     if expected and payload.get("op") in ("act", "end_turn"):
@@ -108,17 +114,24 @@ def _wire_object(pairs):
 
 
 def exchange(payload, connect_s):
+    selected = slot()
+    if payload.get("file") and not selected:
+        check_location(payload["file"])
+    if "slot_id" in payload and (not selected or payload["slot_id"] != selected.id):
+        return fail("wrong_game", "请求与实例不匹配", dispatched=False)
+    if selected:
+        payload = dict(payload, slot_id=selected.id)
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    deadline = time.time() + connect_s
+    deadline = time.monotonic() + connect_s
     seen_busy = False
     while True:
         try:
-            pipe = open(PIPE, "r+b", buffering=0)
+            pipe = open(PIPE + "-" + selected.id if selected else PIPE, "r+b", buffering=0)
             break
         except OSError as exc:
             if not isinstance(exc, FileNotFoundError):
                 seen_busy = True
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 if seen_busy:
                     return fail("timeout", "游戏在运行，但管道一直被别的客户端占着（观察页或另一条命令）")
                 return fail("not_connected", "连不上游戏：civ2.exe 没有运行，或 civ2agent 没有注入")
@@ -126,6 +139,11 @@ def exchange(payload, connect_s):
     buf = b""
     try:
         with pipe:
+            from civ2lib.store import SessionError
+            try:
+                pid = slot_process.verify(selected, pipe, payload)
+            except (OSError, SessionError, GamePathError, ValueError, TypeError):
+                return fail("wrong_game", "无法核实管道归属、实例进程或存档路径", dispatched=False)
             pipe.write(data)
             while b"\n" not in buf:
                 chunk = pipe.read(65536)
@@ -143,12 +161,23 @@ def exchange(payload, connect_s):
         return fail("cli_fault", "游戏返回的不是 JSON")
     if not isinstance(response, dict):
         return fail("cli_fault", "游戏响应格式异常")
+    if selected:
+        # Consume transport identity here. Do not add it to player snapshots.
+        if response.pop("slot_id", None) != selected.id or response.get("game_pid", pid) != pid:
+            return fail("wrong_game", "管道响应与实例进程不符")
+        if payload.get("op") == "hello" and response.get("ok") and (
+                response.get("game_pid") != pid or response.get("background") is not True):
+            return fail("wrong_game", "无法确认后台实例")
+    elif "slot_id" in response or response.get("game_pid", pid) != pid:
+        return fail("wrong_game", "默认游戏管道返回了另一个实例")
     # The final target check must be correlated to this exact pipe call.
     # receipts.send verifies its echo before trusting any of the proof.
     if "target_guard" not in response:
         response.pop("id", None)
     if not player_read(payload.get("op"), response):
         return fail("protocol_mismatch", "无法确认玩家视角，请配套更新 DLL")
+    if selected and payload.get("op") == "hello":
+        response["slot_id"] = selected.id
     return response
 
 def wait_ready(in_game, wait_s):

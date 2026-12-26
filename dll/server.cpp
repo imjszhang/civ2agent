@@ -2,6 +2,7 @@
 #include "desktop.h"
 #include "flow.h"
 #include "game.h"
+#include "internal.h"
 #include "jsonutil.h"
 #include "lease.h"
 #include "sysdlg.h"
@@ -29,6 +30,7 @@ bool g_abort_on_dialog = false;
 struct Job {
   int id = 0;
   std::string op;
+  std::string slot_id;
   ActArgs act;
   int expected_pid = -1;
   int expected_turn = -1;
@@ -76,12 +78,14 @@ void FinishJob(const std::shared_ptr<Job>& job, const std::string& response) {
 
 std::string WithId(int id, const std::string& obj) {
   if (obj.empty() || obj[0] != '{') return obj;
-  return std::string("{\"id\":") + std::to_string(id) + "," + obj.substr(1);
+  std::string head = std::string("{\"id\":") + std::to_string(id);
+  if (!civ2::SlotId().empty()) head += ",\"slot_id\":" + JsonString(civ2::SlotId());
+  return head + "," + obj.substr(1);
 }
 
 bool SafeOp(const Job& job) {
-  if (job.op == "hello" || job.op == "turn_status" || job.op == "snapshot" || job.op == "events" || job.op == "menu" ||
-      job.op == "skip_intro")
+  if (job.op == "hello" || job.op == "player_status" || job.op == "turn_status" || job.op == "snapshot" ||
+      job.op == "events" || job.op == "menu" || job.op == "skip_intro")
     return true;
   if (job.op != "act") return false;
   if (job.act.name == "respond") return true;
@@ -132,6 +136,10 @@ bool GuardGameThread() {
 void ExecuteJob(const std::shared_ptr<Job>& job) {
   if (job->op == "hello") {
     FinishJob(job, WithId(job->id, GameHelloJson()));
+    return;
+  }
+  if (job->op == "player_status") {
+    FinishJob(job, WithId(job->id, GamePlayerStatusJson(job->expected_pid)));
     return;
   }
   if (job->op == "turn_status") {
@@ -261,6 +269,7 @@ bool Withdraw(const std::shared_ptr<Job>& job) {
 // thread: status and dialog report it, respond answers it, the rest waits.
 std::string SystemDialogReply(const Job& job, const std::string& dialog) {
   if (job.op == "hello") return GameHelloDuringSysDialog();
+  if (job.op == "player_status") return ErrJson("modal_open", "系统对话框正在占用游戏线程");
   std::string err;
   if (GameBlockedCached(err)) return err;
   if (job.op == "menu") return GameDialogDuringSysDialog(dialog);
@@ -475,6 +484,13 @@ class Parser {
     return false;
   }
   bool ReadValue(const std::string& key, Job& job, std::string& err) {
+    if (key == "slot_id") {
+      if (!job.slot_id.empty() || !ReadString(job.slot_id) || job.slot_id.empty()) {
+        err = "槽位标识重复或无效";
+        return false;
+      }
+      return true;
+    }
     if (Peek() == '"') {
       std::string v;
       if (!ReadString(v)) {
@@ -608,20 +624,32 @@ std::string DesktopControl(const Job& job, std::int64_t tick) {
 }
 
 void ServeLoop() {
+  const bool scoped = !civ2::SlotId().empty();
+  const auto endpoint = civ2::PipeName();
+  HANDLE pipe = INVALID_HANDLE_VALUE;
   for (;;) {
-    // Local clients only. There is no authentication: any local process can
-    // connect and play.
-    HANDLE pipe = CreateNamedPipeW(civ2::kPipeName, PIPE_ACCESS_DUPLEX,
-                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                   1, 1 << 20, 1 << 16, 0, nullptr);
+    // A slot retains its only pipe instance between clients. Never race an
+    // existing endpoint or take over when its original owner exits. The slot
+    // ID prevents misrouting, it does not authenticate local callers.
+    if (pipe == INVALID_HANDLE_VALUE)
+      pipe = CreateNamedPipeW(endpoint.c_str(), PIPE_ACCESS_DUPLEX | (scoped ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                              1, 1 << 20, 1 << 16, 0, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
       GameLog("CreateNamedPipe failed %lu", GetLastError());
+      if (scoped) return;
       Sleep(500);
       continue;
     }
     BOOL connected = ConnectNamedPipe(pipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
     if (!connected) {
-      CloseHandle(pipe);
+      if (scoped) {
+        DisconnectNamedPipe(pipe);
+        Sleep(10);
+      } else {
+        CloseHandle(pipe);
+        pipe = INVALID_HANDLE_VALUE;
+      }
       continue;
     }
     GameLog("client connected");
@@ -655,15 +683,26 @@ void ServeLoop() {
           DWORD wrote = 0;
           WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &wrote, nullptr);
         };
+        // Check before observations, lease acquisition and startup too. A
+        // misdirected caller must not consume the other game's events.
+        if (!civ2::Slot().Accepts(job->slot_id) ||
+            (scoped && job->expected_pid != -1 && static_cast<DWORD>(job->expected_pid) != GetCurrentProcessId())) {
+          reply_now(ErrJson("wrong_game", "游戏槽位或进程不符"));
+          continue;
+        }
         const auto tick = static_cast<std::int64_t>(GetTickCount64());
         if (job->op == "desktop") {
-          reply_now(DesktopControl(*job, tick));
+          reply_now(scoped ? ErrJson("wrong_game", "并行槽位不支持切换到输入桌面") : DesktopControl(*job, tick));
           continue;
         }
         const bool write = job->op == "act" || job->op == "end_turn" || job->op == "skip_intro" || job->op == "events";
         if (civ2::desktopPaused && (write || job->op == "lease")) {
           reply_now("{\"ok\":false,\"dispatched\":false,\"error\":\"desktop_paused\","
                     "\"reason\":\"人工接管或返回核验中，请重新领取操作权并核对现场\"}");
+          continue;
+        }
+        if (job->op == "player_status" && (job->lease.empty() || !TheLease().Current(job->lease, tick))) {
+          reply_now(ErrJson("lease_unsynced", "无法核实游戏端操作权"));
           continue;
         }
         if (job->op == "turn_status" && (civ2::desktopPaused || !civ2::BackgroundDesktop() ||
@@ -781,13 +820,21 @@ void ServeLoop() {
             resp = WithId(job->id, ErrJson("timeout", "游戏线程没有在时限内完成命令"));
           }
         }
+        // Keep lease access on the pipe thread. A delayed sample must not
+        // outlive the original grant. Neither check renews or adopts it.
+        if (job->op == "player_status" &&
+            !TheLease().Current(job->lease, static_cast<std::int64_t>(GetTickCount64())))
+          resp = WithId(job->id, ErrJson("lease_unsynced", "游戏端操作权已失效"));
         resp.push_back('\n');
         DWORD wrote = 0;
         WriteFile(pipe, resp.data(), static_cast<DWORD>(resp.size()), &wrote, nullptr);
       }
     }
     DisconnectNamedPipe(pipe);
-    CloseHandle(pipe);
+    if (!scoped) {
+      CloseHandle(pipe);
+      pipe = INVALID_HANDLE_VALUE;
+    }
     GameLog("client disconnected");
   }
 }
@@ -795,6 +842,14 @@ void ServeLoop() {
 }  // namespace
 
 void StartServer() {
+  const auto desktop = civ2::DesktopName(GetThreadDesktop(GetCurrentThreadId()));
+  const bool scoped = !civ2::SlotId().empty();
+  if (!civ2::SlotValid() || desktop.empty() ||
+      ((scoped || desktop.rfind(civ2::kDesktopPrefix, 0) == 0) && !civ2::MatchesDesktop(civ2::Slot(), desktop)) ||
+      (scoped && (!civ2::detail::g_hash_ok || !civ2::MatchesSlotImage(GetCurrentProcess())))) {
+    GameLog("game slot, image or desktop mismatch; no pipe started");
+    return;
+  }
   if (!HookDispatch()) GameLog("continuing without dispatch hook");
   HANDLE thread = CreateThread(
       nullptr, 0, [](LPVOID) -> DWORD { ServeLoop(); return 0; }, nullptr, 0, nullptr);

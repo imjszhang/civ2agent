@@ -7,7 +7,8 @@ import shutil
 import tempfile
 
 from civ2lib.setup_flow import game_root
-from civ2lib.store import SessionError, now, sha256, write_json
+from civ2lib.config import GamePathError, private_path, slot
+from civ2lib.store import SessionError, check_match_dir, now, sha256, write_json
 
 DAT_FILES = ("CIV2.DAT", "HALLFAME.DAT")
 
@@ -28,6 +29,7 @@ def fingerprint(path):
 
 def backup(path, session):
     """Keep earlier generations intact, even if a new copy is interrupted."""
+    check_match_dir(path)
     root = game_root().resolve()
     folder = path / "backup"
     folder.mkdir(exist_ok=True)
@@ -38,6 +40,8 @@ def backup(path, session):
     source.mkdir()
     files = {}
     for src in [root / name for name in DAT_FILES] + root_saves(root):
+        if slot():
+            private_path(src, optional=True)
         if src.is_file():
             entry = fingerprint(src)
             shutil.copy2(src, source / src.name)
@@ -53,6 +57,7 @@ def backup(path, session):
 
 def verify_backup(path, session):
     """Validate every source and destination before changing even the first file."""
+    check_match_dir(path)
     root = game_root().resolve()
     folder = path / "backup"
     manifest = folder / "manifest.json"
@@ -65,6 +70,11 @@ def verify_backup(path, session):
               and record.get("root") == str(root) and record.get("instance_id") == run
               and re.fullmatch("[0-9a-f]{32}", run), "游戏目录或备份归属不符")
         source = folder / run
+        if slot():
+            private_path(source, directory=True)
+            private_path(manifest)
+            for item in [root / name for name in DAT_FILES] + root_saves(root):
+                private_path(item, optional=True)
         files = record.get("files")
         check(source.resolve() == folder.resolve() / run and isinstance(files, dict)
               and set(files) == {p.name for p in source.iterdir()}, "备份清单不完整")
@@ -72,7 +82,7 @@ def verify_backup(path, session):
             check(name in DAT_FILES or Path(name).suffix.upper() == ".SAV", "备份文件名不符")
             check(not (root / name).is_symlink() and fingerprint(source / name) == entry, "备份文件校验失败")
         return root, source, files
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, GamePathError) as exc:
         raise SessionError("game_fault", "无法验证备份，未恢复或解锁") from exc
 
 

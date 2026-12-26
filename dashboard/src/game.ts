@@ -1,5 +1,5 @@
 import { visibleBoard, visibleDialog } from "./visible.js";
-import { pipeRequest } from "./pipe.js";
+import { pipeRequest, type PipeTarget } from "./pipe.js";
 import type { CityBrief, CivBrief, DialogBrief, DiplomacyBrief, ForeignCityBrief, ForeignUnitBrief, GameView, TileBrief, UnitBrief } from "./types.js";
 
 /** The protocol this page speaks. The DLL's kProtocolVersion must match. */
@@ -76,14 +76,14 @@ function fromBody(body: Record<string, unknown>, tiles: TileBrief[], busy: boole
 }
 
 /**
- * One read-only look at the game, over the pipe, without starting Python.
+ * One read-only look at the game, over the pipe.
  * Refresh the map on changes to sight, turn or match, after writes,
  * or after five seconds. A failed read
  * keeps the previous picture and sets busy. settled is false when a requested
  * map did not arrive, so the caller retries.
  */
 export async function readGame(
-  pipe: string,
+  pipe: PipeTarget,
   previous: GameView | null,
   cursor: ReadCursor,
   afterWrite: boolean,

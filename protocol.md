@@ -59,7 +59,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 查看，不改变游戏：
 
 - `status` 报告 `protocol`、`player_view`、`background`、`desktop_paused`、`game_pid`、`exe_hash`、`uia_loaded`、`in_game`、`limits_ok`、`multi_type`、`dialog_open`、`city_window`、`tax_window` 和 `lease`。本机的 `lease` 为 `null` 或持有人与空闲秒数。
-- `state` 返回[局面](#局面)。`--only civ,cities,units` 等按逗号选取分组，另有 `reports`、`foreign_units`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice` 和 `dialog`。CLI 在验证完整响应后裁剪，保留 `player_view`、`game_pid`、`dialog_id`、`human_turn`、`turn`、`year` 等上下文。未请求的分组与空列表含义不同。主机 CLI 可用 `--out 文件` 另存。观察页直连管道时可在 `snapshot` 上带 `"tiles": false` 跳过地图，此时 `tiles=[]` 不能用来推断尚未探索世界。
+- `state` 返回[局面](#局面)。`--only civ,cities,units` 等按逗号选取分组，另有 `turn_controls`、`reports`、`foreign_units`、`foreign_cities`、`tiles`、`diplomacy`、`city_window`、`tax_window`、`notice` 和 `dialog`。CLI 在验证完整响应后裁剪，保留 `player_view`、`game_pid`、`dialog_id`、`human_turn`、`turn`、`year` 等上下文。未请求的分组与空列表含义不同。主机 CLI 可用 `--out 文件` 另存。观察页直连管道时可在 `snapshot` 上带 `"tiles": false` 跳过地图，此时 `tiles=[]` 不能用来推断尚未探索世界。
 - `dialog` 返回 `game_pid`、`dialog_id`、`in_game`、`city_window`、`tax_window` 和当前对话框 `dialog`，在对局内还返回 `turn`。主菜单和开局设置也是对话框。Windows 文件框阻塞游戏线程时无法读取回合。
 - `events`：取走并清空上次以来的事件，见「事件」。
 
@@ -68,7 +68,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `respond --option N` 或 `respond --text 文字`，可加 `--edit 文字`：回答当前对话框，相当于玩家点选一项。`--edit` 先在输入框里填字（城市名、领袖名），再选这一项；有几个输入框就按顺序给几次（自定地图尺寸的横、纵）。输入框有长度上限（城市名 15 字节、领袖名 23 字节，一个汉字算 2 字节），任何一个超长或含输入框不收的字符时返回 `illegal`，哪个框都不填。
 - `respond --file 路径`：回答 Windows 的文件对话框（`kind` 为 `file`），先在文件名框里填路径；只给 `--file` 时按保存或打开。见「Windows 对话框」。
 - `activate --unit N` 选中一个己方单位。睡眠或设防的单位会被叫醒，地图移到这一格。若弹出「选择现役部队」，己方行显示兵种和行序号，`id` 可用于核对对应单位。用当前 `dialog_id` 和行的 `index` 调用 `respond --option N`。不要把行号当成单位编号。同名或身份不明时先核对，不能区分就暂停或取消。没有移动力的单位返回 `illegal`。
-- `move`、`goto`、`order`、`found-city` 会先像玩家一样点选这个单位（`activate` 的效果）。单位和别的单位在同一格时，先用 `activate` 选中它。
+- `move`、`goto` 会先点选这个单位。同格有多个单位时须先显式 `activate`。`order` 和 `found-city` 只对已选中的单位生效，见[单位命令](#turn_controls)。
 - `move --unit N --x X --y Y`：朝相邻一格走一步，相当于按一次方向键。可能引发战斗或对话框。
   相邻格有可见的外军或外城时也用这一操作。先核实单位、目标和游戏当前允许的输入。单位在城内设防时可先用 `activate`，按新观察确认当前现役单位，再提交移动。
   `move` 和 `goto` 可同时返回 `ok=true`、`effect=partial`、`arrived=false` 和 `lost=true`，表示这次操作已经发生且己方失去该单位。不要重发。若单位仍在，核对实际的 `x`、`y`、`moves_left` 和 `arrived`，余量为零也要保留。仅有 `partial` 或名册变化不能证明伤亡。窗口中的“伤亡统计时间轴”选项只证明可选择，答复后须另查实际可见的内容，不能把选项回显当作战报。
@@ -118,6 +118,16 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 - `cities` 只列己城，给出 `index`、`id`、`name`、`x`、`y`、`size`、`building` 和 `building_name`。`size` 是城市规模，不能当人口数。`building` 指当前生产项，非负为单位类型，负数表示对应的建筑编号。旧字段 `food`、`shields`、`improvements` 固定为 `null`，不提供库存、建造进度或设施位图。
 - `city_window` 为 `null` 或含 `city`、`name`、`modal` 的对象。只确定窗口锁、还没确认己城可见时，前两项为 `null`。锁只能说明要等窗口处理。`tax_window` 为 `null` 或含 `max_rate`、`tax_rate`、`science_rate`、`lux_rate` 的窗口值。
 - `notice` 为 `null` 或含 `title` 和 `text` 的提示，不需应答。`dialog` 为当前等待应答的对话框或 `null`。
+
+### turn_controls
+
+网关 `server_info.turn_controls=1` 和客户端 2.23.0 预检中的同名标记代表支持这种读数。是否有实际证据以本次完整 `state` 或 `state --only units,turn_controls` 为准。旧快照可读，字段缺失时不能推定已启用。运行中的 DLL、Windows CLI、网关及归档客户端应成套更新。
+
+- `wait_at_turn_end` 为当前对局“提示回合结束”的布尔值。在受支持的单机局内，通过版本及内存可读检查后读取 [MGE 当前选项字的位 14](https://github.com/FoxAhead/Civ2-UI-Additions/blob/master/src/Civ2Types.pas#L935-L954)，不输出其他标志。可用同回合 [MGE 存档头偏移 0x0F 的 0x40 位](https://2005.apolytonarchive.net/forums/thread/10364/1.html) 独立比对。默认配置和旧存档不替代当前值。DLL 不改设置。未开启时拒绝单位动作和 `end-turn`，正在进行的 `goto` 不再补下一步。存盘、退出、处理已有窗口仍遵循原授权。
+- `commands` 是这个 `active_unit` 当前可见的单位命令菜单。仅在己方行动、确认已经选中且地图没有待处理窗口时读取。无当前选择、桌面暂停、菜单不可核实时为 `null`。玩家分组读取若未同时选择 `units`，也返回 `commands=null`，避免把旧引用用于本次选择。读取不打开窗口、不切换单位、不调用鼠标。未被选中单位的可执行性未知。此列表不含方向移动与全局结束回合。
+- 每项为 `{caption,shortcut,enabled,action}`。菜单中的助记符标记已去除。只有原生标题与快捷键都匹配时，`action` 才是 `found_city`（工具 `found-city`）或某个 `order` 参数。其余为 `null`，即使显示可用也不能代发。显示可用不担保操作最终生效。原生菜单编号不出进程。
+- 只对同一帧目标核对 `enabled=true` 和匹配的 `action`。为另一目标下令要先显式 `activate` 并重读，激活可能叫醒守军或打断工作。不得为了列举菜单逐一唤醒。派发前游戏线程再读菜单，选择、标题、快捷键、启用状态或唯一性不符时不投递。建城和加入城市、铺路和建筑铁路、灌溉和开辟农场、采矿和改变地形、设防和建立要塞、清除污染和空降都不互相替代。
+- 工具不会据此选择战略，也不替玩家程序判断是否已经审查了全体对象。暂停和重载核验保留本次证据，核验后新动作仍需读取当前状态。
 
 ### 可选报告
 
@@ -283,6 +293,23 @@ python civ2agent\cli\civ2ctl.py skip-intro
 
 管道只接受本机连接，但没有身份校验：本机任何进程都能连上来操作游戏。
 
+### 实例隔离
+
+默认模式沿用上面的单局管道。实验模式由控制进程的 `CIV2AGENT_SLOT_DIR` 选择，值为本地固定磁盘上的实例根目录绝对路径，末级是 12 位小写十六进制实例号。该变量不能从 `.env` 读取。显式值无效、目录冲突或归属不符时停止。每个进程只控制一个实例。
+
+1. 对每个实例各运行一次 `python cli\civ2slot.py --source D:\Civ2 --parent D:\Civ2Tests`。父目录须已存在，使用独立测试路径。选择短 ASCII 路径。复制时跳过存档和原有的 `CIV.INI`，在副本中绑定专用互斥名和 `home\<槽号>.ini` 绝对路径。启动器和 DLL 在校验缓冲区还原两项更改，比对完整原版摘要。清单不能授权新版本。保留 `slot.json`、`game\` 和 `home\games\` 的相对位置，不要复制已生成的实例号。
+2. 在各自的控制进程里设置变量，独立调用 `civ2session.py new` 或 `resume`。开局时短暂串行启动 Civ2UIA，运行阶段使用不同后台桌面。每个实例有自己的活动锁、操作权、备份和存档。操作或关闭时建议同时指定预期的局号、运行实例号和回合。切换局时先核对 `config` 和 `status`。
+3. 管道名在默认名称后加 `-<slot_id>`。实例管道的请求和响应均带 `slot_id`，包括观察和操作权请求。默认管道省略此字段。控制端在写入前核对管道服务端进程、可执行文件路径及活动局的进程创建时间。传输层核对并移除实例号，`hello` 和 `config` 保留它供主机确认。实例号与每次重载重新生成的 `instance_id` 含义不同。
+4. 使用观察页时各启一个网关，分别显式设置独立的 `DASHBOARD_PORT` 和 `DASHBOARD_TOKEN`，保留 4732。优先使用本机回环地址。网关通过 `dashboard/src/slot_pipe.py` 复用进程核验，登录和操作权 Cookie 按实例分开。实例模式关闭人工切桌面、调试录制和回放。
+
+本机管道只供可信控制端使用。实例号用于防止误发，不能替代访问控制。`config` 的 `civ_ini` 给出本槽配置位置。`tools` 和 `config` 都须核实 `profile=slot-ini-v1`。具体限制见[独立配置](docs/instance-pool.md#每个槽位的-civini)。验收脚本 `tests/dual_slot_check.py` 只接受两个未使用的副本，遇到不确定结果即停止并保留现场，核对活动锁和进程后再按对应实例收尾。
+
+### 受管多局
+
+[P3 实例池](docs/instance-pool.md)由 `cli/civ2pool.py` 单独启动。池网关只接受受管玩家开局或重载，保留原有的生命周期和动作回执核验。每个网关只负责一个固定实例，不接受调用方传入的实例路由。默认局号加入槽号和随机后缀。受管原件导出保留 PID 供历史核验，导入清除进程绑定。
+
+`GET /pool/status` 需要对应的管理 Bearer，返回 `ok`、`poolId`、`slotId`、`available`，不可用时还返回 `reason`。只有池号和槽号均相符、`profile=slot-ini-v1` 且 `available=true` 才能尝试授权。这个读操作不保留槽位。配置异常只影响对应槽位，返回 `profile_unavailable`。资源压力、监管失联或收尾期间会拒绝新开局，已有局仍可存退和撤权。实例网关的事件流首帧含 `slot_id`，只读历史接口 `/games` 和 `/record` 以 `X-Civ2-Slot` 标识来源。
+
 ## 游戏局
 
 `cli/civ2session.py` 管理 agent 自己玩的游戏：按用户的要求开一局，每局一个目录 `~/.civ2agent/games/<id>/`（不进 git），以后可以从这个目录接着玩。输出和退出码与 `civ2ctl.py` 相同。游戏里的每一步都通过 `civ2ctl.py` 的玩家操作完成：开局设置在游戏的开局对话框里选，存档走游戏菜单，所以画面上都看得到。
@@ -408,6 +435,10 @@ npm start
 继续当前段还要求请求摘要一致，原进程持有的原会话、租约与授权仍然有效，`live=true`，且游戏及存档状态符合预期。退出后仍要核实释放和撤权。重启后查询结果不授予控制权。不得使用 `status` 的未决字段消失或最后一条写入来推定本次操作成功。
 
 网关声明 `server_info.lease_timing=1`。受限玩家的 `read_game` 返回服务时钟下的 `grant_remaining_ms`。写租约有效且没有正在执行的写操作时，仅向当前持有人提供 `lease_remaining_ms`。两者是采样时的剩余毫秒数，读取不会刷新租期。调用方应扣除往返耗时和清理所需时间，持有权、授权、现场和任务预算仍须在执行前复核。该信息属于可信客户端，禁止透传给游戏模型。
+
+持权玩家在活动局中调用不带 `request_id` 的 `read_game` 时，网关通过内部只读管道命令 `player_status` 直接核对游戏线程。请求带 `expected_pid` 和原租约，槽位还需验证管道、镜像、进程创建时间和活动锁。DLL 在读取前后核对租约。网关再次检查授权、活动局、实例、进程、回合、写入状态与桌面隔离。全部通过才返回 `live_probe=true`、`fresh=true`、`busy=false` 和本局标识、进程、回合。读取不生成窗口标识、不推进回合、不改变登记和写入核验。需网关和 DLL 配套更新。
+
+`view_busy` 仅记录观战刷新是否忙，`probe_ms` 是直接核验耗时。写入进行中或暂时读不到时，`busy_reason` 区分 `writing`、`busy`、`timeout`、`not_connected`、`system_dialog` 和 `turn_changed`。玩家须重新读窗口和局面，不能用缓存补全失败的核验。身份、租约或桌面不符时停止。查回执、管理端、开局前和退出后的读法不变。专用槽位先核对桌面名称，再通过 [Windows 的 UOI_IO](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw) 确认该桌面未接收输入。无法确认时拒绝操作。
 
 全网关同一时刻只签发一段有效授权。`grant` 可带正整数回合上限。到达 `turn_limit` 后停止普通行动，到达 `action_turn_limit` 后禁止 `end-turn`，仍可在本回合行动。达到上限的普通动作返回 `turn_limit_reached`，收到停止请求后返回 `segment_stopped`。玩家用 `read_game` 查看预算、`stopping`、`rotating` 和 `expires_at`。授权到期、MCP 断线、释放租约、客户端任务结束都不能证明游戏已暂停。
 

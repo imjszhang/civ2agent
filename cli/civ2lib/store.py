@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from civ2lib.config import games_dir
+from civ2lib.config import GamePathError, check_location, games_dir, private_path, slot
 from civ2lib import record_check
 from civ2lib.pipe import fail
 
@@ -57,7 +57,40 @@ def sha256(path):
 
 # --- folders and the lock -------------------------------------------------
 
+def check_match_dir(path):
+    selected = slot()
+    if not selected:
+        check_location(path)
+        return
+    path = Path(path).absolute()
+    if path.parent != selected.games or path.name.endswith((" ", ".")) or ":" in path.name:
+        raise SessionError("wrong_game", "游戏局不在本实例目录中")
+    try:
+        private_path(path, directory=True)
+        for directory in ("saves", "backup", "executions", "pauses", "snapshots"):
+            private_path(path / directory, directory=True, optional=True)
+        for name in ("session.json", "session.json.tmp", "spec.json", "log.jsonl", "turns.jsonl"):
+            private_path(path / name, optional=True)
+    except (OSError, GamePathError) as exc:
+        raise SessionError("wrong_game", "实例游戏局目录包含无效路径") from exc
+
+
+def check_save_path(folder, file):
+    """Only the active match's own native files can enter a Windows file dialog."""
+    if not slot():
+        return
+    check_match_dir(folder)
+    if file.parent != folder / "saves" or file.suffix.lower() != ".sav" or ":" in file.name:
+        raise SessionError("wrong_game", "存档不在本实例的当前游戏局中")
+    try:
+        private_path(file.parent, directory=True)
+        private_path(file, optional=True)
+    except (OSError, GamePathError) as exc:
+        raise SessionError("wrong_game", "不能使用链接存档或其他实例的存档") from exc
+
+
 def session_dir(text):
+    check_match_dir(text)
     path = Path(text).resolve()
     if not (path / "session.json").is_file():
         raise SessionError("usage", f"{path} 不是游戏局目录（没有 session.json）")
@@ -66,6 +99,7 @@ def session_dir(text):
 
 def load(path, *, allow_review=False):
     """Only the game list accepts the separate, non-playable review format."""
+    check_match_dir(path)
     file = path / "session.json"
     if file.is_symlink() or path.is_symlink():
         raise ValueError("invalid session location")
@@ -74,6 +108,9 @@ def load(path, *, allow_review=False):
         raise ValueError("invalid session object")
     if session.get("id") != path.name:
         raise SessionError("wrong_game", "游戏局记录与局号不符")
+    selected = slot()
+    if "slot_id" in session and (not selected or session["slot_id"] != selected.id):
+        raise SessionError("wrong_game", "游戏局记录与实例不符")
     if any((path / name).exists() for name in ("agent", "brief.md", "runs", "runs.jsonl", "decisions")):
         raise ValueError("mixed execution history")
     if "review_only" in session or "review_format" in session:
@@ -92,6 +129,10 @@ def load(path, *, allow_review=False):
 
 def create(path, session):
     record_check.version(session)
+    check_match_dir(path)
+    selected = slot()
+    if selected:
+        session["slot_id"] = selected.id
     (path / record_check.EXECUTIONS).mkdir()
     write_json(path / record_check.EXECUTION_HEAD, dict(seq=0, hash=""))
     save(path, session)
@@ -114,22 +155,32 @@ def live_lock():
     """Only a missing lock means idle. A stale or unreadable lock needs recovery."""
     file = lock_path()
     try:
+        selected = slot()
+        if selected:
+            private_path(file)
         if file.is_symlink():
             raise ValueError("link")
-        lock = json.loads(file.read_text(encoding="utf-8"))
+        lock = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=record_check.archive_object)
         if not isinstance(lock, dict) or not isinstance(lock.get("dir"), str) or not lock["dir"]:
             raise ValueError("invalid lock")
         if not isinstance(lock.get("id"), str) or not lock["id"]:
             raise ValueError("invalid id")
+        if selected:
+            path = Path(lock["dir"])
+            if (not path.is_absolute() or path.name != lock["id"] or
+                    not re.fullmatch("[a-f0-9]{32}", str(lock.get("instance_id")))):
+                raise ValueError("invalid slot lock")
+            check_match_dir(path)
         return lock
     except FileNotFoundError:
         return None
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, GamePathError) as exc:
         raise SessionError("game_fault", "无法确认活动锁，保留现场供核对") from exc
 
 
 def take_lock(path, session):
     """Publish a complete lock exclusively. A new run, even of this game, gets its own ID."""
+    check_match_dir(path)
     path = path.resolve()
     if path.parent != games_dir().resolve() or path.name != session.get("id"):
         raise SessionError("wrong_game", "游戏局目录与局号不符")
@@ -164,6 +215,9 @@ def locked_session(active, path):
     if session.get("id") != active["id"] or not active.get("instance_id") \
             or session.get("instance_id") != active["instance_id"]:
         raise SessionError("wrong_game", "游戏局记录或运行实例与锁不符")
+    selected = slot()
+    if selected and session.get("slot_id") != selected.id:
+        raise SessionError("wrong_game", "活动游戏局缺少实例归属")
     return session
 
 
@@ -181,6 +235,11 @@ def require_active(expected_id=None, expected_instance=None):
 
 def new_id(slug):
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    # Independent machines/slots can start on the same second. Keep the
+    # traditional prefix for sorting and include ownership before any slug.
+    selected = slot()
+    if selected:
+        stamp += "-" + selected.id + "-" + uuid.uuid4().hex[:8]
     slug = re.sub(r"[^a-z0-9-]+", "-", (slug or "").lower()).strip("-")[:32]
     return f"{stamp}-{slug}" if slug else stamp
 

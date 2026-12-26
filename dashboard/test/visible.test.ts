@@ -88,3 +88,25 @@ test("public pack reprojects compressed snapshots, summaries, identity and frame
     }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test("unit menu evidence follows the visible selection without exposing an id", () => {
+  const command = {caption:"设防(F)",shortcut:"f",action:"fortify",enabled:false};
+  const other = {caption:"建立要塞(F)",shortcut:"f",action:null,enabled:true};
+  const controls = {wait_at_turn_end:true,commands:[command,other]};
+  const input = {...sample("hidden"),dialog:null,human_turn:true,turn_controls:controls};
+  const review = reviewBoard(input);
+  assert.equal(review.active_unit,1);
+  assert.deepEqual(review.turn_controls,controls);
+  const refs = new PlayerRefs();
+  refs.output("start_game",{ok:true,instance_id:"one"});
+  const state = refs.output("state",visibleBoard(input));
+  assert.notEqual(state.active_unit,input.active_unit);
+  assert.deepEqual(state.turn_controls,controls);
+  const {units: _units,...partial} = input;
+  assert.deepEqual(refs.output("state",visibleBoard(partial)).turn_controls,{...controls,commands:null});
+  for (const commands of [[command,command], [{...other,action:"fortify"}], [{...command,id:41}],
+    [{...command,enabled:1}], [{...command,caption:{secret:true}}], []])
+    assert.throws(()=>visibleBoard({...input,turn_controls:{...controls,commands}}),/单位菜单/);
+  assert.throws(()=>visibleBoard({...input,active_unit:-1}),/单位菜单/);
+  assert.throws(()=>visibleBoard({...input,dialog:{}}),/单位菜单/);
+});

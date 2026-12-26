@@ -96,6 +96,7 @@ test("player sessions are role-bound, cannot download saves, cannot inherit an a
     assert.equal((await player.call("game_status")).error, "illegal");
     assert.equal(info.lease_timing, 1);
     assert.equal(info.turn_progress, 1);
+    assert.equal(info.turn_controls, 1);
     assert.ok((info.tools as string[]).includes("confirm_turn"));
     assert.equal((await player.call("read_game")).lease_remaining_ms, undefined);
     const lease = (await player.call("claim", { client: "first" })).lease;

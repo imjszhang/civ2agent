@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { useLive } from "./live";
 import { useAtlas } from "./atlas";
-import { api, message } from "./api";
+import { api, message, spectator } from "./api";
 import { year, formatStatus } from "./model";
 import Icon from "./Icon.vue";
 const a = useAtlas(),
@@ -55,7 +55,7 @@ async function importPack() {
             accept=".zip,application/zip"
             @change="importPack"
           />
-          <button class="secondary" :disabled="busy" @click="upload?.click()">
+          <button v-if="!spectator" class="secondary" :disabled="busy" @click="upload?.click()">
             <Icon name="upload" />{{ busy ? "正在导入" : "导入复盘包" }}
           </button>
           <button v-if="live.present" class="primary" @click="a.watchLive()">
@@ -94,9 +94,9 @@ async function importPack() {
         </div>
         <div class="buttons">
           <button class="link" @click="a.open('record', g.id)">复盘</button>
-          <a class="link" :href="'/pack/' + encodeURIComponent(g.id) + '?mode=review'" download>分享包</a>
+          <a v-if="!spectator" class="link" :href="'/pack/' + encodeURIComponent(g.id) + '?mode=review'" download>分享包</a>
           <a
-            v-if="!g.review_only"
+            v-if="!spectator && !g.review_only"
             class="link"
             :href="'/pack/' + encodeURIComponent(g.id)"
             download

@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from civ2lib.board import complete_snapshot, continuation_state, without_lease
 from civ2lib import record_check, turn_records
-from civ2lib.config import active_session, games_dir
+from civ2lib.config import GamePathError, active_session, games_dir, slot, validate_environment
 from civ2lib.dialogs import game_pid, game_running, load_game, quit_game, to_main_menu
 from civ2lib.desktop import writer_guard
 from civ2lib.pipe import exit_code, fail, transact
@@ -42,7 +42,7 @@ from civ2lib.preservation import backup, reconcile, verify_backup
 from civ2lib.setup_flow import after_start, autosave_prefix, check_spec, drive_setup, ensure_menu
 from civ2lib.store import (
     SessionError, append_jsonl, live_lock, load, lock_path, new_id, now, read_jsonl,
-    locked_session, require_active, save, session_dir, create, take_lock, write_json,
+    check_match_dir, locked_session, require_active, save, session_dir, create, take_lock, write_json,
 )
 
 def cmd_new(args):
@@ -87,6 +87,10 @@ def begin_instance(path, session):
     """Reserve the game before copying anything. No game command until backup is verified."""
     run = take_lock(path, session)
     session.pop("game_pid", None)
+    session.pop("game_created", None)
+    selected = slot()
+    if selected:
+        session["slot_id"] = selected.id
     session.pop("backup_sha256", None)
     try:
         files = backup(path, session)
@@ -104,10 +108,30 @@ def bind_process(session, status, *, starting=False):
     pid = status.get("game_pid")
     if not status.get("ok") or type(pid) is not int or pid <= 0:
         raise SessionError("game_fault", "无法核实游戏进程")
-    if not starting and pid != session.get("game_pid"):
+    if (not starting or slot() or "game_created" in session) and pid != session.get("game_pid"):
         raise SessionError("wrong_game", "游戏进程已改变，停止操作")
     session["game_pid"] = pid
     os.environ["CIV2_EXPECTED_PID"] = str(pid)
+
+
+def open_menu(path, session):
+    def pin(process):
+        folder, stored = require_active(session["id"], session["instance_id"])
+        if folder != path.resolve() or stored != session or "game_pid" in stored or "game_created" in stored:
+            raise SessionError("wrong_game", "启动时实例活动局已改变")
+        session.update(game_pid=process.pid, game_created=process.created)
+        save(path, session)
+
+    ensure_menu(pin)
+
+
+def require_idle_slot(status):
+    selected = slot()
+    if selected and status.get("error") != "not_connected":
+        raise SessionError("wrong_game", "实例已有进程或无法确认管道空闲，拒绝接管", dispatched=False)
+    if selected:
+        from civ2lib.slot_process import require_profile
+        require_profile(selected)
 
 
 def setup(path):
@@ -141,6 +165,7 @@ def setup(path):
         bind_process(session, status)
         files = None
     else:
+        require_idle_slot(status)
         if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
             raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
         files = begin_instance(path, session)
@@ -149,7 +174,7 @@ def setup(path):
         save(path, session)
         try:
             if not own:
-                ensure_menu()
+                open_menu(path, session)
                 status = transact({"op": "hello"}, connect_s=10)
                 bind_process(session, status, starting=True)
                 save(path, session)
@@ -234,6 +259,7 @@ def cmd_resume(args):
         if session["status"] != "paused":
             raise SessionError("illegal", "活动局缺少对应的锁，不能回退到存档")
         expected_board = paused_board(path, session)
+        require_idle_slot(status)
         if not status.get("ok") and (status.get("error") != "not_connected" or game_running() is not False):
             raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
     files = None if active else begin_instance(path, session)
@@ -242,7 +268,7 @@ def cmd_resume(args):
         save(path, session)
         loaded = None
         if not attached:
-            ensure_menu()
+            open_menu(path, session)
             bind_process(session, transact({"op": "hello"}), starting=True)
             save(path, session)
             loaded = load_latest(path)
@@ -660,12 +686,18 @@ def execute(argv):
     args = folder = None
     try:
         args = build_parser().parse_args(argv)
+        validate_environment()
+        for name in ("dir", "expected_dir"):
+            if getattr(args, name, None) is not None:
+                check_match_dir(getattr(args, name))
         writing = args.cmd not in ("list", "status")
         with writer_guard(writing):
             folder = log_folder(args)
             response = args.run(args)
     except SessionError as exc:
         response = exc.response
+    except GamePathError as exc:
+        response = fail("usage", str(exc))
     except ValueError as exc:
         response = fail("record_error", f"对局记录不受支持或损坏：{exc}")
     except Exception as exc:  # report, never a bare traceback
@@ -681,7 +713,7 @@ def execute(argv):
                 row.update(request_id=os.environ["CIV2_REQUEST_ID"], session_id=folder.name,
                            instance_id=response.get("instance_id") or getattr(args, "expected_instance", None))
             append_jsonl(folder / "log.jsonl", without_lease(row))
-        except (OSError, ValueError, SessionError):
+        except (OSError, ValueError, SessionError, GamePathError):
             pass  # the log must not change the command's outcome
     return exit_code(response)
 

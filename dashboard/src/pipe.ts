@@ -1,7 +1,24 @@
 import net from "node:net";
+import { fileURLToPath } from "node:url";
+import { runCli } from "./cli.js";
+import { sessionEnv } from "./session.js";
+import { selectedSlot } from "./slot.js";
+import { SlotBridge } from "./slot-bridge.js";
 
 /** The pipe the injected DLL serves. One instance, so each call connects and leaves. */
 export const DEFAULT_PIPE = "\\\\.\\pipe\\civ2agent-v6-player1-reports2";
+export type PipeTarget = string | { id: string; gamesDir: string; python: string; script: string;
+  lanes?: { observe: SlotBridge; lease: SlotBridge; menu: SlotBridge; status: SlotBridge } };
+export const slotPipe = (slot: { id: string; gamesDir: string }, python: string) => ({
+  ...slot, python, script: fileURLToPath(new URL("./slot_pipe.py", import.meta.url)),
+});
+
+export function managedPipe(slot: { id: string; gamesDir: string }, python: string) {
+  const pipe = slotPipe(slot, python);
+  const lane = () => new SlotBridge(python, pipe.script, sessionEnv(slot.gamesDir));
+  const lanes = { observe: lane(), lease: lane(), menu: lane(), status: lane() };
+  return { ...pipe, lanes, close() { for (const bridge of Object.values(lanes)) bridge.close(); } };
+}
 
 export type PipeResponse = { ok: true; response: Record<string, unknown> };
 export type PipeFailure = {
@@ -14,7 +31,7 @@ export type PipeFailure = {
 export type PipeResult = PipeResponse | PipeFailure;
 
 export type PipeRequestOptions = {
-  path?: string;
+  path?: PipeTarget;
   /** How long to wait for the pipe to accept the connection. */
   connectMs?: number;
   /** How long to wait for one JSON line, including the connect. */
@@ -22,6 +39,35 @@ export type PipeRequestOptions = {
 };
 
 const RETRY_MS = 100;
+const wrongSlot: PipeFailure = { ok: false, error: "cli_fault", reason: "游戏管道实例不符" };
+
+// Only the CLI can check the Windows pipe handle against the actual image
+// and process lifetime. Never fall back to a socket selected by name alone.
+async function slotRequest(target: Exclude<PipeTarget, string>, payload: Record<string, unknown>,
+                           connectMs: number, timeoutMs: number): Promise<PipeResult> {
+  const slot = selectedSlot();
+  if (!slot || slot.id !== target.id || slot.gamesDir !== target.gamesDir) return wrongSlot;
+  const request = { connectMs, payload: { ...payload, slot_id: slot.id } };
+  // Player status may overlap a slow spectator refresh. Neither may cancel
+  // the other's interpreter or a lease synchronization.
+  const lane = payload.op === "player_status" ? "status" :
+    payload.op === "lease" ? "lease" : payload.op === "menu" ? "menu" : "observe";
+  const result = target.lanes
+    ? await target.lanes[lane].request(request, timeoutMs)
+    : await runCli(target.python, target.script, [], timeoutMs, sessionEnv(slot.gamesDir), JSON.stringify(request));
+  if (result.error === "busy") return { ok: false, error: "busy", reason: "实例正在读取" };
+  if (result.error === "timeout") return { ok: false, error: "timeout", reason: "管道没有在时限内回答" };
+  if (result.slot_id !== slot.id || !result.response || typeof result.response !== "object" ||
+      Array.isArray(result.response)) return wrongSlot;
+  const response = result.response as Record<string, unknown>;
+  if (response.error === "wrong_game") return wrongSlot;
+  if (response.error === "not_connected") return { ok: false, error: "not_connected", reason: "游戏管道未连接",
+    ...(result.absent === true && { absent: true }) };
+  if (response.error === "timeout") return { ok: false, error: "timeout", reason: "管道正被占用" };
+  if (response.error === "cli_fault" || response.error === "protocol_mismatch")
+    return { ok: false, error: "cli_fault", reason: "游戏响应无法核实" };
+  return { ok: true, response };
+}
 
 /**
  * One request, one connection. The DLL accepts a single client, so holding
@@ -34,8 +80,11 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
   const path = options.path ?? DEFAULT_PIPE;
   const connectMs = options.connectMs ?? 2000;
   const timeoutMs = options.timeoutMs ?? 8000;
-  const started = Date.now();
-  const canRetry = () => Date.now() - started + RETRY_MS < connectMs;
+  if ("slot_id" in payload) return Promise.resolve(wrongSlot);
+  if (typeof path !== "string") return slotRequest(path, payload, connectMs, timeoutMs);
+  if (selectedSlot() || path.startsWith(DEFAULT_PIPE + "-")) return Promise.resolve(wrongSlot);
+  const started = performance.now();
+  const canRetry = () => performance.now() - started + RETRY_MS < connectMs;
   return new Promise(resolve => {
     let settled = false;
     let opened = false;
@@ -72,6 +121,7 @@ export function pipeRequest(payload: Record<string, unknown>, options: PipeReque
           return;
         }
         const response = parsed as Record<string, unknown>;
+        if ("slot_id" in response) return finish(wrongSlot);
         delete response.id;
         finish({ ok: true, response });
       } catch {

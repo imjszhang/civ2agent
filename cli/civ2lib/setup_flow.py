@@ -5,7 +5,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from civ2lib.config import AGENT_ROOT, GamePathError, game_root as installed_game
+from civ2lib.config import AGENT_ROOT, GamePathError, game_root as installed_game, slot
+from civ2lib import slot_process
 from civ2lib.dialogs import choose, current_dialog, dialog_key, to_main_menu
 from civ2lib.pipe import transact, wait_ready
 from civ2lib.store import SessionError
@@ -21,13 +22,30 @@ def game_root():
         raise SessionError("usage", str(exc)) from exc
 
 
-def launch():
+def _pin_default(status, on_started):
+    """A pre-existing default menu can only be used on the configured install."""
+    if not on_started:
+        return
+    try:
+        process = slot_process.current(None)
+    except (GamePathError, OSError) as exc:
+        raise SessionError("wrong_game", "无法确认默认安装的唯一游戏进程") from exc
+    if (not process or status.get("game_pid") != process.pid or status.get("in_game") is not False
+            or status.get("process_independent") is not True):
+        raise SessionError("wrong_game", "默认安装与当前菜单进程不符")
+    on_started(process)
+
+
+def launch(on_started=None):
     """Start civ2.exe through the launcher (it returns once the DLL is in) and
     wait for the main menu. The DLL, not a file beside the games, is what
     refuses a second writer once the game is up."""
     if not LAUNCHER.is_file():
         raise SessionError("game_fault", f"没有 {LAUNCHER}；先编译 civ2agent")
     root = game_root()
+    selected = slot()
+    if selected and not on_started:
+        raise SessionError("wrong_game", "实例启动需要活动局")
     # A v4 launcher ignores this new flag. Remove its fallback as well so a
     # partially upgraded installation cannot launch a game on the input desktop.
     env = {k: v for k, v in os.environ.items() if k.upper() != "CIV2AGENT_GAME"}
@@ -43,29 +61,51 @@ def launch():
         raise SessionError("game_fault", "无法独立启动游戏，请检查终端的进程限制") from exc
     if proc.returncode != 0:
         raise SessionError("game_fault", "启动器失败：" + proc.stdout.decode("mbcs", errors="replace")[:200])
+    if selected:
+        # Pin the launcher's exact process lifetime *before* the first lease or input.
+        rows = re.findall(rb"(?m)^CIV2AGENT_STARTED ([a-f0-9]{12}) ([1-9]\d{0,9}) ([1-9]\d{0,19})\r?$",
+                          proc.stdout)
+        if len(rows) != 1 or rows[0][0].decode() != selected.id:
+            raise SessionError("wrong_game", "实例启动回执缺失或无效")
+        identity = slot_process.Process(int(rows[0][1]), rows[0][2].decode())
+        if slot_process.current(selected) != identity:
+            raise SessionError("wrong_game", "实例进程与启动回执不符")
+        on_started(identity)
     ready = wait_ready(False, 120)
     if not ready.get("ok"):
         raise SessionError(ready.get("error", "timeout"), ready.get("reason", "游戏没有就绪"), ready=ready)
     if ready.get("process_independent") is not True:
         raise SessionError("game_fault", "无法核实游戏进程独立，保留现场，禁止停用网关")
+    if not selected:
+        _pin_default(ready, on_started)
     skipped = transact({"op": "skip_intro", "timeout_ms": 60000}, connect_s=10)
     if not skipped.get("ok"):
         raise SessionError(skipped.get("error", "timeout"), "没有跳过开场动画", skip=skipped)
 
 
-def ensure_menu():
+def ensure_menu(on_started=None):
     """The game running and on its main menu: launched when it is not running.
     Refuses when a match is going on (someone else's game)."""
-    status = transact({"op": "hello"}, connect_s=2)
-    if status.get("error") == "not_connected":
-        launch()
+    reuse = False
+    if slot():
+        # Never attach a stale or manually started menu to a new instance.
+        launch(on_started)
         status = transact({"op": "hello"}, connect_s=10)
+    else:
+        status = transact({"op": "hello"}, connect_s=2)
+        if status.get("error") == "not_connected":
+            launch(on_started)
+            status = transact({"op": "hello"}, connect_s=10)
+        else:
+            reuse = True
     if not status.get("ok"):
         raise SessionError(status.get("error", "game_fault"), status.get("reason", "游戏状态不对"), status=status)
     if status.get("in_game"):
         raise SessionError("illegal", "游戏里正在进行另一局；先保存并离开那一局")
     if status.get("process_independent") is not True:
         raise SessionError("game_fault", "游戏进程可能随网关退出，拒绝进入新局")
+    if reuse:
+        _pin_default(status, on_started)
     if not to_main_menu(30):
         raise SessionError("timeout", "没有回到游戏主菜单", dialog=current_dialog())
 

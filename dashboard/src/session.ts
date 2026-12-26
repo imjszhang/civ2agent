@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { runCli, type CliResult } from "./cli.js";
+import { selectedSlot } from "./slot.js";
 
 export const CHECKPOINT_MS = 120_000;
 export const SESSION_MS = 600_000;
@@ -44,6 +45,11 @@ export function expectedArgs(args: Record<string, unknown>): string[] {
 export function sessionEnv(gamesDir: string, lease?: string | null, expected?: Record<string, unknown>,
                            source?: "page" | "mcp"): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CIV2AGENT_GAMES_DIR: gamesDir };
+  const slot = selectedSlot();
+  if (slot) {
+    if (gamesDir !== slot.gamesDir) throw Error("子命令的对局目录与实例不一致");
+    delete env.DASHBOARD_TOKEN;
+  }
   if (lease) env.CIV2AGENT_LEASE = lease;
   else delete env.CIV2AGENT_LEASE;
   // Only the CLI may bind a process ID from the validated active session.

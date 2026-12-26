@@ -75,6 +75,13 @@ def unit(uid, index=3, **extra):
 
 
 class ProcessSnapshot(unittest.TestCase):
+    def test_a_changed_turn_option_cannot_reuse_a_previous_save(self):
+        state = recording_board(1)
+        on = dict(state, turn_controls=dict(wait_at_turn_end=True, commands=None))
+        off = dict(state, turn_controls=dict(wait_at_turn_end=False, commands=None))
+        self.assertEqual(len({matchsaves.progress(s) for s in (state, on, off)}), 3)
+
+
     def test_process_context_cannot_replace_another_bound_process(self):
         with mock.patch.dict(os.environ, CIV2_EXPECTED_PID="4242"), mock.patch("builtins.open") as connect:
             reply = matchpipe.transact({"op": "act", "expected_pid": 42})
@@ -82,18 +89,24 @@ class ProcessSnapshot(unittest.TestCase):
             connect.assert_not_called()
 
     def test_only_confirmed_absence_counts_as_exit(self):
-        tasklist = '"tasklist.exe","840","Console","1","8,580 K"\r\n'
-        game = '"CIV2.EXE","4242","Console","1","13,204 K"\r\n'
-        launch = '"civ2agent-launch.exe","220","Console","1","4,100 K"\r\n'
-        for text, code, expected in [
-            (tasklist, 0, False), (tasklist + game, 0, True), (tasklist + game + game, 0, None),
-            (tasklist + launch, 0, None), (tasklist, 1, None), ("", 0, None), ("ERROR", 0, None),
-            (tasklist + '"civ2.exe","bad pid"', 0, None), (game, 0, None),
-        ]:
-            proc = mock.Mock(stdout=text, stderr="", returncode=code)
-            with self.subTest(text=text, code=code), mock.patch.object(matchdialogs.subprocess, "run", return_value=proc):
-                self.assertIs(matchdialogs.game_running(), expected)
-        with mock.patch.object(matchdialogs.subprocess, "run", side_effect=OSError()):
+        process = matchdialogs.slot_process
+        root = Path("default")
+        game = (root / "civ2.exe", process.Process(4242, "123"))
+        launch = (root / "Civ2UIALauncher.exe", process.Process(220, "122"))
+        other = (Path("unknown/game/civ2.exe"), process.Process(790, "124"))
+        with mock.patch.object(matchconfig, "game_root", return_value=root), \
+                mock.patch.object(process, "_check_launcher") as check, \
+                mock.patch.object(process, "_images") as images, mock.patch.object(process.time, "sleep"):
+            for rows, expected in (([], False), ([game], True), ([game, game], None),
+                                   ([launch], None), ([other], None), ([other, game], None)):
+                with self.subTest(rows=rows):
+                    images.return_value = rows
+                    self.assertIs(matchdialogs.game_running(), expected)
+            check.side_effect = process.Unverified("launch in flight")
+            images.return_value = []
+            self.assertIsNone(matchdialogs.game_running())
+            check.side_effect = None
+            images.side_effect = PermissionError()
             self.assertIsNone(matchdialogs.game_running())
 
 
@@ -611,7 +624,7 @@ class MatchIdentity(unittest.TestCase):
 
     def test_resume_does_not_report_ownership_if_the_lock_changes(self):
         self.prepare_paused()
-        def changed():
+        def changed(on_started):
             session.write_json(session.lock_path(), {"dir": self.tmp.name, "id": "other"})
             raise session.SessionError("game_fault", "启动失败")
 

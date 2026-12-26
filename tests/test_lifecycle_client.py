@@ -90,6 +90,10 @@ class TestLifecycleClient(unittest.TestCase):
         self.assertEqual(client._pause_digest(board),
                          "1c9dca4b72c78dc8463c0b80123c6b2c244a916e0fdcc8890ab56da3126c874c")
         self.assertEqual(board["units"][0]["home"], 0)
+        command = dict(shortcut="r", caption="铺设道路(R)", enabled=True, action="road")
+        controls = dict(wait_at_turn_end=True, commands=[command])
+        self.assertEqual(client._pause_digest(dict(board, human_turn=True, turn_controls=controls)),
+                         "7cf8d02574e6bc14ff75cfc8682109ff5d3c1b6afe19f5151a631b727564cbe9")
 
     def test_admin_role_is_required_before_any_mcp_call(self):
         with patch.object(client, "build_opener") as transport:
@@ -124,6 +128,8 @@ class TestLifecycleClient(unittest.TestCase):
         self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=len(names),
                                        active=False, held=False, busy=False))
         self.assertEqual(calls, ["server_info", "read_game", "game_status"])
+        with patch.dict(replies["server_info"], turn_controls=1):
+            self.assertEqual(probe()["turn_controls"], 1)
         calls.clear()
         with patch.object(client, "_admin", return_value=nullcontext(rpc)):
             for missing in ({}, dict(record_mode="private")):
@@ -141,6 +147,9 @@ class TestLifecycleClient(unittest.TestCase):
         self.assertTrue(probe()["active"])
         for field, update in [("server_info", dict(protocol=5)), ("server_info", dict(turn_records=1)),
                               ("server_info", dict(execution_records=None)),
+                              ("server_info", dict(turn_controls=True)),
+                              ("server_info", dict(turn_controls=2)),
+                              ("server_info", dict(turn_controls=None)),
                               ("server_info", dict(turn_progress=None)),
                               ("server_info", dict(turn_progress=True)),
                               ("server_info", dict(turn_progress=2)),

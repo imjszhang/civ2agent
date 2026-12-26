@@ -1,11 +1,12 @@
 import type { Gate } from "./gate.js";
-import { pipeRequest } from "./pipe.js";
+import { pipeRequest, type PipeTarget } from "./pipe.js";
 
 export type LeaseHolder = { lease: string; client: string };
 
 /** Releases go out before a new hold, and a busy pipe is tried again later. */
-export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Gate, stopped: () => boolean) {
+export function createLeaseSync(pipePath: PipeTarget, idleMs: number, gate: () => Gate, stopped: () => boolean) {
   let syncedLease: string | null = null;
+  let exitedLease: string | null = null;
   const unreleased = new Set<string>();
   let syncing: Promise<void> | null = null;
   let resync = false;
@@ -23,7 +24,7 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
     }
     const lease = gate().leaseId();
     const client = gate().holderName();
-    if (stopped() || gate().desktopPaused || !lease || !client || syncedLease === lease) return;
+    if (stopped() || gate().desktopPaused || !lease || !client || lease === exitedLease || syncedLease === lease) return;
     const result = await leaseRequest({ op: "lease", action: "hold", lease, client, idle_ms: idleMs });
     if (result.ok && result.response.ok === true && gate().leaseId() === lease) syncedLease = lease;
   }
@@ -44,7 +45,7 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
 
   return {
     pushLease(holder: LeaseHolder | null, released: string | null) {
-      if (released && released !== holder?.lease) {
+      if (released && released !== holder?.lease && released !== exitedLease) {
         unreleased.add(released);
         if (syncedLease === released) syncedLease = null;
       }
@@ -60,15 +61,22 @@ export function createLeaseSync(pipePath: string, idleMs: number, gate: () => Ga
       return !stopped() && !unreleased.size && syncedLease === expected && gate().leaseId() === expected;
     },
     clearSynced() { syncedLease = null; },
+    /** Only after a verified exit, restore and unlock. Never send an old
+     * process's release to the next game that occupies this slot. */
+    confirmedExit() {
+      exitedLease = gate().leaseId();
+      unreleased.clear();
+      syncedLease = null;
+    },
     /** Drop the lease this page still holds, then let the next sync release it. */
     queueRelease(lease: string) {
-      unreleased.add(lease);
+      if (lease !== exitedLease) unreleased.add(lease);
       syncedLease = null;
     },
     hasPending() { return unreleased.size > 0; },
     needsSync() {
       const lease = gate().leaseId();
-      return unreleased.size > 0 || Boolean(!gate().desktopPaused && lease && syncedLease !== lease);
+      return unreleased.size > 0 || Boolean(!gate().desktopPaused && lease && lease !== exitedLease && syncedLease !== lease);
     },
   };
 }

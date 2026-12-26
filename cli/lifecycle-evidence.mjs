@@ -196,7 +196,14 @@ function summary(name, value) {
     if (Array.isArray(value.window_actions))
       row.window_actions=value.window_actions.filter(a=>['respond','close-city','produce','rates'].includes(a));
   }
-  if (name === 'read_game') row.held = value.holder !== null || value.source !== null;
+  if (name === 'read_game') {
+    row.held = value.holder !== null || value.source !== null;
+    for (const key of ['fresh','live_probe','view_busy','desktop_paused'])
+      if (typeof value[key]==='boolean') row[key]=value[key];
+    if (Number.isSafeInteger(value.probe_ms) && value.probe_ms>=0) row.probe_ms=value.probe_ms;
+    if (['writing','busy','timeout','not_connected','system_dialog','turn_changed'].includes(value.busy_reason))
+      row.busy_reason=value.busy_reason;
+  }
   if (name === 'server_info' && value.access === 'player') row.access = 'player';
   if (name === 'close_game') row.files_verified = value.files?.verified === true;
   if (name === 'state') {

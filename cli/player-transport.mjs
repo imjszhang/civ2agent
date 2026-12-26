@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
+import { validTurnControls } from './turn-controls.mjs';
 import { validReports } from './reports.mjs';
 import { isSwitch } from './switch-receipts.mjs';
 import { windowBinding } from './lifecycle-evidence.mjs';
@@ -192,6 +193,7 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
         data.latest_save==='T'+String(parameters.turn).padStart(4,'0')+'.SAV' && !data.recovery_required &&
         !Object.hasOwn(data,'record_seq'), 'unverified_checkpoint');
       if (data.ok && name==='state') {
+        if ('turn_controls' in data) check(validTurnControls(data),'invalid_turn_controls');
         // Match the CLI field selector. An empty selection requests the full board.
         const fields=typeof parameters.only==='string'
           ? parameters.only.split(',').map(s=>s.trim()).filter(Boolean) : [];
@@ -205,7 +207,8 @@ export async function openPlayer({url,token,signal,onSession,onTool,switches,tim
       await onTool(name,'completed',data);
       if (name==='server_info') {
         check(data.ok && data.access==='player' && data.protocol===6 && data.player_view===1 &&
-          data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===2 && data.lease_timing===1 && data.turn_progress===1 && !('turn_records' in data) &&
+          data.execution_records===2 && data.lifecycle_receipts===1 && data.game_reports===2 && data.lease_timing===1 && data.turn_progress===1 &&
+          (!('turn_controls' in data) || data.turn_controls===1) && !('turn_records' in data) &&
           Array.isArray(data.tools) && data.tools.includes('settle_checkpoint') && data.tools.includes('confirm_turn') &&
           ['managed','generic'].includes(data.record_mode),'wrong_player_role');
         verified = true;

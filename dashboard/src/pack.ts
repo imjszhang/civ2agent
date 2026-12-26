@@ -187,17 +187,18 @@ function supported(session: Record<string,unknown>, files: Entry[]) {
 }
 
 export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number; sha256: string }> {
-  // The execution journal publishes a turn file and its head in separate
-  // atomic replacements. A crashed writer may still have a pending entry.
+  // A checkpoint publishes several files before switching session.json.
+  // Even a stable double read can see a crashed writer's partial result.
   async function checkPending() {
-    if (review) return;
-    const pending = path.join(path.dirname(dir), ".turn-" + path.basename(dir) + ".pending");
-    try { await lstat(pending); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+    for (const kind of review ? ["checkpoint"] : ["checkpoint", "turn"]) {
+      const pending = path.join(path.dirname(dir), "." + kind + "-" + path.basename(dir) + ".pending");
+      try { await lstat(pending); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      throw new Error(kind === "turn" ? "执行记录尚未完成，暂不导出" : "存档尚未提交，暂不导出");
     }
-    throw new Error("执行记录尚未完成，暂不导出");
   }
   await checkPending();
   const files = await filesOf(dir, review);

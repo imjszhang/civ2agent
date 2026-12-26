@@ -1,6 +1,6 @@
 import { createServer, type ServerResponse } from "node:http";
 import { rm } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -158,8 +158,20 @@ async function startOwned(options: DashboardOptions, slot: ReturnType<typeof sel
   // The trusted player performs a final independent status read after the
   // revocation reply. Allow it to finish even if the operator is draining.
   let allowShutdownAt = 0;
-  const poolBlock = pool && (() => pool.blocked() ??
-    (privateProfileReady(options.gamesDir, pool.slotId) ? null : "profile_unavailable"));
+  const poolBlock = pool && ((statusOnly = false) => {
+    const reason = pool.blocked();
+    if (reason) return reason;
+    if (!privateProfileReady(options.gamesDir, pool.slotId)) return "profile_unavailable";
+    // A running game routinely has a pending write. It is busy throughout.
+    if (statusOnly && marker(".active")) return "busy";
+    // A missing .active alone cannot attest to a clean exit after a crash.
+    // Apply the same check to status, the grant and the actual launch.
+    try {
+      if (readdirSync(options.gamesDir).some(name => /^\.(?:checkpoint|turn)-.*\.pending$/i.test(name)))
+        return "recovery_required";
+    } catch { return "recovery_required"; }
+    return null;
+  });
   const deps: McpDeps = {
     poolBlock,
     onRevoked: pool ? () => { allowShutdownAt = performance.now() + 60_000; } : undefined,
@@ -200,7 +212,7 @@ async function startOwned(options: DashboardOptions, slot: ReturnType<typeof sel
         res.writeHead(403).end(); return;
       }
       try {
-        const reason = poolBlock!() ?? (gate.view().recovery_required ? "recovery_required" :
+        const reason = poolBlock!(true) ?? (gate.view().recovery_required ? "recovery_required" :
           marker(".active") || marker(".lease") || !gate.idleForRestart(gate.epoch()) || !mcp.idleForRestart()
             ? "busy" : null);
         sendJson(res, 200, { ok: true, poolId: pool.poolId, slotId: pool.slotId, profile: SLOT_PROFILE,

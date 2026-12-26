@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from civ2lib.config import GamePathError, check_location, games_dir, private_path, slot
-from civ2lib import record_check
+from civ2lib import atomic, record_check
 from civ2lib.pipe import fail
 
 class SessionError(Exception):
@@ -23,9 +23,34 @@ def now():
 
 def write_json(path, value):
     """Whole-file writes only, so a reader never sees half a file."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic.replace(path, json_bytes(value))
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+
+
+def checkpoint_path(path):
+    return path.parent / (".checkpoint-" + path.name + ".pending")
+
+
+def has_checkpoint(path):
+    # Old, unbound .tmp files are evidence, never an implicit grant to adopt
+    # or overwrite a session. Do not treat an inaccessible link as absence.
+    for file in (path / "session.json.tmp", checkpoint_path(path)):
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            continue
+        if file.name == "session.json.tmp":
+            raise SessionError("game_fault", "存在未核实的旧会话临时文件，保留现场")
+        return True
+    return False
+
+
+def require_settled(path):
+    if has_checkpoint(path):
+        raise SessionError("game_fault", "存盘尚未提交，保留现场并停止派发", dispatched=False)
 
 
 def append_jsonl(path, value):
@@ -35,7 +60,7 @@ def append_jsonl(path, value):
 
 def read_jsonl(path):
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = atomic.read(path).decode().splitlines()
     except OSError:
         return []
     out = []
@@ -103,7 +128,7 @@ def load(path, *, allow_review=False):
     file = path / "session.json"
     if file.is_symlink() or path.is_symlink():
         raise ValueError("invalid session location")
-    session = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=record_check.archive_object)
+    session = json.loads(atomic.read(file), object_pairs_hook=record_check.archive_object)
     if not isinstance(session, dict):
         raise ValueError("invalid session object")
     if session.get("id") != path.name:
@@ -139,6 +164,7 @@ def create(path, session):
 
 
 def save(path, session):
+    require_settled(path)
     write_json(path / "session.json", session)
 
 
@@ -160,7 +186,7 @@ def live_lock():
             private_path(file)
         if file.is_symlink():
             raise ValueError("link")
-        lock = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=record_check.archive_object)
+        lock = json.loads(atomic.read(file), object_pairs_hook=record_check.archive_object)
         if not isinstance(lock, dict) or not isinstance(lock.get("dir"), str) or not lock["dir"]:
             raise ValueError("invalid lock")
         if not isinstance(lock.get("id"), str) or not lock["id"]:

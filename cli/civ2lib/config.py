@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 from civ2lib.slot_profile import PROFILE
+from civ2lib import atomic
 
 AGENT_ROOT = Path(__file__).resolve().parents[2]
 GAME_FILE = AGENT_ROOT / "game.json"
@@ -285,7 +286,7 @@ def games_dir():
 def active_session():
     """The active session's lock record ({"id", "dir", ...}), or None."""
     try:
-        record = json.loads((games_dir() / ".active").read_text(encoding="utf-8"))
+        record = json.loads(atomic.read(games_dir() / ".active"))
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) and record.get("dir") else None

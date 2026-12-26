@@ -9,6 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
+- Journal the native save and its execution head before publishing the checkpoint files. Retry Windows sharing conflicts within a bounded interval. A matching live session can finish a prepared publication without repeating native input. Incomplete checkpoints block export and slot reuse.
+
 - Add an opt-in pool of isolated Windows games, bounded admission and per-slot credentials, saves, settings and process checks. The existing single-game gateway remains available.
 - Give authorized player status checks a separate read path during slow operations. Validate ownership on both sides of the read. A status read cannot renew a lease or replay an action.
 - Add a read-only spectator overview with simultaneous maps and per-game navigation. Pair the gateway, DLL and command-line tools with client 2.23.0 for turn controls and pooled sessions.

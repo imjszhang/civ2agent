@@ -42,7 +42,8 @@ from civ2lib.preservation import backup, reconcile, verify_backup
 from civ2lib.setup_flow import after_start, autosave_prefix, check_spec, drive_setup, ensure_menu
 from civ2lib.store import (
     SessionError, append_jsonl, live_lock, load, lock_path, new_id, now, read_jsonl,
-    check_match_dir, locked_session, require_active, save, session_dir, create, take_lock, write_json,
+    check_match_dir, has_checkpoint, locked_session, require_active, require_settled, save, session_dir, create,
+    take_lock, write_json,
 )
 
 def cmd_new(args):
@@ -85,6 +86,7 @@ def report_active_on_error(path, session):
 
 def begin_instance(path, session):
     """Reserve the game before copying anything. No game command until backup is verified."""
+    require_settled(path)
     run = take_lock(path, session)
     session.pop("game_pid", None)
     session.pop("game_created", None)
@@ -200,18 +202,24 @@ def setup(path):
                   "setup": steps, "backup": files, "instance_id": session["instance_id"], "game_pid": session["game_pid"]}
         if waiting:
             result["dialog"] = waiting
-            state = transact({"op": "snapshot", "tiles": False})
-            bind_process(session, state)
-            check_same_game(session, state)
-            if type(state.get("turn")) is not int or not state.get("in_game"):
-                raise SessionError("game_fault", "开局后无法核实当前回合")
-            session.update(turn=state["turn"], year=state.get("year"))
-            save(path, session)
+            with turn_records.reserve(path.resolve(), session) as current:
+                require_settled(path)
+                if current != session:
+                    raise SessionError("wrong_game", "开局期间活动记录已改变")
+                state = transact({"op": "snapshot", "tiles": False})
+                bind_process(session, state)
+                check_same_game(session, state)
+                if type(state.get("turn")) is not int or not state.get("in_game"):
+                    raise SessionError("game_fault", "开局后无法核实当前回合")
+                session.update(turn=state["turn"], year=state.get("year"))
+                save(path, session)
             result["checkpoint"] = {"ok": False, "pending": True, "verified": False,
                                     "turn": state["turn"], "error": "modal_open"}
             result["next"] = "先核对并回答开局对话框，窗口关闭后将自动存盘"
         else:
-            result["checkpoint"] = checkpoint(path, session)
+            with turn_records.reserve(path.resolve(), session) as current:
+                result["checkpoint"] = checkpoint(path, current)
+                session.update(current)
         result.update(turn=session.get("turn"), year=session.get("year"), player_view=status.get("player_view"))
         return result
 
@@ -234,6 +242,7 @@ def load_latest(path):
 
 def cmd_resume(args):
     path = session_dir(args.dir)
+    require_settled(path)
     session = load(path)
     if session["status"] in ("setup", "starting", "failed"):
         raise SessionError("illegal", "这局还没开局成功；用 setup")
@@ -264,10 +273,10 @@ def cmd_resume(args):
             raise SessionError("not_connected", "无法确认进程已退出，不启动游戏", dispatched=False)
     files = None if active else begin_instance(path, session)
     with report_active_on_error(path, session):
-        session.update(status="active" if attached else "resuming", updated=now())
-        save(path, session)
         loaded = None
         if not attached:
+            session.update(status="resuming", updated=now())
+            save(path, session)
             open_menu(path, session)
             bind_process(session, transact({"op": "hello"}), starting=True)
             save(path, session)
@@ -311,14 +320,17 @@ def cmd_resume(args):
         result["record_seq"] = head["seq"]
         if expected_board is not None:
             result.update(pause_verified=True, latest_save=session["latest_save"])
-        receipt = auto_checkpoint(path, session, state)
-        if receipt:
-            # Until a blocked turn is saved, leave the durable turn pointing
-            # to the last verified save. The response reports the live turn.
-            result["checkpoint"] = receipt
-        else:
-            session.update(turn=turn, year=state.get("year"), updated=now())
-            save(path, session)
+        with turn_records.reserve(path, session) as current:
+            if current != session:
+                raise SessionError("wrong_game", "续玩期间活动记录已改变")
+            receipt = auto_checkpoint(path, current, state)
+            if receipt:
+                # Until a blocked turn is saved, leave the durable turn pointing
+                # to the last verified save. The response reports the live turn.
+                result["checkpoint"] = receipt
+            else:
+                current.update(turn=turn, year=state.get("year"), updated=now())
+                save(path, current)
         return result
 
 
@@ -336,6 +348,9 @@ def cmd_checkpoint(args):
     if session.get("game_pid"):
         os.environ["CIV2_EXPECTED_PID"] = str(session["game_pid"])
     with turn_records.reserve(path, session) as current:
+        if has_checkpoint(path) and (getattr(args, "settle_pending", None)
+                or not (args.expected_id and args.expected_instance and args.expected_turn is not None)):
+            raise SessionError("game_fault", "存盘提交须单独核实原局、实例和回合")
         if getattr(args, "settle_pending", None):
             # The gateway supplies the original arrival proof. Check it again under
             # the execution lock. Never let a late request reload or repair a save.
@@ -392,6 +407,8 @@ def close_locked(args, path, active, session, result):
     running = game_running()
     if running is None:
         raise SessionError("game_fault", "无法确认游戏进程，停止收尾")
+    if not running:
+        require_settled(path)
     if args.keep_running and not running:
         raise SessionError("illegal", "进程已退出，无法保留运行，请单独核对并恢复文件")
     if recover and running:
@@ -521,6 +538,7 @@ def cmd_close(args):
         if args.cmd == "recover-exited":
             path = (games_dir() / args.expected_id).resolve()
             if path.parent == games_dir().resolve() and path.name == args.expected_id and (path / "session.json").is_file():
+                require_settled(path)
                 session = load(path)
                 if args.expected_instance and session.get("restored_instance") == session.get("instance_id") == args.expected_instance:
                     latest = session.get("latest_save")
@@ -543,6 +561,9 @@ def cmd_close(args):
                   unlocked=False, latest_save=None)
     try:
         with turn_records.reserve(path, session, closing=True) as current:
+            if has_checkpoint(path) and (args.cmd != "close" or args.status != "paused"
+                    or not (args.expected_id and args.expected_instance and args.expected_turn is not None)):
+                raise SessionError("game_fault", "存盘提交待核实，不能恢复文件或解锁")
             return close_locked(args, path, active, current, result)
     except SessionError as exc:
         exc.response.update(result)

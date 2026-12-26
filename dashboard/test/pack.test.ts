@@ -34,6 +34,11 @@ test("a pack round-trips a game and leaves the user's backup out", async () => {
     await writeFile(pending, "interrupted");
     await assert.rejects(packGame(source), /执行记录/);
     await rm(pending);
+    const checkpoint = path.join(root, ".checkpoint-from.pending");
+    await writeFile(checkpoint, "interrupted");
+    await assert.rejects(packGame(source), /存档尚未提交/);
+    await assert.rejects(packGame(source, true), /存档尚未提交/);
+    await rm(checkpoint);
     await mkdir(path.join(games, "exists"));
     const clash = zipFiles([{name:"session.json",data:Buffer.from('{"id":"exists"}')}]);
     assert.equal((await unpackGame(games, clash, null)).ok, false);

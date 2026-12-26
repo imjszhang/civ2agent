@@ -1,20 +1,23 @@
 """Back up the install, put it back, and checkpoint through the game menu."""
+from copy import deepcopy
 import gzip
 import json
 import os
 import re
 import hashlib
 import struct
+import time
 import uuid
 
-from civ2lib import record_check, terminal, turn_records
+from civ2lib import atomic, checkpoint_commit, record_check, terminal, turn_records
 from civ2lib.board import complete_snapshot, continuation_state, without_lease
+from civ2lib.config import GamePathError
 from civ2lib.dialogs import current_dialog, game_pid, load_game, save_game
 from civ2lib.pipe import transact
 from civ2lib.registry import IDENTITY_KEYS, identity_of, same_identity
 from civ2lib.preservation import fingerprint, reconcile
 from civ2lib.store import (
-    SessionError, append_jsonl, check_save_path, now, read_jsonl, require_active, save, started, write_json,
+    SessionError, check_save_path, has_checkpoint, now, require_active, require_settled, save, started,
 )
 
 SNAPSHOT_EVERY = 10
@@ -71,22 +74,11 @@ def progress(state):
     return hashlib.sha256(json.dumps(board, sort_keys=True).encode()).hexdigest()
 
 
-def save_pause(path, session, state, head):
-    """Keep pause evidence separate from the immutable first board of the turn."""
-    path = path.resolve()
-    folder = path / "pauses"
-    folder.mkdir(exist_ok=True)
-    if folder.resolve() != folder:
-        raise SessionError("game_fault", "暂停目录不符")
-    target = folder / (uuid.uuid4().hex + ".json.gz")
-    data = gzip.compress(json.dumps(without_lease(state), ensure_ascii=False, separators=(",", ":")).encode(),
-                         compresslevel=3)
-    with target.open("xb") as stream:
-        stream.write(data)
-    if target.read_bytes() != data:
-        raise SessionError("game_fault", "暂停现场写入后核对失败")
+def pause_record(session, state, head):
+    """The first board of the turn is immutable. Pause evidence is separate."""
+    data = checkpoint_commit.compressed(state)
     return dict(save=session["latest_save"], turn=state["turn"], instance_id=session["instance_id"], **head,
-                snapshot=target.relative_to(path).as_posix(), sha256=hashlib.sha256(data).hexdigest())
+                snapshot="pauses/" + uuid.uuid4().hex + ".json.gz", sha256=hashlib.sha256(data).hexdigest())
 
 
 def paused_board(path, session):
@@ -139,8 +131,8 @@ def mge_layout(file):
     return {"map": header[13702:13708].hex(), "base_bytes": file.stat().st_size - 32 * units - 88 * cities}
 
 
-def write_save(target, turn, guard, reference=None):
-    """Only publish a complete file confirmed by the game and re-read from disk."""
+def stage_save(target, turn, guard, reference=None):
+    """Require the original game receipt before preparing a publication."""
     temp = target.parent / ("s" + uuid.uuid4().hex[:7] + ".SAV")
     guard()
     reply = save_game(temp)
@@ -156,8 +148,7 @@ def write_save(target, turn, guard, reference=None):
     guard()
     if target.exists():
         raise SessionError("game_fault", "存档同名冲突，停止覆盖")
-    temp.rename(target)
-    return validate_native(target, turn, info)
+    return temp.name, info
 
 
 # --- checkpoints ------------------------------------------------------------
@@ -241,21 +232,11 @@ def check_same_game(session, state):
 def save_snapshot(path, state):
     """Keep the first visible board of each turn. Older readers still get the
     original full JSON at T1 and every tenth turn. Never persist a lease."""
-    turn = state["turn"]
-    folder = path / "snapshots"
-    folder.mkdir(exist_ok=True)
-    plain = folder / f"T{turn:04d}.json"
-    compressed = plain.with_suffix(".json.gz")
-    if plain.exists() or compressed.exists():
+    (path / "snapshots").mkdir(exist_ok=True)
+    if any((path / file).exists() for file in checkpoint_commit.snapshot_files(state["turn"])):
         return
-    board = without_lease(state)
-    if turn == 1 or turn % SNAPSHOT_EVERY == 0:
-        write_json(plain, board)
-    else:
-        raw = json.dumps(board, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        tmp = compressed.with_suffix(".gz.tmp")
-        tmp.write_bytes(gzip.compress(raw, compresslevel=3))
-        tmp.replace(compressed)
+    name, blob = checkpoint_commit.snapshot(state, SNAPSHOT_EVERY)
+    atomic.replace(path / name, blob)
 
 
 def _check_turn(session, state, expected_turn=None):
@@ -281,9 +262,9 @@ def _check_ready(session, state):
         raise SessionError("protocol_mismatch", "游戏端未提供玩家行动阶段，请核对 DLL 版本")
 
 
-def _checkpoint_state(session, expected_turn):
+def _checkpoint_state(session, expected_turn, *, connect_s=10):
     # The caller's sample can omit tiles. Always request a complete map here.
-    state = transact({"op": "snapshot"}, connect_s=10)
+    state = transact({"op": "snapshot"}, connect_s=connect_s)
     _check_turn(session, state, expected_turn)
     _check_ready(session, state)
     if not complete_snapshot(state):
@@ -297,10 +278,23 @@ def _check_history(path, session, turn):
     recorded = tag + ".SAV" in session.get("save_receipts", {})
     snapshots = path / "snapshots"
     present = [snapshots / (tag + ext) for ext in (".json", ".json.gz") if (snapshots / (tag + ext)).exists()]
-    rows = sum(row.get("turn") == turn for row in read_jsonl(path / "turns.jsonl"))
-    if len(present) != int(recorded) or rows != int(recorded) or any(
+    try:
+        data = atomic.read(path / "turns.jsonl")
+    except FileNotFoundError:
+        data = b""
+    try:
+        rows = [json.loads(line, object_pairs_hook=record_check.archive_object)["turn"] for line in data.splitlines()]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SessionError("game_fault", "回合索引损坏，保留现场") from exc
+    names = [name for name in session["saves"] if name.startswith("T")]
+    if ((data and not data.endswith(b"\n")) or not all(type(t) is int for t in rows)
+            or rows != sorted(set(rows)) or names != [f"T{t:04d}.SAV" for t in rows]
+            or any(not session["save_receipts"].get(name) for name in names)):
+        raise SessionError("game_fault", "回合索引与存档顺序不一致，保留现场")
+    if len(present) != int(recorded) or rows.count(turn) != int(recorded) or any(
             p.is_symlink() or not p.is_file() for p in present):
         raise SessionError("game_fault", "回合快照、索引与存档回执不一致，保留现场")
+    return data
 
 
 def pending_read(session, turn, error):
@@ -323,10 +317,12 @@ def auto_checkpoint(path, session, state):
     """
     turn = state.get("turn")
     attempted = False
+    io_error = None
     try:
         if session.get("status") != "active":
             raise SessionError("wrong_game", "仅在已核实的活动对局自动存盘")
         _check_turn(session, state)
+        require_settled(path)
         if session.get("saved_turn") == turn:
             name = f"T{turn:04d}.SAV"
             if not session.get("save_receipts", {}).get(name) or not (path / "saves" / name).is_file():
@@ -357,11 +353,15 @@ def auto_checkpoint(path, session, state):
         error = exc.response["error"]
         if exc.response.get("stage") == "pre_save" and exc.response.get("save_dispatched") is False:
             return pending_read(session, turn, error)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, GamePathError) as exc:
         error = "game_fault"
+        if isinstance(exc, OSError):
+            io_error = dict(errno=exc.errno, winerror=getattr(exc, "winerror", None))
     result = dict(ok=False, verified=False, pending=True, turn=turn, error=error)
     if attempted:
         result.update(stage="save_attempt", save_dispatched=None)
+    if io_error:
+        result["io_error"] = io_error
     return result
 
 
@@ -384,32 +384,77 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
     turns.jsonl, a visible snapshot every turn. The first time, the save is also
     loaded back: the game then writes its own autosaves into saves/ too.
     Refused when the game holds another match or an earlier turn."""
+    since = time.monotonic()
     if path is None:
         path, session = require_active()
     if session.get("status") == "ended":
         raise ended_error(session)
     if session.get("status") != "active":
         raise SessionError("wrong_game", "对局进度待核实，不能存盘")
+    path = path.resolve()
+    pending_commit = has_checkpoint(path)
+    if pending_commit and expected_turn is None:
+        raise SessionError("game_fault", "存盘待核实，须指定原局、实例和回合")
     try:
         state = _read_checkpoint(path, session, expected_turn)
     except SessionError as exc:
-        # Only the read phase can attest that no save was sent. A timeout
-        # from save_game, including start.SAV redirection, stays uncertain.
-        exc.response.update(stage="pre_save", save_dispatched=False)
+        # An older writer may have dispatched already, even if this read fails.
+        if not pending_commit:
+            exc.response.update(stage="pre_save", save_dispatched=False)
         raise
     turn = state["turn"]
     pid = session.get("game_pid")
 
     def guard():
-        require_active(session["id"], session["instance_id"])
+        active, current = require_active(session["id"], session["instance_id"])
+        if active != path or current != session:
+            raise SessionError("wrong_game", "存盘期间活动记录变化，停止提交")
 
     guard()
-    _check_history(path, session, turn)
+    if pending_commit and (path.parent / (".turn-" + path.name + ".pending")).exists():
+        raise SessionError("record_error", "执行记录与存盘均待核实，停止提交")
     head, changed, pending = turn_records.position(path, session, turn)
     if pending:
         raise SessionError("record_error", "操作结果未核实，保留现场", pending_records=len(pending))
+    if pending_commit:
+        data = checkpoint_commit.prepared(path)
+        if data["pause"] and not pause:
+            raise SessionError("game_fault", "上次暂停尚未完成，须核对原收尾请求")
+        checkpoint_commit.publish(path, data, head, state, recovering=True)
+        session.update(data["session"])
+        if data["pause"] or not pause:
+            return data["result"]
+        # A confirmed turn save may be used by a separately authorized close.
+        # Recompute the position so it cannot trigger a duplicate pause SAV.
+        head, changed, pending = turn_records.position(path, session, turn)
+        if pending or changed or session.get("saved_progress") != progress(state):
+            raise SessionError("record_error", "核实已有存档后现场已变化，停止收尾")
+    prior = _check_history(path, session, turn)
     result = {"ok": True, "turn": turn, "year": state.get("year"),
               "id": session["id"], "instance_id": session["instance_id"], "game_pid": pid}
+    candidate = deepcopy(session)
+    target = path / "saves" / f"T{turn:04d}.SAV"
+    result["saved"] = None
+    receipts = candidate.setdefault("save_receipts", {})
+    new_turn = target.name not in receipts
+    if not target.exists() and (not new_turn or target.name in candidate.get("saves", [])):
+        raise SessionError("game_fault", "已记录的回合文件缺失，未覆盖")
+    if target.exists():
+        if not receipts.get(target.name):
+            raise SessionError("game_fault", "已有未确认的回合文件，保留现场供核对")
+        validate_native(target, turn, receipts[target.name])
+        if turn == session.get("turn") and session.get("latest_save"):
+            target = latest_file(path, session)
+        if pause and (changed or session.get("saved_progress") != progress(state)):
+            target = path / "saves" / f"P{turn:04d}.SAV"
+            if target.exists() or target.name in receipts:
+                target = target.with_name(f"P{turn:04d}-{uuid.uuid4().hex[:8]}.SAV")
+                if target.exists() or target.name in receipts:
+                    raise SessionError("game_fault", "暂停档同名冲突，未覆盖")
+        if not pause:
+            return dict(result, latest_save=target.name, verified=True)
+
+    intent = checkpoint_commit.begin(path, session, turn, head, pause, prior)
     if not session.get("redirected"):
         start = path / "saves" / "start.SAV"
         saved = save_game(start, overwrite=True)
@@ -421,52 +466,44 @@ def checkpoint(path=None, session=None, *, pause=False, expected_turn=None):
         if not loaded.get("ok") or loaded.get("file") != str(start):
             raise SessionError(loaded.get("error", "game_fault"), "读回开局存档失败：" + loaded.get("reason", ""),
                                load=loaded)
-        # Civ2 may reassign unit/city IDs during load. The player acts on
-        # the reloaded board, so its IDs must be the ones in the first file.
+        # Civ2 may reassign unit/city IDs during load.
         guard()
         state = _checkpoint_state(session, turn)
         result["year"] = state.get("year")
-        # This file has been loaded by Civ2. Use this match's layout, not a guessed global size.
-        session["save_layout"] = mge_layout(start)
-        session["redirected"] = True
-        session["root_files"] = reconcile(path, session, restore_dat=False, guard=guard)
-        result["redirected"] = True
-        result["root_files"] = session["root_files"]
-    target = path / "saves" / f"T{turn:04d}.SAV"
-    result["saved"] = None
-    receipts = session.setdefault("save_receipts", {})
-    stamp = progress(state)
-    if not target.exists() and (target.name in receipts or target.name in session.get("saves", [])):
-        raise SessionError("game_fault", "已记录的回合文件缺失，未覆盖")
-    if target.exists():
-        if not receipts.get(target.name):
-            raise SessionError("game_fault", "已有未确认的回合文件，保留现场供核对")
-        receipts[target.name] = validate_native(target, turn, receipts.get(target.name))
-        if turn == session.get("turn") and session.get("latest_save"):
-            target = latest_file(path, session)
-        if pause and (changed or session.get("saved_progress") != stamp):
-            target = path / "saves" / f"P{turn:04d}.SAV"
-            if target.exists() or target.name in receipts:
-                target = target.with_name(f"P{turn:04d}-{uuid.uuid4().hex[:8]}.SAV")
-                if target.exists() or target.name in receipts:
-                    raise SessionError("game_fault", "暂停档同名冲突，未覆盖")
-    if not target.exists():
-        receipts[target.name] = write_save(target, turn, guard, session.get("save_layout"))
-        session.setdefault("saves", []).append(target.name)
-        session["saved_progress"] = stamp
-        session.update(saved_seq=head["seq"], saved_hash=head["hash"])
+        candidate["save_layout"] = mge_layout(start)
+        candidate["redirected"] = True
+        candidate["root_files"] = reconcile(path, candidate, restore_dat=False, guard=guard)
+        result.update(redirected=True, root_files=candidate["root_files"])
+    staged = None
+    if new_turn or target.name not in receipts:
+        staged, receipts[target.name] = stage_save(target, turn, guard, candidate.get("save_layout"))
+        candidate.setdefault("saves", []).append(target.name)
+        candidate.update(saved_progress=progress(state), saved_seq=head["seq"], saved_hash=head["hash"])
         result["saved"] = target.name
     guard()
-    turns = path / "turns.jsonl"
-    if not any(t.get("turn") == turn for t in read_jsonl(turns)[-3:]):
-        append_jsonl(turns, turn_line(state))
-    save_snapshot(path, state)
-    session.update(turn=turn, year=state.get("year"), saved_turn=turn, saved_year=state.get("year"),
-                   latest_save=target.name, updated=now())
+    candidate.update(turn=turn, year=state.get("year"), saved_turn=turn, saved_year=state.get("year"),
+                     latest_save=target.name, updated=now())
     if pause:
-        session["pause"] = save_pause(path, session, state, head)
-        session["lifecycle"] = 1
+        candidate["pause"] = pause_record(candidate, state, head)
         result.update(record_seq=head["seq"], pause_verified=True)
     result.update(latest_save=target.name, verified=True)
-    save(path, session)
+    row = turn_line(state) if new_turn else None
+    data = checkpoint_commit.prepare(path, intent, candidate, state, staged, row, result)
+    try:
+        checkpoint_commit.publish(path, data, head, state)
+    except OSError as exc:
+        # One bounded second chance while the original writer still owns the
+        # turn. Leave ample room inside the gateway's 120s checkpoint budget.
+        # Never recurse into checkpoint or issue another save, load or action.
+        if not atomic.sharing_error(exc) or time.monotonic() - since >= 90:
+            raise
+        if (checkpoint_commit.prepared(path) != data or
+                (path.parent / (".turn-" + path.name + ".pending")).exists()):
+            raise
+        live = _checkpoint_state(session, turn, connect_s=1)
+        current, _, pending = turn_records.position(path, session, turn)
+        if current != head or pending:
+            raise
+        checkpoint_commit.publish(path, data, current, live, recovering=True)
+    session.update(candidate)
     return result

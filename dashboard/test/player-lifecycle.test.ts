@@ -601,6 +601,50 @@ for (const record_mode of ["managed", "generic"] as const) {
     assert.equal(a.gate.writeStatus("close").requested_write?.action_applied, true);
     assert.deepEqual((await a.observe(12, clear)).window_actions, []);
   });
+
+  test(record_mode + " a village opens a new city before the first board containing it", async t => {
+    const a = await managed(t, answered(4), {record_mode});
+    const old = [{id:21,index:0,name:"北京"}, {id:23,index:7,name:"上海"}];
+    const state = await a.p.call("state", {}, raw({...board, turn:4, cities:old}));
+    const unit = (state.units as CliResult[])[0].index;
+    await a.act("move",4,{unit,x:4,y:4},{ok:true,effect:"applied",action_applied:true,
+      turn_after:4,requires_response:true,dialog_id:"42-10"});
+    const village = { ...menu(10).dialog,title:"村落",text:"您发现了一个 进步的部落." };
+    assert.deepEqual((await a.observe(10,{dialog:village,city_window:null})).window_actions,["respond"]);
+    const city = {dialog:null,city_window:{name:"广州",city:8,modal:false}};
+    await a.page(10,{ok:true,effect:"applied",action_applied:true,turn_after:4,requires_response:false,
+      dialog_id:"42-11",...city});
+    const unbound = await a.observe(11,city);
+    assert.equal((unbound.city_window as CliResult).city,null);
+    assert.deepEqual(unbound.window_actions,[]);
+    assert.equal(a.control("status").verification_required,null);
+
+    const fresh = await a.p.call("state",{only:"cities,city_window,dialog,tax_window"},
+      raw({...menu(11,city), player_view:1,human_turn:true,cities:[...old,{id:25,index:8,name:"广州"}]}));
+    const cities = fresh.cities as CliResult[];
+    assert.deepEqual(cities.slice(0,2),state.cities);
+    const ref = cities[2].index;
+    assert.notEqual(ref,8);
+    assert.equal(cities[2].id,ref);
+    assert.equal((fresh.city_window as CliResult).city,ref);
+    const parameters = {dialog_id:"42-11"};
+    if (record_mode === "managed")
+      assert.equal((await a.register(11,"no-dialog",{action:"close-city",parameters})).ok,false);
+    const observed = await a.observe(11,city);
+    assert.equal((observed.city_window as CliResult).city,ref);
+    assert.deepEqual(observed.window_actions,["close-city","produce"]);
+    await a.act("close-city",4,parameters,{...answered(4),...clear},"close");
+    assert.deepEqual((await a.observe(12,clear)).window_actions,[]);
+
+    // The status after release cannot diagnose the earlier empty action list.
+    await a.p.call("release",{lease:a.lease},async () => a.gate.release(a.lease,"mcp"));
+    assert.equal(a.control("status").verification_required,"recover_game");
+    await a.claim(a.p);
+    await a.p.call("state",{only:"cities,city_window,dialog,tax_window"},
+      raw({...menu(13,city), player_view:1,human_turn:true,cities:[...old,{id:25,index:8,name:"广州"}]}));
+    assert.deepEqual((await a.observe(13,city)).window_actions,[]);
+    assert.equal(a.control("status").verification_required,"recover_game");
+  });
 }
 
 test("nonmodal city permissions require a bound reference, valid control and fresh matching slot", async t => {

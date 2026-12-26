@@ -1,31 +1,14 @@
 """Append public executions in order, independent of Gate receipt updates."""
 import json
 import os
-import tempfile
 import uuid
 from contextlib import contextmanager, nullcontext
 
-from civ2lib import modal, receipts, record_check, terminal
+from civ2lib import atomic, modal, receipts, record_check, terminal
+from civ2lib.atomic import replace as _replace
 from civ2lib.board import without_lease
 from civ2lib.pipe import fail
-from civ2lib.store import SessionError, now, require_active
-
-
-def _replace(path, data, staging):
-    with tempfile.NamedTemporaryFile(dir=staging, delete=False) as tmp:
-        try:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        except OSError:
-            tmp.close()
-            os.unlink(tmp.name)
-            raise
-    try:
-        os.replace(tmp.name, path)
-    finally:
-        if os.path.exists(tmp.name):
-            os.unlink(tmp.name)
+from civ2lib.store import SessionError, now, require_active, require_settled
 
 
 def _encode(row):
@@ -56,6 +39,7 @@ def reserve(path, session, *, closing=False):
 @contextmanager
 def locked(path, session, *, closing=False):
     with reserve(path, session, closing=closing) as current:
+        require_settled(path)
         yield Records(path, current)
 
 
@@ -71,12 +55,13 @@ class Records:
         for f in self.folder.iterdir():
             if f.is_symlink() or not f.is_file():
                 raise ValueError("invalid execution path")
-            self.files[self.prefix + f.name] = f.read_bytes()
+            self.files[self.prefix + f.name] = atomic.read(f)
         # A process can die between the two atomic replaces. Finish only a
         # verified extension of this game's exact prefix, never resend an action.
         self.pending = path.parent / (".turn-" + path.name + ".pending")
         if self.pending.exists():
-            self._install(json.loads(self.pending.read_bytes()))
+            require_settled(path)
+            self._install(json.loads(atomic.read(self.pending)))
         self.rows = self._validate(self.files)
 
     def _validate(self, files):
@@ -104,7 +89,7 @@ class Records:
         for name in (key, head):
             if updated[name] != self.files.get(name):
                 _replace(self.path / name, updated[name], self.path.parent)
-        self.pending.unlink()
+        atomic.retry(self.pending.unlink)
         self.files, self.rows = updated, rows
 
     def add(self, kind, source, turn, rid, **payload):
@@ -349,7 +334,8 @@ def act(name, req, dispatch, transact, *, refused=None):
             # can only be settled separately, after a new, authorized read.
             cp = None if bad else saves.auto_checkpoint(path, session, before)
             if cp and not cp.get("verified") and not (
-                    cp.get("error") == "modal_open" and name in ("respond", "close-city", "rates", "produce")):
+                    cp.get("error") == "modal_open" and cp.get("stage") != "save_attempt"
+                    and name in ("respond", "close-city", "rates", "produce")):
                 return receipts.blocked(name, fail(cp["error"], "回合存盘待核实，未派发", checkpoint=cp), before)
             if cp and cp.get("redirected"):
                 return receipts.blocked(name, fail("wrong_game", "首盘已重载，请刷新实体后重新决策", checkpoint=cp), before)

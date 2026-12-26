@@ -12,7 +12,7 @@ from civ2lib.dialogs import (
     choose, load_game, quit_game, save_game,
 )
 from civ2lib.pipe import EXIT_OK, EXIT_REFUSED, PIPE, PROTOCOL, exit_code, fail, log_session, transact, wait_ready
-from civ2lib.store import SessionError, live_lock, require_active, started
+from civ2lib.store import SessionError, live_lock, require_active, require_settled, started
 from civ2lib import receipts, turn_records
 
 class UsageError(Exception):
@@ -143,11 +143,17 @@ def respond_guard(connect_s, request):
 def local_save(args, connect_s):
     path = Path(args.file)
     if live_lock():
-        folder, _ = require_active()
+        folder, session = require_active()
         saves = (folder / "saves").resolve()
         path = path if path.is_absolute() else saves / path
-        if path.resolve().parent != saves:
+        resolved = path.resolve()
+        if resolved.parent != saves:
             return {"op": "save_game"}, fail("session_policy", f"游戏局进行中，只能存到 {saves}")
+        with turn_records.reserve(folder, session) as current:
+            require_settled(folder)
+            if any(resolved == saves / file for file in current.get("save_receipts", {})):
+                return {"op": "save_game"}, fail("session_policy", "不能覆盖已核实的存档")
+            return {"op": "save_game", "file": str(path)}, save_game(path, args.overwrite, connect_s)
     return {"op": "save_game", "file": str(path)}, save_game(path, args.overwrite, connect_s)
 
 

@@ -218,9 +218,22 @@ test("private mock gateway only advertises the exact authenticated idle slot", a
     assert.deepEqual(await status(), {ok:true, slotId:id, poolId, profile:"slot-ini-v1", available:true});
     await writeFile(profile, "changed by the game");
     assert.equal((await status()).available, true);
+    for (const name of [".checkpoint-prior.pending", ".turn-prior.pending"]) {
+      const stale = path.join(gamesDir, name);
+      await writeFile(stale, "incomplete");
+      const blocked = await status();
+      assert.equal(blocked.available, false);
+      assert.equal(blocked.reason, "recovery_required");
+      await rm(stale);
+      assert.equal((await status()).available, true);
+    }
     const lock = path.join(gamesDir, ".active");
     await writeFile(lock, "unknown");
     assert.equal((await status()).available, false);
+    const duringSave = path.join(gamesDir, ".checkpoint-active.pending");
+    await writeFile(duringSave, "writing");
+    assert.equal((await status()).reason, "busy");
+    await rm(duringSave);
     assert.equal(await dash.requestShutdown(), false);
     await rm(lock);
     admission.drain();

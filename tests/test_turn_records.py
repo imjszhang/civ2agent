@@ -109,6 +109,43 @@ class TurnRecords(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     local._verify_turn(log.rows, dict(step, **changes), 5, "managed", log.session)
 
+    def test_same_text_successor_keeps_original_end_turn_pending_until_native_arrival(self):
+        proof, status = self.tracked_debt()
+        second = self.new_prompt(2)
+        second["dialog"]["title"] = self.board["dialog"]["title"]
+        for n, after in enumerate((second, self.new_prompt(3)), 1):
+            rid = f"answer-{n}"
+            proof.update(target=modal.prompt(self.board, 4242), reply=rid)
+            choice = {"option": 0} if n == 1 else {"text": "确定"}
+            req = dialogs.target(dialogs.displayed(self.board), **choice)
+            req.update(expected_pid=4242, expected_turn=1)
+            raw = dict(ok=True, index=0, text="确定", via="game")
+            with patch.dict(os.environ, CIV2_REQUEST_ID=rid, CIV2_ACTION_SOURCE="mcp",
+                            CIV2_ACTION_DIGEST=str(n)*64, CIV2_WINDOW_PROOF=json.dumps(proof)), \
+                    patch.object(dialogs, "transact", side_effect=[self.board, raw, after]) as wire:
+                result = turn_records.act("respond", req, lambda: dialogs.choose(req, window_action=True),
+                                          lambda *a, **kw: self.board.copy())
+            self.assertEqual([c.args[0]["op"] for c in wire.call_args_list], ["menu", "act", "menu"])
+            self.assertEqual(result["effect"], "applied")
+            self.assertEqual(result.get("replaced_dialog_id"), "4242-1" if n == 1 else None)
+            self.assertEqual(result["dialog_id"], after["dialog_id"])
+            self.board = after
+            with turn_records.locked(self.path, self.session) as log:
+                self.assertEqual([r["request_id"] for r in record_check.unresolved(log.rows)], ["original"])
+                self.assertNotIn("replaced_dialog_id", log.rows[-1])
+                self.assertEqual(modal.replay(log.rows, proof), (modal.prompt(after, 4242), rid, False))
+                proof.update(head=len(log.rows), latest=rid, tail=log.rows[-1]["hash"])
+        # The last, different notification disappears without a third reply.
+        confirmed = self.confirm(proof, status, fixture.recording_board(2), status)
+        self.assertEqual((confirmed["record_seq"], confirmed["dispatched"]), (7, False))
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual([r["kind"] for r in log.rows], ["intent", "result"]*3 + ["arrival"])
+            self.assertEqual(log.rows[1]["effect"], "unknown")
+            self.assertEqual(record_check.unresolved(log.rows), [])
+            import civ2lifecycle as local
+            step = dict(proof, request_id="probe", dialog_id=None, record_hash=log.rows[-1]["hash"], prev=proof["tail"])
+            local._verify_turn(log.rows, step, 7, "managed", log.session)
+
     def test_late_arrival_does_not_answer_a_new_dialog(self):
         proof, status = self.tracked_debt()
         screen = dict(self.new_prompt(3), turn=2)

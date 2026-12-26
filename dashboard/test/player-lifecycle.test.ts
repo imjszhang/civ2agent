@@ -1170,7 +1170,7 @@ async function followFixture(t:TestContext, mode:"managed"|"generic"="managed", 
   let seq = 142, hash = sha("advance");
   const file = path.join(a.dir,"executions","T0004.jsonl");
   let data = "";
-  async function step(command:string, request_id:string, before:CliResult, after:CliResult, option=1) {
+  async function step(command:string, request_id:string, before:CliResult, after:CliResult, option=1, replacement=false) {
     const first = request_id === "uncertain";
     const done = after.dialog_id === null;
     const params:CliResult = {dialog_id:before.dialog_id, ...(command==="respond" && {option}),
@@ -1214,7 +1214,8 @@ async function followFixture(t:TestContext, mode:"managed"|"generic"="managed", 
       if (done) write(a.session,{...a.active,turn:4,saved_turn:4,saved_seq:seq,
         saved_hash:fault==="save"?sha("other"):hash,latest_save:"T0004.SAV"});
       if (fault==="journal") write(path.join(path.dirname(a.file),".operations",sha("advance")+".json"),{});
-      return {...result,game_pid:42,record_seq:seq,checkpoint,pending_action:first?command:null};
+      return {...result,game_pid:42,record_seq:seq,checkpoint,pending_action:first?command:null,
+        ...(replacement && {changed:true,replaced_dialog_id:before.dialog_id})};
     });
   }
   const next = advisor41(3);
@@ -1255,6 +1256,33 @@ for (const mode of ["managed","generic"] as const) {
     assert.equal((await a.step("respond","answer",advisor41(5),clear)).ok,true);
     assert.equal(a.gate.writeStatus("uncertain").requested_write?.resolved,true);
   });
+  for(const rates of [false,true]){
+    test(mode+" pending "+(rates?"rates":"close-city")+" keeps a same-text list bound to its checkpoint",async t=>{
+      const a=await followFixture(t,mode,"",rates);
+      const next=advisor41(4);
+      const reply=await a.step("respond","first",a.next,next,1,true);
+      assert.equal(reply.record_error,undefined);
+      assert.equal(reply.replaced_dialog_id,a.next.dialog_id);
+      assert.equal(reply.dialog_id,next.dialog_id);
+      assert.equal(reply.recovery_required,true);
+      assert.equal(reply.effect,"applied");
+      assert.equal((reply.checkpoint as CliResult).pending,true);
+      assert.equal(a.gate.writeStatus("uncertain").requested_write?.resolved,false);
+      const seen=await a.observe(4,next);
+      assert.equal(seen.checkpoint_pending,true);
+      assert.equal(seen.pending_window_request,undefined);
+      assert.deepEqual(seen.window_actions,["respond"]);
+      assert.deepEqual(seen.dialog,reply.dialog);
+      assert.equal("window" in (reply.dialog as CliResult),false);
+      const final=await a.step("respond","last",next,clear);
+      assert.equal(final.recovery_required,false);
+      assert.equal((final.checkpoint as CliResult).verified,true);
+      const original=a.gate.writeStatus("uncertain").requested_write!;
+      assert.equal(original.resolved,true);
+      assert.equal(original.effect,"unknown");
+      assert.equal((await a.observe(5,clear)).checkpoint_pending,false);
+    });
+  }
 }
 test("rates closing its target is not proof of the requested split", async t=>{
   const a=await followFixture(t,"managed","",true);
@@ -1318,7 +1346,7 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
     return {ok:true,...active};
   });
   assert.equal(r.ok,true);
-  await p.call("state",{},raw(board));
+  const state=await p.call("state",{},raw(command==="produce"?{...cityBoard,turn}:board));
   const head=path.join(f.dir,"executions","head.json");
   let hash="";
   const records:CliResult[]=[];
@@ -1340,10 +1368,15 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
     ...(direct.window?panel(1):clear)} : {ok:false,error:"modal_open",raw_ok:false,raw_error:"modal_open",effect:"unknown",
     dispatched:true,action_applied:null,acknowledgement:false,requires_response:true,
     turn_before:turn,turn_after:turn,turn_advanced:false,...panel(1)};
-  const params=command==="produce"?{city:1}:{};
+  // Registration uses the public reference. The execution journal records
+  // the translated slot and a digest of the original approved parameters.
+  const params=command==="produce"?{city:(state.cities as CliResult[])[0].index}:
+    command==="activate"?{unit:(state.units as CliResult[])[0].index}:{};
+  const native=command==="produce"?{city:cityBoard.cities[0].index}:
+    command==="activate"?{unit:board.units[0].index}:{};
   if(!direct?.generic)assert.equal((await register("advance",params,command)).registered,true);
   const start=await a.mutate(p,command,lease,{...params,request_id:"advance"},async()=>{
-    append({kind:"intent",command,args:params,request_id:"advance",context:{},
+    append({kind:"intent",command,args:native,request_id:"advance",context:{},
       ...(command==="end-turn" && {turn_key:sha(instance_id+":advance").slice(0,32)}),
       ...(!direct?.generic && {action_digest:fingerprint("mcp",command,{...params,id,instance_id,turn})})});
     append({kind:"result",command,request_id:"advance",...initial});
@@ -1362,7 +1395,8 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
     return p.call("dialog",{},fn);
   };
   const answer=(n:number)=>({dialog_id:"42-"+n,option:0});
-  const reply=async (key:string,n:number,end:number,next=0,stale=false,page?:string,delay?:CliResult)=>{
+  const reply=async (key:string,n:number,end:number,next=0,
+      {stale,page,delay,replacement}:{stale?:boolean;page?:string;delay?:CliResult;replacement?:boolean}={})=>{
     const args=answer(n),source=page?"page":"mcp";
     const run=async()=>{
       const env=JSON.parse(a.gate.modalEnv().CIV2_WINDOW_PROOF!);
@@ -1382,7 +1416,9 @@ async function changing(t: TestContext, command="end-turn", panel:(n:number)=>{d
         evidence_request_id:key,effect:"unknown"});
       if(end>turn && !next && !delay)write(f.session,{...active,turn:end,saved_turn:end,saved_seq:records.length,
         saved_hash:hash,latest_save:"T0004.SAV"});
-      return {...row,game_pid:42,record_seq:records.length,...(end>turn && {
+      // As in the CLI, replacement evidence is on the response, not in the v2 row.
+      return {...row,game_pid:42,record_seq:records.length,pending_action:null,
+        ...(replacement && {changed:true,replaced_dialog_id:args.dialog_id}),...(end>turn && {
         checkpoint:delay?beforeSave():next?modal(next,end).checkpoint:{ok:true,verified:true,id,instance_id,turn:end,latest_save:"T0004.SAV"}})};
     };
     return page?runMutation(a.gate,"respond",page,"page",run,undefined,key,
@@ -1484,7 +1520,7 @@ test("a response can cross before saving only with a linked native arrival and r
     const a=await changing(t);
     await a.observe(1);
     assert.equal((await a.register("last",a.answer(1))).registered,true);
-    const reply=await a.reply("last",1,4,0,false,undefined,proof);
+    const reply=await a.reply("last",1,4,0,{delay:proof});
     const good=proof.turn_key===progressProof().turn_key;
     assert.equal(reply.recovery_required,!good,JSON.stringify(reply));
     const old=a.gate.writeStatus("advance").requested_write!;
@@ -1493,6 +1529,84 @@ test("a response can cross before saving only with a linked native arrival and r
     const view=await a.observe(2,{turn:4});
     assert.equal(view.checkpoint_pending,good);
     assert.deepEqual(view.window_actions,good?["respond"]:[]);
+  }
+});
+
+const report = (n:number) => prompt(n,{title:"旅行者报告",text:"某文明已放弃建造奇观"});
+
+// T225: the selected control and the text stay identical while each native
+// window changes. The original unknown still owns the chain, not the reply.
+for(const command of ["end-turn","activate","produce"]){
+  test(command+" permits a fresh MCP reply to each proven same-text successor on the original grant", async t=>{
+    const a=await changing(t,command,report);
+    const advance=command==="end-turn", count=advance?10:2;
+    let expected=a.start.dialog;
+    for(let n=1;n<=count;n++){
+      const seen=await a.observe(n);
+      assert.deepEqual(seen.window_actions,["respond"]);
+      assert.equal(seen.pending_window_request,"advance");
+      assert.equal(seen.checkpoint_pending,false);
+      assert.deepEqual(seen.dialog,expected);
+      assert.equal("window" in (seen.dialog as CliResult),false);
+      const gate=await a.p.call("read_game",{request_id:"advance"},raw({}));
+      assert.equal(gate.pending_dialog,true);
+      assert.equal(gate.recovery_required,true);
+      const first=gate.requested_write as CliResult;
+      assert.equal(first.dialog_id,"42-1");
+      assert.equal(first.effect,"unknown");
+      assert.equal(first.resolved,false);
+      assert.equal(a.gate.writeStatus().unresolved.length,1);
+      const key="answer-"+n;
+      if(n===2){
+        assert.notEqual((await a.register("old",a.answer(1))).registered,true);
+        assert.notEqual((await a.register("answer-1",a.answer(n))).registered,true);
+        assert.notEqual((await a.register("repeat",{},"end-turn")).registered,true);
+        assert.equal(a.records.length,4);
+      }
+      assert.equal((await a.register(key,a.answer(n))).registered,true);
+      const final=n===count;
+      const reply=await a.reply(key,n,final && advance?turn+1:turn,final?0:n+1,{replacement:!final});
+      assert.equal(reply.record_error,undefined);
+      assert.equal(reply.ok,true);
+      assert.equal(reply.dispatched,true);
+      assert.equal(reply.effect,"applied");
+      assert.equal(reply.recovery_required,!final);
+      if(!final){
+        assert.equal(reply.record_seq,2*(n+1));
+        assert.equal(reply.replaced_dialog_id,seen.dialog_id);
+        assert.equal(reply.dialog_id,"42-"+(n+1));
+        assert.deepEqual(reply.dialog,expected);
+        assert.equal(a.records.some(r=>r.kind==="arrival" || r.kind==="resolution"),false);
+        assert.equal(a.p.snapshot().match?.turn,turn);
+        expected=reply.dialog;
+      }
+    }
+    const original=a.gate.writeStatus("advance").requested_write!;
+    assert.equal(original.effect,"unknown");
+    assert.equal(original.resolved,true);
+    assert.equal(a.gate.writeStatus().unresolved.length,0);
+    assert.equal(a.records.filter(r=>r.kind==="arrival").length,Number(advance));
+    assert.equal(a.records.filter(r=>r.kind==="resolution").length,1);
+    assert.equal(a.records.at(-1)?.evidence_request_id,"answer-"+count);
+    assert.equal(a.p.snapshot().match?.turn,turn+Number(advance));
+    assert.deepEqual(a.records.filter(r=>r.kind==="intent").map(r=>r.request_id),
+      ["advance",...Array.from({length:count},(_,i)=>"answer-"+(i+1))]);
+  });
+}
+
+test("a claimed same-text replacement cannot override a redrawn handle or a reused generation",async t=>{
+  for(const redraw of [true,false]){
+    const panel=(n:number)=>n===1?report(n):redraw?
+      {...report(n),dialog:{...report(n).dialog,window:101}}:{...report(n),dialog_id:"42-1"};
+    const a=await changing(t,"end-turn",panel);
+    await a.observe(1);
+    assert.equal((await a.register("first",a.answer(1))).registered,true);
+    await a.reply("first",1,turn,2,{replacement:true});
+    assert.deepEqual((await a.observe(2)).window_actions,[]);
+    assert.notEqual((await a.register("again",{dialog_id:panel(2).dialog_id,option:0})).registered,true);
+    assert.equal(a.gate.writeStatus("advance").requested_write?.resolved,false);
+    assert.equal(a.gate.writeStatus("again").requested_write,null);
+    assert.equal(a.records.length,4);
   }
 });
 
@@ -1529,7 +1643,7 @@ test("pending dialog replacement during registration and again after registratio
   assert.equal(a.gate.writeStatus("stale").requested_write,null);
   assert.deepEqual((await a.observe(2)).window_actions,["respond"]);
   assert.equal((await a.register("blocked",a.answer(2))).registered,true);
-  const r=await a.reply("blocked",2,3,3,true);
+  const r=await a.reply("blocked",2,3,3,{stale:true});
   assert.equal(r.expired_dialog_id,"42-2",JSON.stringify(r));
   assert.equal(r.dispatched,false);
   assert.equal(r.recovery_required,true);
@@ -1592,7 +1706,7 @@ async function protectedNotice(t:TestContext,end:number) {
   await inspect(3);
   assert.equal(a.gate.begin("respond",page,"page","wrong",{id,instance_id,turn,dialog_id:"42-3",
     args:{...a.answer(3),option:1}}).ok,false);
-  const r=await a.reply("protected",3,end,0,false,page);
+  const r=await a.reply("protected",3,end,0,{page});
   assert.equal(r.recovery_required,false,JSON.stringify(r));
   assert.equal(a.gate.writeStatus("advance").requested_write?.dialog_id,"42-1");
   assert.equal(a.gate.release(page,"page").ok,true);
@@ -1791,7 +1905,27 @@ async function lateTurn(a:Awaited<ReturnType<typeof changing>>, window:string|nu
 }
 
 test("late crossing requires one explicit proof before any save or action",async t=>{
-  const a=await changing(t);
+  await verifyLateCrossing(await changing(t),3);
+});
+
+test("after same-text replies a different report may disappear before the one confirmed arrival",async t=>{
+  const a=await changing(t,"end-turn",n=>n<=2?report(n):prompt(n));
+  for(const n of [1,2]){
+    const key="answer-"+n;
+    assert.equal((await a.observe(n)).pending_window_request,"advance");
+    assert.equal((await a.register(key,a.answer(n))).registered,true);
+    const reply=await a.reply(key,n,turn,n+1,{replacement:n===1});
+    assert.equal(reply.recovery_required,true);
+    assert.equal(reply.effect,"applied");
+  }
+  assert.deepEqual((await a.observe(3)).window_actions,["respond"]);
+  await verifyLateCrossing(a,7);
+  assert.deepEqual(a.records.map(r=>r.kind),["intent","result","intent","result","intent","result","arrival"]);
+  assert.equal((await a.mutate(a.p,"settle_checkpoint",a.lease,{turn:4,request_id:"repeat-save"},
+    async()=>assert.fail("duplicate save"))).dispatched,false);
+});
+
+async function verifyLateCrossing(a:Awaited<ReturnType<typeof changing>>, arrivalSeq:number) {
   assert.equal((await a.observe(1,clear)).waiting_turn_request,"advance");
   assert.equal((await lateTurn(a)).ok,false);
   const menu=await a.observe(1,{...clear,turn:4});
@@ -1808,19 +1942,19 @@ test("late crossing requires one explicit proof before any save or action",async
   assert.equal(original.dialog_id,"42-1");
   assert.equal(original.resolved,true);
   assert.equal(a.p.snapshot().match?.turn,4);
-  assert.equal(a.records.length,3);
+  assert.equal(a.records.length,arrivalSeq);
   assert.equal((await lateTurn(a,null,{},"again")).ok,false);
   const fresh=await a.observe(1,{...clear,turn:4});
   assert.equal(fresh.checkpoint_pending,true);
   assert.equal(JSON.parse(readFileSync(a.session,"utf8")).turn,3);
   const save=await a.mutate(a.p,"settle_checkpoint",a.lease,{turn:4,request_id:"save"},async()=>{
     const latest_save="T0004.SAV";
-    write(a.session,{...a.active,turn:4,saved_turn:4,latest_save,saved_seq:3,saved_hash:a.records[2].hash});
+    write(a.session,{...a.active,turn:4,saved_turn:4,latest_save,saved_seq:arrivalSeq,saved_hash:a.records.at(-1)!.hash});
     return {ok:true,verified:true,id,instance_id,turn:4,game_pid:42,latest_save};
   });
   assert.equal(save.ok,true,JSON.stringify(save));
   assert.equal((await a.observe(1,{...clear,turn:4})).checkpoint_pending,false);
-});
+}
 
 test("next-turn choice is observed again under the confirmed checkpoint",async t=>{
   const a=await changing(t);
@@ -1881,7 +2015,7 @@ test("a proven same-turn clear refusal cannot consume the pending end-turn",asyn
   const a=await changing(t);
   await a.observe(1);
   assert.equal((await a.register("retired",a.answer(1))).registered,true);
-  const r=await a.reply("retired",1,3,0,true);
+  const r=await a.reply("retired",1,3,0,{stale:true});
   assert.equal(r.dispatched,false,JSON.stringify(r));
   assert.equal(r.recovery_required,true);
   assert.equal(a.records.length,4);

@@ -23,6 +23,8 @@ from civ2lib.slot_profile import PROFILE, ProfileError
 
 DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
 SCHEMA = "civ2-pool-v1"
+ADMISSION = "sample-poll-v1"
+MAX_AGE = 8
 RESERVED = {4732, 4733}
 ID = re.compile(r"[0-9a-f]{12}")
 PRIVATE = tuple(map(ipaddress.ip_network, ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
@@ -202,12 +204,15 @@ class ResourceGuard:
     def __init__(self, args):
         self.args = args
         self.previous = None
+        self.started = None
 
     def sample(self):
+        start = time.monotonic()
         try:
             old = self.previous
             idle, total = self.previous = cpu_ticks()
-            if not old or total <= old[1]:
+            last, self.started = self.started, start
+            if not old or total <= old[1] or last is None or not 0 <= start - last < MAX_AGE:
                 return "starting"
             busy = 100 * (1 - (idle - old[0]) / (total - old[1]))
             if (not 0 <= busy <= self.args.max_cpu or available_ram() < self.args.reserve_mb * MIB
@@ -235,7 +240,45 @@ def line(value):
     return (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
-async def serve_slot(args, manifest, item, stop, pressure, ready):
+class HostSamples:
+    """One broadcast per host tick. Never satisfy a new poll from the cache."""
+
+    def __init__(self):
+        self.changed = asyncio.Event()
+
+    def publish(self, start, reason):
+        self.start, self.reason = start, reason
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def next(self):
+        await self.changed.wait()
+        return self.reason if 0 <= time.monotonic() - self.start < MAX_AGE else "offline"
+
+
+async def answer_polls(proc, samples, stop):
+    sequence = 0
+    while not stop.is_set() and proc.returncode is None:
+        try:
+            data = await asyncio.wait_for(proc.stdout.readline(), 2)
+        except asyncio.TimeoutError:
+            continue  # Recheck shutdown even if the worker has stalled.
+        if not data:
+            break
+        poll = json.loads(data)
+        sequence += 1
+        check(isinstance(poll, dict) and type(poll.get("poll")) is int and poll == {"poll": sequence},
+              "网关采样序号无效")
+        if stop.is_set():
+            break
+        reason = await samples.next()
+        if stop.is_set():
+            break
+        proc.stdin.write(line(dict(poll=sequence, reason=reason)))
+        await asyncio.wait_for(proc.stdin.drain(), 3)
+
+
+async def serve_slot(args, manifest, item, stop, samples, ready):
     sid, port, root = item["id"], item["port"], args.root
     proc = None
     try:
@@ -254,19 +297,13 @@ async def serve_slot(args, manifest, item, stop, pressure, ready):
             "node", "--import", "tsx", "src/pool-worker.ts", cwd=DASHBOARD,
             env=clean_env(root, sid), creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
-        proc.stdin.write(line(dict(poolId=manifest["poolId"], id=sid, host=manifest["host"],
+        proc.stdin.write(line(dict(admission=ADMISSION, poolId=manifest["poolId"], id=sid, host=manifest["host"],
                                    port=port, token=token, python=sys.executable)))
         message = await asyncio.wait_for(proc.stdout.readline(), 30)
-        check(json.loads(message) == dict(ready=sid, port=port), "网关握手失败")
+        check(json.loads(message) == dict(ready=sid, port=port, admission=ADMISSION), "网关握手失败")
         ready.set()
         print(f"{sid} 已就绪，端口 {port}", flush=True)
-        while not stop.is_set() and proc.returncode is None:
-            proc.stdin.write(line(pressure.copy()))
-            await asyncio.wait_for(proc.stdin.drain(), 3)
-            try:
-                await asyncio.wait_for(stop.wait(), 2)
-            except asyncio.TimeoutError:
-                pass
+        await answer_polls(proc, samples, stop)
     except Exception as exc:
         # Never include argv, credentials, or protocol frames in diagnostics.
         print(f"{sid} 已隔离，{type(exc).__name__}", file=sys.stderr, flush=True)
@@ -283,14 +320,12 @@ async def serve_slot(args, manifest, item, stop, pressure, ready):
 
 async def supervise(args, manifest):
     stop = asyncio.Event()
-    sampled = asyncio.Event()
     loop = asyncio.get_running_loop()
-    pressure = dict(at=0, reason="starting")
+    samples = HostSamples()
 
     def wake_shutdown():
-        pressure.update(at=int(time.time() * 1000), reason="offline")
         stop.set()
-        sampled.set()
+        samples.publish(time.monotonic(), "offline")
     def drain(*_):
         loop.call_soon_threadsafe(wake_shutdown)
     signal.signal(signal.SIGINT, drain)
@@ -301,9 +336,11 @@ async def supervise(args, manifest):
     async def monitor():
         last = object()
         while not stop.is_set():
+            start = time.monotonic()
             reason = guard.sample()
-            pressure.update(at=int(time.time() * 1000), reason=reason)
-            sampled.set()
+            if not 0 <= time.monotonic() - start < MAX_AGE:
+                reason = "offline"
+            samples.publish(start, reason)
             if reason != last:
                 print("新局准入", reason or "ready", flush=True)
                 last = reason
@@ -316,20 +353,18 @@ async def supervise(args, manifest):
         # green light must never authorize all remaining processes at once.
         for item in manifest["slots"]:
             while not stop.is_set():
-                sampled.clear()
-                await sampled.wait()
-                if pressure["reason"] is None:
+                if await samples.next() is None:
                     break
             if stop.is_set():
                 break
             ready = asyncio.Event()
-            workers.append(asyncio.create_task(serve_slot(args, manifest, item, stop, pressure, ready)))
+            workers.append(asyncio.create_task(serve_slot(args, manifest, item, stop, samples, ready)))
             await ready.wait()
         while not stop.is_set() and any(not task.done() for task in workers):
             await asyncio.sleep(1)
         check(stop.is_set(), "没有可用的实例网关")
     finally:
-        stop.set()
+        wake_shutdown()
         watcher.cancel()
         print("停止接收新局，等待各局自行完成收尾", flush=True)
         await asyncio.gather(*workers)

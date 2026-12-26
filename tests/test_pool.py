@@ -44,6 +44,64 @@ class Pool(unittest.TestCase):
         disk.return_value.free = 4096*pool.MIB
         self.assertIsNone(guard.sample())
 
+    def test_stalled_sample_does_not_revive_cached_capacity(self):
+        guard = pool.ResourceGuard(self.args)
+        with patch.object(pool.time, "monotonic", side_effect=[0, 2, 10, 12]), \
+                patch.object(pool, "cpu_ticks", side_effect=[(0, 0), (30, 100), (60, 200), (90, 300)]), \
+                patch.object(pool, "available_ram", return_value=2048*pool.MIB), \
+                patch.object(pool.shutil, "disk_usage", return_value=Namespace(free=4096*pool.MIB)):
+            self.assertEqual(guard.sample(), "starting")
+            self.assertIsNone(guard.sample())
+            self.assertEqual(guard.sample(), "starting")
+            self.assertIsNone(guard.sample())
+
+    def test_polls_share_only_the_next_sample_and_reject_replays(self):
+        async def run():
+            waiting = asyncio.Event()
+
+            class Samples(pool.HostSamples):
+                async def next(self):
+                    waiting.set()
+                    return await super().next()
+
+            samples = Samples()
+            stop = asyncio.Event()
+            samples.publish(pool.time.monotonic(), None)
+            async def exchange(polls):
+                proc = Mock(returncode=None, stdout=asyncio.StreamReader())
+                proc.stdin.drain = AsyncMock()
+                for poll in polls:
+                    proc.stdout.feed_data(pool.line(dict(poll=poll)))
+                proc.stdout.feed_eof()
+                waiting.clear()
+                task = asyncio.create_task(pool.answer_polls(proc, samples, stop))
+                await asyncio.wait_for(waiting.wait(), 1)
+                return task, proc.stdin.write
+            a, sent = await exchange([1, 1])
+            b, other = await exchange([1])
+            c, cancelled = await exchange([1])
+            sent.assert_not_called()
+            c.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await c
+            samples.publish(pool.time.monotonic(), "resource_pressure")
+            with self.assertRaisesRegex(ValueError, "序号"):
+                await asyncio.wait_for(a, 1)
+            await asyncio.wait_for(b, 1)
+            for write in [sent, other]:
+                write.assert_called_once_with(pool.line(dict(poll=1, reason="resource_pressure")))
+            cancelled.assert_not_called()
+            d, late = await exchange([1])
+            samples.publish(pool.time.monotonic() - pool.MAX_AGE, None)
+            await asyncio.wait_for(d, 1)
+            late.assert_called_once_with(pool.line(dict(poll=1, reason="offline")))
+            e, closing = await exchange([1])
+            stop.set()
+            samples.publish(pool.time.monotonic(), "offline")
+            await asyncio.wait_for(e, 1)
+            closing.assert_not_called()
+        asyncio.run(run())
+
     def test_port_allocation_skips_reserved_and_busy_ports(self):
         def bind(addr):
             if addr[1] == 4735:
@@ -145,7 +203,7 @@ class Pool(unittest.TestCase):
             stop, ready = asyncio.Event(), asyncio.Event()
             async def handshake():
                 stop.set()
-                return pool.line(dict(ready=sid, port=4900))
+                return pool.line(dict(ready=sid, port=4900, admission=pool.ADMISSION))
             proc = Mock(returncode=0, wait=AsyncMock())
             proc.stdout.readline = handshake
             with patch.object(pool.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True), \

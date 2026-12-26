@@ -30,28 +30,69 @@ async function fixture(t: TestContext) {
   return { id, base, gamesDir };
 }
 
-test("admission needs a live supervisor, cannot be reopened after drain", () => {
-  let now = 10000;
+test("admission charges pipe delay against the local deadline, independent of wall time", t => {
+  let now = 0;
+  let wall = 100000;
+  t.mock.method(Date, "now", () => wall);
   const a = new Admission(() => now);
   assert.equal(a.blocked(), "starting");
-  a.update({ at: now, reason: null });
+  const first = a.poll();
+  assert.throws(() => a.poll());
+  now += 7999;
+  a.update({ ...first, reason: null });
   assert.equal(a.blocked(), null);
-  now += 8000;
+  const second = a.poll();
+  now++;
   assert.equal(a.blocked(), "offline");
-  for (const at of [now - 8001, now + 1, NaN]) {
-    a.update({ at, reason: null });
+  wall -= 3600000;
+  a.update({ ...second, reason: null });
+  assert.equal(a.blocked(), null);
+  const stale = a.poll();
+  now += 8000;
+  a.update({ ...stale, reason: null });
+  assert.equal(a.blocked(), "offline");
+  for (let i = 0; i < 100; i++) {
+    const poll = a.poll();
+    now += 2000;
+    wall += i % 2 ? -3600000 : 3600001;
+    a.update({ ...poll, reason: null });
+    assert.equal(a.blocked(), null);
+  }
+  // Local monotonic time before the challenge also fails closed.
+  now -= 2001;
+  assert.equal(a.blocked(), "offline");
+});
+
+test("only a fresh matching poll can reopen admission", () => {
+  let now = 10000;
+  const a = new Admission(() => now);
+  a.poll();
+  now += 8001;
+  assert.equal(a.blocked(), "offline");
+  a.update({ poll:1, reason:null });
+  assert.equal(a.blocked(), "offline");
+  for (const bad of [null, {}, { at: now, reason:null }, { poll:1, reason:null },
+    { poll: 99, reason:null }, { reason:null }, { reason:"unknown" }, { reason:0 }]) {
+    a.poll();
+    a.update(bad);
     assert.equal(a.blocked(), "offline");
   }
-  a.update({ at: now, reason: "resource_pressure" });
-  assert.equal(a.blocked(), "resource_pressure");
-  a.update({ at: now, reason: "unknown" });
-  assert.equal(a.blocked(), "offline");
-  a.update({ at: now, reason: null });
-  now--;
-  assert.equal(a.blocked(), "offline");
+  for (const reason of ["starting", "offline", "resource_pressure", null]) {
+    const poll = a.poll();
+    a.update({ ...poll, reason });
+    assert.equal(a.blocked(), reason);
+    a.update({ ...poll, reason:null });
+    assert.equal(a.blocked(), "offline");
+  }
+  for (const bad of [{reason:"unknown"}, {}, {reason:null, at:0}]) {
+    a.update({ ...a.poll(), ...bad });
+    assert.equal(a.blocked(), "offline");
+  }
+  const last = a.poll();
   a.drain();
-  a.update({ at: ++now, reason: null });
+  a.update({ ...last, reason: null });
   assert.equal(a.blocked(), "draining");
+  assert.throws(() => a.poll());
 });
 
 test("a granted token cannot initiate a game after admission closes", async t => {
@@ -64,7 +105,7 @@ test("a granted token cannot initiate a game after admission closes", async t =>
   const grant = {op:"grant", task_id:"job", request_id:"first", record_mode:"managed", ttl_seconds:10,
     token_sha256:createHash("sha256").update("player").digest("hex")};
   assert.equal(lifecycle.control(grant).error, "busy");
-  admission.update({at:now, reason:null});
+  admission.update({...admission.poll(), reason:null});
   assert.equal(lifecycle.control({...grant, record_mode:"generic"}).error, "usage");
   assert.equal(lifecycle.control(grant).ok, true);
   const scope = lifecycle.authenticate("player")!;
@@ -170,7 +211,7 @@ test("private mock gateway only advertises the exact authenticated idle slot", a
     assert.equal((await fetch(dash.url + "/play", { headers })).status, 403);
     assert.equal((await fetch(dash.url + "/games", { headers })).headers.get("x-civ2-slot"), id);
     assert.equal((await status()).reason, "starting");
-    admission.update({ at:Date.now(), reason:null });
+    admission.update({ ...admission.poll(), reason:null });
     assert.equal((await status()).reason, "profile_unavailable");
     const profile = path.join(path.dirname(gamesDir), id + ".ini");
     await writeFile(profile, "");

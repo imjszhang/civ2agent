@@ -9,24 +9,43 @@ import { startDashboard } from "./server.js";
 
 const agent = fileURLToPath(new URL("../../", import.meta.url));
 const reasons = new Set(["resource_pressure", "starting", "offline"]);
+const protocol = "sample-poll-v1";
+const maxAge = 8000;
 
 export class Admission {
-  private until = 0;
+  private sequence = 0;
+  private pending: number | null = null;
+  private accepted: number | null = null;
   private reason: string | null = "starting";
   private draining = false;
 
-  constructor(private readonly clock = Date.now) {}
+  constructor(private readonly clock = () => performance.now()) {}
 
-  update(frame: {at: number; reason: string | null}) {
-    const now = this.clock();
-    if (!Number.isSafeInteger(frame.at) || frame.at > now || now - frame.at >= 8000 ||
-        frame.at + 8000 < this.until ||
-        (frame.reason !== null && !reasons.has(frame.reason))) {
+  // At most one request per pipe. The supervisor must sample *after* the
+  // request. Both queueing and sampling time count against this deadline.
+  poll() {
+    if (this.pending !== null || this.draining) throw Error("unexpected admission poll");
+    this.pending = this.clock();
+    return { poll: ++this.sequence };
+  }
+
+  private fresh(start: number) {
+    const age = this.clock() - start;
+    return age >= 0 && age < maxAge;
+  }
+
+  update(frame: unknown) {
+    const start = this.pending;
+    this.pending = null;
+    if (start === null || !this.fresh(start) ||
+        !frame || typeof frame !== "object" || Object.keys(frame).length !== 2 ||
+        !("poll" in frame) || frame.poll !== this.sequence || !("reason" in frame) ||
+        (frame.reason !== null && (typeof frame.reason !== "string" || !reasons.has(frame.reason)))) {
       this.reason = "offline";
-      this.until = 0;
+      this.accepted = null;
       return;
     }
-    this.until = frame.at + 8000;
+    this.accepted = start;
     this.reason = frame.reason;
   }
 
@@ -34,9 +53,12 @@ export class Admission {
 
   blocked = (): string | null => {
     if (this.draining) return "draining";
-    if (!this.until) return this.reason;
-    const now = this.clock();
-    return now >= this.until || now < this.until - 8000 ? "offline" : this.reason;
+    if (this.accepted !== null && !this.fresh(this.accepted)) {
+      this.accepted = null;
+      this.reason = "offline";
+    }
+    if (this.pending !== null && !this.fresh(this.pending)) return "offline";
+    return this.reason;
   };
 }
 
@@ -47,8 +69,8 @@ async function run() {
   const lines = channel[Symbol.asyncIterator]();
   const init = await lines.next();
   if (init.done) return;
-  const { poolId, id, host, port, token, python } = JSON.parse(init.value);
-  if (slot.id !== id || !isIPv4(host) || !path.isAbsolute(python)) throw Error();
+  const { admission: version, poolId, id, host, port, token, python } = JSON.parse(init.value);
+  if (version !== protocol || slot.id !== id || !isIPv4(host) || !path.isAbsolute(python)) throw Error();
   const admission = new Admission();
   const dashboard = await startDashboard({
     pool: { poolId, slotId: id, blocked: admission.blocked },
@@ -71,9 +93,15 @@ async function run() {
   };
   process.on("SIGINT", drain);
   process.on("SIGTERM", drain);
-  process.stdout.write(JSON.stringify({ ready: id, port: dashboard.port }) + "\n");
+  process.stdout.on("error", drain);
   try {
-    for await (const frame of lines) admission.update(JSON.parse(frame));
+    process.stdout.write(JSON.stringify({ ready: id, port: dashboard.port, admission: protocol }) + "\n");
+    while (!closing) {
+      process.stdout.write(JSON.stringify(admission.poll()) + "\n");
+      const frame = await lines.next();
+      if (frame.done) break;
+      admission.update(JSON.parse(frame.value));
+    }
   } finally {
     await drain();
   }

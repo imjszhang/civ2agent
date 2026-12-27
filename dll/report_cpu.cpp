@@ -2,6 +2,8 @@
 // Only the game's own calculations run. The presentation code, Windows imports,
 // live game methods and any writes back into the game are outside this machine.
 #include "national_reports.h"
+#include "background.h"
+#include "slot_image.h"
 #include "city_management.h"
 #include "internal.h"
 
@@ -122,22 +124,38 @@ class Advisor {
   // Use pristine, approved instructions. No runtime patches, imported
   // function table, host callbacks from the game or user-provided program.
   void LoadCode() {
+    Require(g_hash_ok && SlotValid() && reinterpret_cast<Address>(g_base) == kImageBase);
+    constexpr DWORD size = 0x219000;
+    std::string source;
+    if (!SlotId().empty()) {
+      wchar_t file[MAX_PATH]{};
+      const DWORD n = GetModuleFileNameW(nullptr, file, MAX_PATH);
+      Require(n && n < MAX_PATH && SlotImageSource(file, SlotId(), &source) == kMge);
+      Require(source.size() >= size + 0x400);
+      // Both the per-slot INI references and the instance name have been
+      // restored in this private, whole-file-verified copy.
+      Check(uc_mem_map(cpu_, 0x401000, size, UC_PROT_READ | UC_PROT_EXEC));
+      Check(uc_mem_write(cpu_, 0x401000, source.data() + 0x400, size));
+    } else {
+      LoadOriginalCode(size);
+    }
+    Check(uc_mem_map(cpu_, 0x61c000, 0x8000, UC_PROT_READ));
+    Check(uc_mem_write(cpu_, 0x61c000, At<const void>(0x61c000), 0x8000));
+  }
+  void LoadOriginalCode(DWORD size) {
     char file[MAX_PATH]{};
     const DWORD n = GetModuleFileNameA(nullptr, file, MAX_PATH);
-    Require(n && n < MAX_PATH && g_hash == kMge && reinterpret_cast<Address>(g_base) == kImageBase);
+    Require(n && n < MAX_PATH && g_hash == kMge);
     HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     Require(h != INVALID_HANDLE_VALUE);
     std::unique_ptr<void, decltype(&CloseHandle)> lock(h, CloseHandle);
     Require(Sha256File(file) == kMge);
-    constexpr DWORD size = 0x219000;
     std::vector<unsigned char> code(size);
     DWORD count = 0;
     Require(SetFilePointer(h, 0x400, nullptr, FILE_BEGIN) == 0x400 &&
             ReadFile(h, code.data(), size, &count, nullptr) && count == size);
     Check(uc_mem_map(cpu_, 0x401000, size, UC_PROT_READ | UC_PROT_EXEC));
     Check(uc_mem_write(cpu_, 0x401000, code.data(), size));
-    Check(uc_mem_map(cpu_, 0x61c000, 0x8000, UC_PROT_READ));
-    Check(uc_mem_write(cpu_, 0x61c000, At<const void>(0x61c000), 0x8000));
   }
 
  public:

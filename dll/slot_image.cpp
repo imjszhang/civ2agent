@@ -9,7 +9,8 @@ namespace civ2 {
 namespace {
 
 // Takes ownership of the file handle.
-std::string HashFile(HANDLE file, const std::string& slot, const std::string& profile = {}) {
+std::string HashFile(HANDLE file, const std::string& slot, const std::string& profile = {},
+                     std::string* source = nullptr) {
   if (file == INVALID_HANDLE_VALUE) return {};
   HCRYPTPROV prov = 0;
   HCRYPTHASH hash = 0;
@@ -45,6 +46,7 @@ std::string HashFile(HANDLE file, const std::string& slot, const std::string& pr
          RestoreMutexForHash(image, slot) &&
          RestoreProfileForHash(image, profile) &&
          CryptHashData(hash, reinterpret_cast<const BYTE*>(image.data()), size, 0);
+    if (ok && source) source->swap(image);
   }
   if (ok) {
     BYTE dig[32];
@@ -67,22 +69,31 @@ std::string HashFile(HANDLE file, const std::string& slot, const std::string& pr
 }  // namespace
 
 bool SlotImageAllowed(const wchar_t* exe, const std::string& slot) {
-  if (!exe || slot.empty()) return false;
+  return !SlotImageSource(exe, slot).empty();
+}
+
+std::string SlotImageSource(const wchar_t* exe, const std::string& slot, std::string* source) {
+  if (source) source->clear();
+  if (!exe || slot.empty()) return {};
   // Derive from this image, even when checking a sibling process. Neither
   // slot.json nor the process environment can supply a different INI path.
   std::wstring root(exe);
   if (root.rfind(L"\\\\?\\", 0) == 0) root.erase(0, 4);
   const std::wstring tail = L"\\game\\civ2.exe";
-  if (root.size() <= tail.size() || _wcsicmp(root.c_str()+root.size()-tail.size(), tail.c_str())) return false;
+  if (root.size() <= tail.size() || _wcsicmp(root.c_str()+root.size()-tail.size(), tail.c_str())) return {};
   root.resize(root.size()-tail.size());
   const auto selected = ParseSlotDirectory(root);
-  if (!selected.valid || selected.id != slot) return false;
+  if (!selected.valid || selected.id != slot) return {};
   const auto path = selected.Profile();
-  if (path.size() >= MAX_PATH) return false;
-  for (wchar_t c : path) if (c > 127) return false;
+  if (path.size() >= MAX_PATH) return {};
+  for (wchar_t c : path) if (c > 127) return {};
   const std::string profile(path.begin(), path.end());
   HANDLE file = CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  return StockImageHash(HashFile(file, slot, profile));
+  std::string restored;
+  const auto hash = HashFile(file, slot, profile, source ? &restored : nullptr);
+  if (!StockImageHash(hash)) return {};
+  if (source) source->swap(restored);
+  return hash;
 }
 
 namespace detail {

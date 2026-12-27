@@ -24,4 +24,8 @@ inline bool RestoreMutexForHash(std::string& bytes, const std::string& slot) {
 
 bool SlotImageAllowed(const wchar_t* exe, const std::string& slot);
 
+// Returns the verified source digest, not the per-slot identity. If requested,
+// return exactly the approved bytes we hashed, without reopening the file.
+std::string SlotImageSource(const wchar_t* exe, const std::string& slot, std::string* source = nullptr);
+
 }  // namespace civ2

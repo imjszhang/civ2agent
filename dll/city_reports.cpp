@@ -1,4 +1,6 @@
 #include "city_reports.h"
+#include "background.h"
+#include "slot_image.h"
 #include "city_management.h"
 #include "national_reports.h"
 #include "desktop.h"
@@ -27,7 +29,15 @@ static Resources LoadedResources() {
   const auto uia = GetModuleHandleA("Civ2UIA.dll");
   if (separator == std::string::npos || !uia) return {};
   const auto dir = exe.substr(0, separator + 1);
-  return {g_hash, Sha256File((dir + "RULES.TXT").c_str()), Sha256File((dir + "LABELS.TXT").c_str()),
+  if (!g_hash_ok || !SlotValid()) return {};
+  auto source = g_hash;
+  if (!SlotId().empty()) {
+    wchar_t file[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, file, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    source = SlotImageSource(file, SlotId());
+  }
+  return {source, Sha256File((dir + "RULES.TXT").c_str()), Sha256File((dir + "LABELS.TXT").c_str()),
           Sha256File(ModuleFile(uia).c_str())};
 }
 #endif

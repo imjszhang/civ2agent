@@ -67,6 +67,9 @@ foreach(t slot slot_image)
   add_test(NAME ${t} COMMAND ${t}_test)
 endforeach()
 
+target_sources(slot_image_test PRIVATE dll/slot_image.cpp)
+target_link_libraries(slot_image_test PRIVATE advapi32)
+
 add_executable(turn_progress_test tests/cpp/turn_progress_test.cpp)
 target_include_directories(turn_progress_test PRIVATE dll)
 target_compile_options(turn_progress_test PRIVATE /W3 /utf-8 /EHsc)

@@ -236,7 +236,7 @@ std::string HelloJson(const Gate& g, bool dialog_open, const std::string& city, 
   BOOL grouped = TRUE;
   const bool independent = IsProcessInJob(GetCurrentProcess(), nullptr, &grouped) && !grouped;
   std::string body = std::string("\"protocol\":") + std::to_string(kProtocolVersion) +
-                     ",\"player_view\":1" +
+                     ",\"player_view\":1,\"action_paths\":1" +
                      ",\"process_independent\":" + (independent ? "true" : "false") +
                      ",\"desktop_paused\":" + (civ2::desktopPaused ? "true" : "false") +
                      ",\"background\":" + (civ2::BackgroundDesktop() ? "true" : "false") +
@@ -548,7 +548,7 @@ std::string BeginRevolt() {
   return {};
 }
 
-std::string GameActJson(const ActArgs& a) {
+std::string GameActJson(const ActArgs& a, const char*& path, const std::function<bool()>& current) {
   BeginGuard begin_guard;
   std::string err;
   const std::string& name = a.name;
@@ -564,14 +564,17 @@ std::string GameActJson(const ActArgs& a) {
     if (!DialogPtr() && !GameModalScreenOpen()) {
       if (GameCouncilOpen()) {
         if (a.has_edit) return ErrJson("illegal", "这个窗口没有输入框");
+        path = "game_council";
         return AnswerCouncil(a.option, a.text);
       }
       if (GameMovieOpen()) {
         if (a.has_edit || (a.text.empty() ? a.option != 0 : a.text != "继续"))
           return ErrJson("illegal", "这个窗口只有「继续」");
+        path = "game_film";
         return ClickFilmImpl();
       }
     }
+    if (!DialogPtr() && GameModalScreenOpen()) path = "game_page";
     return ClickMenuOption(a.option, a.text, a.has_edit ? &a.edits : nullptr);
   }
   if (!RequireMatch(err)) return err;
@@ -590,8 +593,9 @@ std::string GameActJson(const ActArgs& a) {
     if (!cmd.enabled) return ErrJson("illegal", "游戏菜单里这一项是灰的");
     HWND main = MainWindow();
     if (!main) return ErrJson("game_fault", "找不到游戏窗口");
+    if (!PostMessageA(main, WM_COMMAND, cmd.id, 0))
+      return ErrJson("game_fault", "游戏菜单命令未入队").insert(1, "\"dispatched\":false,");
     if (name == "load_game") ResetObservation();
-    PostMessageA(main, WM_COMMAND, cmd.id, 0);
     return OkJson("\"posted\":true");
   }
 
@@ -609,7 +613,7 @@ std::string GameActJson(const ActArgs& a) {
     // On a stack, select the displayed row in 选择现役部队.
     if (SehClickUnit(u.x, u.y)) return ErrJson("game_fault", "选中单位时出错");
     RefreshShadow();
-    if (!Moving(unit)) return ErrJson("illegal", "点了这个单位也选不中它，它这回合已经不能行动");
+    if (!Moving(unit)) return UnconfirmedJson("选中后未核实活动单位，请核对现场");
     return OkJson(UnitBrief(unit) + ",\"changed\":true");
   }
 
@@ -619,15 +623,22 @@ std::string GameActJson(const ActArgs& a) {
     if (name == "move" && dir < 0) return ErrJson("illegal", "目标不是相邻格");
     if (name == "goto" && u.x == x && u.y == y) return OkJson(UnitBrief(unit) + ",\"changed\":false");
     if (dir < 0) return ErrJson("illegal", "找不到朝目标走的一步");
-    HWND map = MapWindow();
-    if (!map) return ErrJson("game_fault", "找不到地图窗口");
+    const int id = u.id, origin_x = u.x, origin_y = u.y, turn = G()->turn;
+    const bool was_active = Moving(unit);
     std::string refused = SelectForCommand(unit);
     if (!refused.empty()) return refused;
+    // Selection can run a nested dialog. An old request may return from
+    // that loop only after the client has already been given the dialog.
+    if (!current()) return UnconfirmedJson("选中后原请求已结束，未继续移动");
+    if (!MatchLive() || G()->turn != turn || !OwnUnitSlot(Units(), G()->total_units, Human(), unit) ||
+        Units()[unit].id != id || Units()[unit].x != origin_x || Units()[unit].y != origin_y)
+      return UnconfirmedJson("激活期间目标单位已变化");
     int can = 0;
-    if (SehCan(unit, &can) || !can) return ErrJson("illegal", "这个单位现在不能移动");
+    if (SehCan(unit, &can) || !can)
+      return was_active ? ErrJson("illegal", "这个单位现在不能移动")
+                        : UnconfirmedJson("单位已激活，未确认可移动");
     BeginUnitPending(name == "move" ? PendingKind::Move : PendingKind::Goto, unit, x, y);
-    PostKey(map, DirectionKey(dir));
-    return {};
+    return MoveStep(dir);
   }
 
   if (name == "order" || name == "found_city") {
@@ -738,7 +749,10 @@ std::string GameBeginSkipIntroJson() {
   g_pending.kind = PendingKind::SkipIntro;
   g_pending.posted = GetTickCount();
   AttachPending();
-  EnumWindows(KickWindow, kKickEscape);
+  if (!SkipOpeningMovie()) {
+    g_pending = {};
+    return UnconfirmedJson("开场影片跳过请求未核实");
+  }
   return {};
 }
 
@@ -768,18 +782,3 @@ bool GameWindowModal() { return GameCityWindowModal() || GameTaxWindowOpen(); }
 bool GameCityWindowOpen() { return g_hash_ok && MatchLive() && OpenCityWindow() >= 0; }
 
 bool GameCityWindowModal() { return LockedCityWindow() >= 0; }
-
-// Civ2UIA's wait (MsgWaitForMultipleObjectsEx, QS_ALLINPUT, at most a few
-// ms) wakes on any message, so the caller's WM_NULL is enough everywhere.
-// Clicks and keys go only to the opening movie: posted to every control they
-// pressed buttons in whatever window was open (the tax window's OK).
-void GameWakeUi(bool press_escape) {
-  static DWORD last_log = 0;
-  DWORD now = GetTickCount();
-  if (now - last_log > 2000) {
-    last_log = now;
-    GameLog("wake ui escape=%d pending=%d turn=%d", press_escape ? 1 : 0, static_cast<int>(g_pending.kind),
-            MatchLive() ? G()->turn : -1);
-  }
-  if (press_escape) EnumWindows(KickWindow, kKickEscape);
-}

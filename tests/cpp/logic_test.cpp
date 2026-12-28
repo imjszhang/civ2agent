@@ -54,13 +54,21 @@ void TestDirectionImage() {
   g_base = image;
   auto* dx = At<std::int8_t>(kVaPfdx);
   if (VirtualAlloc(dx, kVaPfdy - kVaPfdx + 8, MEM_COMMIT, PAGE_READWRITE)) {
-    dx[0] = 1;
+    dx[0] = 2;
+    dx[1] = -2;
     Expect(DirectionTo(0, 0, 1, 0) == -1 && StepToward(0, 0, 2, 0) == -1,
            "readable direction tables alone cannot authorize a map read");
     if (VirtualAlloc(MapH(), sizeof(MapHeader), MEM_COMMIT, PAGE_READWRITE)) {
-      MapH()->size_x = 10;
-      Expect(DirectionTo(0, 0, 1, 0) == 0 && StepToward(0, 0, 2, 0) == 0,
+      MapH()->size_x = MapH()->size_y = 10;
+      Expect(DirectionTo(0, 0, 2, 0) == 0 && StepToward(0, 0, 2, 0) == 0,
              "a readable image supplies the expected direction and step");
+      Expect(DirectionTo(0, 0, 8, 0) == 1 && StepToward(0, 0, 8, 0) == 1,
+             "move and goto use the same seam on a round map");
+      Expect(DirectionTo(0, 0, 12, 0) == -1 && StepToward(0, 0, 1, 0) == -1,
+             "out of map and invalid parity are never movement targets");
+      MapH()->flat = 1;
+      Expect(DirectionTo(0, 0, 8, 0) == -1 && StepToward(0, 0, 8, 0) == 0,
+             "flat maps cannot cross the seam");
     } else Expect(false, "commit the map header");
   } else Expect(false, "commit the direction tables");
   g_base = nullptr;
@@ -101,7 +109,8 @@ void TestPlayerGates() {
     args.name = name;
     args.unit = 0;
     args.order = "wait";
-    const auto refusal = GameActJson(args);
+    const char* method = nullptr;
+    const auto refusal = GameActJson(args, method, [] { return true; });
     Expect(refusal.find("未启用提示回合结束") != std::string::npos &&
            refusal.find("\"dispatched\":false") != std::string::npos && !GamePendingActive(),
            "wait disabled prevents input before activation");
@@ -115,7 +124,8 @@ void TestPlayerGates() {
   order.name = "order";
   order.unit = 0;
   order.order = "road";
-  const auto select = GameActJson(order);
+  const char* path = nullptr;
+  const auto select = GameActJson(order, path, [] { return true; });
   Expect(select.find("先选中") != std::string::npos && select.find("\"dispatched\":false") != std::string::npos,
          "orders do not auto-select an unverified target");
   std::string first_unit, first_city;
@@ -192,14 +202,14 @@ void TestPlayerGates() {
     g_produce.labor = ResourceDiamond(2, 0, 1, 10, true);
     g_produce.tile_x = 2;
     g_produce.tile_y = 0;
-    g_produce.input = LaborInput::Paired;
+    g_produce.input = LaborInput::Returned;
     g_produce.stage = ProduceStage::Assigned;
     const auto result = PollProduce();
-    Expect(result.find(R"("labor_attempt":{"v":1,"city":0,)") != std::string::npos &&
+    Expect(result.find(R"("labor_attempt":{"v":2,"city":0,)") != std::string::npos &&
            result.find(R"("turn":10,"x":2,"y":0,"assignment":"entertain")") != std::string::npos &&
-           result.find(R"("input":"paired","stage":"city","closed":false)") != std::string::npos &&
+           result.find(R"("input":"returned","stage":"city","closed":false)") != std::string::npos &&
            OpenCityWindow() == 1 && g_pending.kind == PendingKind::None,
-           "a completed pair with a replaced window is not a verified assignment");
+           "a returned handler with a replaced window is not a verified assignment");
     g_produce = {};
   }
   auto report = ViewJson();

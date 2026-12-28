@@ -22,20 +22,12 @@ struct CityVisit {
   }
 };
 
-enum class LaborInput { None, Down, Paired };
+enum class LaborInput { None, Entered, Returned };
 
-// "paired" means both messages were accepted, not that the game applied
-// the order. Only a fresh management report can establish its effect.
-template <typename Post>
-inline LaborInput PostLaborPair(Post post) {
-  if (!post(true)) return LaborInput::None;
-  return post(false) ? LaborInput::Paired : LaborInput::Down;
-}
-
-// Relative to the outside of the 976 x 680 MGE city window. Accept only
-// a resource diamond, excluding the city, its four corners and all buttons.
+// Only the relative game tile lives across opening the city. Zoom, panel
+// position and sprite size belong to the live city, never to the request.
 struct LaborTarget {
-  int x = 0, y = 0, city_id = 0;
+  int dx = 0, dy = 0, city_id = 0;
   unsigned bit = 0;
   bool release = false;
 };
@@ -43,8 +35,27 @@ struct LaborTarget {
 inline LaborTarget ResourceDiamond(int dx, int dy, int slot, int city_id, bool release) {
   if (slot < 0 || slot >= 21 || (dx == 0 && dy == 0) || dx < -3 || dx > 3 ||
       dy < -3 || dy > 3 || ((dx + dy) & 1) || (std::abs(dx) + std::abs(dy) > 4)) return {};
-  return {162 + dx * 36, 237 + dy * 18, city_id, 1u << slot, release};
+  return {dx, dy, city_id, 1u << slot, release};
 }
+
+// Inverse of the MGE resource panel's diamond hit test (also documented
+// in Civ2UIA GetResMapDXDY). Work in the handler's local coordinates.
+struct ResourceLayout {
+  int left, top, right, bottom;
+  int width, height, inset_x, inset_y;
+  bool Center(const LaborTarget& tile, int& x, int& y) const {
+    if (!tile.bit || !ResourceDiamond(tile.dx,tile.dy,0,tile.city_id,tile.release).bit ||
+        left < 0 || top < 0 || right <= left || bottom <= top ||
+        right > 32767 || bottom > 32767 ||
+        width < 8 || width > 512 || height * 1LL * 2 != width || height % 2 ||
+        inset_x < 0 || inset_x > width || inset_y < 0 || inset_y > height) return false;
+    const int origin_x = left + inset_x, origin_y = top + inset_y + height / 2;
+    if (origin_x + 4 * width > right || origin_y + 4 * height > bottom) return false;
+    x = origin_x + (4 + tile.dx) * (width / 2);
+    y = origin_y + (4 + tile.dy) * (height / 2);
+    return x > left && x < right && y > top && y < bottom;
+  }
+};
 
 // A missing outline alone is insufficient evidence. No selection by raw
 // pixel, hidden terrain, foreign assignment or inferred yields.

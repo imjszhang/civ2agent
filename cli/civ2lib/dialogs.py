@@ -197,7 +197,8 @@ def is_file_dialog(dialog):
 
 
 def option_with(dialog, *texts):
-    return next((o for o in dialog.get("options") or [] if o.get("text") in texts and not o.get("disabled")), None)
+    matches = [o for o in dialog.get("options") or [] if o.get("text") in texts]
+    return matches[0] if len(matches) == 1 and not matches[0].get("disabled") else None
 
 
 def wait_dialog_gone(title_part, timeout_s):
@@ -211,12 +212,14 @@ def wait_dialog_gone(title_part, timeout_s):
     return False
 
 
-def press_ok(dialog):
-    """Close a message that has only OK to press."""
-    choice = option_with(dialog, "确定") or next(iter(dialog.get("options") or []), None)
-    if not choice:
-        return fail("no_dialog", "消息框上没有按钮")
-    return choose(target(dialog, option=choice["index"]))
+def press_ok(dialog, expected):
+    """Only acknowledge the expected completion notice. No other question."""
+    opts = dialog.get("options") or []
+    if (dialog.get("via") != "game" or not (dialog.get("title") or "").strip().startswith(expected)
+            or len(opts) != 1 or dialog.get("edits") or opts[0].get("disabled")
+            or opts[0].get("text") != "确定" or "id" in opts[0]):
+        return fail("game_fault", "文件操作后的窗口未核实，未确认", dialog=dialog)
+    return choose(target(dialog, option=opts[0]["index"]))
 
 
 def _button_caption(option):
@@ -230,9 +233,11 @@ def overwrite_choice(dialog, overwrite):
     def matches(option, words, ids):
         caption = _button_caption(option)
         return caption.startswith(words) or option.get("button") in ids
-    yes = next((o for o in options if matches(o, "是", (6,))), None)
-    no = next((o for o in options if matches(o, "否", (7, 2))), None)
-    return yes if overwrite else no
+    yes = [o for o in options if matches(o, "是", (6,)) and not o.get("disabled")]
+    no = [o for o in options if matches(o, "否", (7, 2)) and not o.get("disabled")]
+    if len(options) != 2 or len(yes) != 1 or len(no) != 1 or yes[0] is no[0]:
+        return None
+    return yes[0] if overwrite else no[0]
 
 
 def answer_file_dialog(path, overwrite, dialog=None):
@@ -243,6 +248,10 @@ def answer_file_dialog(path, overwrite, dialog=None):
         return response
     after = response.get("dialog")
     if after and after.get("via") == "windows" and after.get("kind") == "message":
+        body = after.get("text") or ""
+        if path.name.casefold() not in body.casefold() or not any(
+                term in body for term in ("替换", "覆盖", "已存在", "取代")):
+            return fail("game_fault", "未核实指定文件的覆盖提示，未选择", dialog=after)
         pick = overwrite_choice(after, overwrite)
         if not pick:
             return fail("illegal", "Windows 对话框问了一个不认识的问题", dialog=after)
@@ -282,7 +291,7 @@ def save_game(path, overwrite=False, connect_s=10.0):
     if not message:
         return fail("timeout", "保存后游戏没有显示消息")
     title = message.get("title") or ""
-    answered = press_ok(message)
+    answered = press_ok(message, "存档完毕")
     if not answered.get("ok"):
         return answered
     if not wait_dialog_gone("存档完毕", 5):
@@ -330,7 +339,7 @@ def load_game(path, connect_s=10.0):
     if not message:
         return fail("timeout", "读取后游戏没有显示消息")
     title = message.get("title") or ""
-    answered = press_ok(message)
+    answered = press_ok(message, "困难程度")
     if not answered.get("ok"):
         return answered
     if not title.startswith("困难程度"):
@@ -352,8 +361,16 @@ def to_main_menu(timeout_s=60):
             return dialog
         if dialog:
             # Setup lists put OK first. Accepting it would advance setup again.
-            choice = (option_with(dialog, "取消") or option_with(dialog, "确定")
-                      or next(iter(dialog.get("options") or []), None))
+            choices = dialog.get("options") or []
+            # A game row, an OS confirmation or a new strategy prompt must
+            # never be treated as the default answer to an earlier step.
+            buttons = [o for o in choices if not o.get("disabled") and "id" not in o]
+            cancel = [o for o in buttons if o.get("text") == "取消"]
+            choice = cancel[0] if len(cancel) == 1 else None
+            if len(choices) == len(buttons) == 1 and buttons[0].get("text") == "确定":
+                choice = buttons[0]
+            if not choice or dialog.get("via") != "game":
+                return None
             if choice:
                 result = choose(target(dialog, option=choice["index"]))
                 if not result.get("ok") or result.get("changed") is False:
@@ -386,6 +403,23 @@ def game_running():
     return None if pids is None or len(pids) > 1 else bool(pids)
 
 
+def quit_confirmation(dialog):
+    """The list may also expose an OK button. Never count it as a choice."""
+    if (not dialog or dialog.get("via") != "game" or dialog.get("kind") != "list"
+            or not dialog.get("dialog_id") or dialog.get("edits")
+            or (dialog.get("title") or "").strip() != "确认"
+            or (dialog.get("text") or "").strip() not in ("您确定要放弃了吗?", "您确定要放弃了吗？")):
+        return False
+    options = dialog.get("options") or []
+    rows = [o for o in options if "id" in o]
+    buttons = [o for o in options if "id" not in o]
+    return (len(rows) == 2 and {o.get("text") for o in rows} == {"是", "否"}
+            and all(type(o.get("id")) is int for o in rows)
+            and len({o["id"] for o in rows}) == 2
+            and [o.get("text") for o in buttons] in ([], ["确定"])
+            and all(o.get("index") == i and not o.get("disabled") for i, o in enumerate(options)))
+
+
 def quit_game(exit_program=False, connect_s=10.0):
     """Game > 离开游戏 and 是 at 确认; with exit_program, then 取消 on the main
     menu, which closes the game."""
@@ -396,8 +430,8 @@ def quit_game(exit_program=False, connect_s=10.0):
         posted = transact({"op": "act", "name": "quit_game"}, connect_s=connect_s)
         if not posted.get("ok"):
             return posted
-        confirm = wait_dialog(lambda d: option_with(d, "是") is not None, 15)
-        if not confirm:
+        confirm = wait_dialog(lambda d: d.get("via") == "game", 15)
+        if not quit_confirmation(confirm):
             return fail("game_fault", "游戏没有问是否离开")
         answered = choose(target(confirm, text="是"))
         if not answered.get("ok"):

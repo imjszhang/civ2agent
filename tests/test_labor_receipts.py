@@ -1,4 +1,4 @@
-"""A city refresh, a queued click and a verified result are distinct events."""
+"""A city refresh, a handler call and a verified result are distinct events."""
 import copy
 import unittest
 from unittest.mock import patch
@@ -54,7 +54,7 @@ class LaborReceipts(unittest.TestCase):
             if not success:
                 reply.pop("city")
                 reply.update(ok=False, error="game_fault", reason="opaque")
-                reply["labor_attempt"].update(input="none", stage="down")
+                reply["labor_attempt"].update(input="none", stage="ready")
             if mutate:
                 mutate(reply)
             # Exercise the real transport filtering of the per-call id.
@@ -70,7 +70,7 @@ class LaborReceipts(unittest.TestCase):
         self.assertNotIn("id", out)
         return out
 
-    def test_exact_delta_needs_the_matching_pair(self):
+    def test_exact_delta_needs_the_matching_handler_return(self):
         self.assertTrue(board.complete_snapshot(reassigned()))
         result = self.exercise(success=True, after=reassigned())
         self.assertEqual((result["effect"], result["action_applied"]), ("applied", True))
@@ -86,7 +86,7 @@ class LaborReceipts(unittest.TestCase):
         self.assertEqual(len(record_check.unresolved(archive_rows(out))), 1)
 
     def test_no_target_input_and_fresh_unchanged_public_view(self):
-        for stage in ("window", "point", "down"):
+        for stage in ("owner", "point", "ready"):
             with self.subTest(stage=stage):
                 before = dict(sample(), lease=dict(client="player", idle_s=2))
                 after = dict(sample(), lease=dict(client="player", idle_s=1))
@@ -126,8 +126,8 @@ class LaborReceipts(unittest.TestCase):
             self.assert_unknown(self.exercise(before=state))
 
     def test_stage_and_input_are_independent_of_visible_state(self):
-        for stage, sent, closed in (("workers", "none", True), ("close", "paired", False),
-                                    ("down", "none", False), ("up", "down", False)):
+        for stage, sent, closed in (("workers", "none", True), ("close", "returned", False),
+                                    ("ready", "none", False), ("call", "entered", False)):
             def change(r):
                 r["labor_attempt"].update(stage=stage, input=sent, closed=closed)
                 if sent != "none":
@@ -139,7 +139,9 @@ class LaborReceipts(unittest.TestCase):
         self.assert_unknown(self.exercise(mutate=lambda r: r.pop("labor_attempt")))
 
     def test_forged_or_misbound_native_reply(self):
-        bad = [lambda r: r.pop("id"), lambda r: r.update(id=r["id"] + 1),
+        bad = [lambda r: r.pop("id"), lambda r: r.pop("action_path"),
+               lambda r: r.update(action_path="game_move"),
+               lambda r: r["labor_attempt"].update(v=1,input="paired"), lambda r: r.update(id=r["id"] + 1),
                lambda r: r.update(labor_verified=True), lambda r: r.update(error="labor_blocked"),
                lambda r: r.update(dispatched=False), lambda r: r.update(effect="blocked"),
                lambda r: r.update(error="illegal")]

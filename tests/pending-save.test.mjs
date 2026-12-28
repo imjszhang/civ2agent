@@ -25,7 +25,7 @@ function simulated(recordMode='managed') {
     player_view:1,tiles:[],units:[],cities:[],civ:{}});
   audit.onSession('session');
   emit('server_info',{access:'player',player_view:1,protocol:6,execution_records:2,lifecycle_receipts:1,
-    game_reports:2,lease_timing:1,turn_progress:1,record_mode:recordMode});
+    game_reports:2,lease_timing:1,turn_progress:1,action_paths:1,record_mode:recordMode});
   emit('claim',{client:runId,lease});
   const request_id=randomUUID();
   emit('start_game',{...identity,request_id,turn:1,player_view:1,checkpoint:save(1),receipt_source:'wire'},
@@ -140,9 +140,9 @@ for(const mode of ['generic','managed']){
       const parameters={city:22,x:78,y:96,assignment:'entertain'};
       if(mode==='managed') audit.registered({id,instance_id,turn:1,action:'labor',parameters,action_request_id:request_id});
       audit.onTool('labor','started',windowBinding('labor',{...parameters,id,instance_id,turn:1,lease:'held',request_id,...bind}));
-      const p={v:1,game_pid:7,turn:1,...parameters,stage:'point',input:'none',closed:true};
+      const p={v:2,game_pid:7,turn:1,...parameters,stage:'point',input:'none',closed:true};
       audit.onTool('labor','completed',{...clear,session_id:id,instance_id,game_pid:7,request_id,turn_before:1,
-        turn_after:1,turn_advanced:false,record_seq:2,raw_ok:false,ok:false,error:'labor_blocked',raw_error:'game_fault',
+        turn_after:1,turn_advanced:false,record_seq:2,raw_ok:false,ok:false,action_path:'game_resources',error:'labor_blocked',raw_error:'game_fault',
         dispatched:false,effect:'blocked',acknowledgement:false,requires_response:false,recovery_required:false,
         action_applied:false,pending_action:null,labor_attempt:p,labor_verified:true,...patch});
       const {city,...labor}=p;

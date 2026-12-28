@@ -38,9 +38,9 @@ def city_view(working=True):
 
 def labor_success(wire):
     target = {k: wire[k] for k in ("city", "x", "y", "assignment")}
-    proof = dict(target, v=1, game_pid=wire["expected_pid"], turn=wire["expected_turn"],
-                 input="paired", stage="done", closed=True)
-    return dict(ok=True, id=wire["id"], city=wire["city"], labor_attempt=proof)
+    proof = dict(target, v=2, game_pid=wire["expected_pid"], turn=wire["expected_turn"],
+                 input="returned", stage="done", closed=True)
+    return dict(ok=True, id=wire["id"], city=wire["city"], action_path="game_resources", labor_attempt=proof)
 
 
 # action, request fields, before, after

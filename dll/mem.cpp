@@ -156,6 +156,10 @@ int SehDlgChooseRow(int row) {
 int SehDlgSelectRow(void* dlg, const void* record) {
   __try {
     GameFn<FnDlgSelect>(kVaDlgSelectRow)(dlg, 0, record, 1);
+    // Selection may start a nested loop. Never close the replacement dialog.
+    if (TopPopup() != dlg || DialogPtr() != dlg ||
+        *reinterpret_cast<const void**>(static_cast<char*>(dlg) + kDlgListSelected) != record ||
+        (*reinterpret_cast<std::uint32_t*>(static_cast<char*>(dlg) + kDlgFlags) & kDlgClosing)) return 1;
     *reinterpret_cast<std::uint32_t*>(static_cast<char*>(dlg) + kDlgFlags) |= kDlgChoose;
     GameFn<FnDlgVoid>(kVaDlgClose)();
     return 0;
@@ -217,15 +221,6 @@ int ReadIntAt(std::uint32_t va) {
 int SehPediaClose() {
   __try {
     GameFn<void(__cdecl*)()>(kVaPediaClose)();
-    return 0;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return 1;
-  }
-}
-
-int SehPediaDismiss() {
-  __try {
-    GameFn<void(__cdecl*)()>(kVaPediaDismiss)();
     return 0;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return 1;
@@ -317,6 +312,41 @@ int MovesLeft(int unit) {
 int MoveUnit() {
   auto* cosmic = At<std::uint8_t>(kVaCosmic);
   return Readable(cosmic, 1) && *cosmic ? *cosmic : 3;
+}
+
+// Same entry as Civ2UIA's direction key with an active unit. Its return
+// value does not prove arrival. UnitFlow and the CLI inspect actual state.
+int SehMoveUnit(int unit, int direction) {
+  __try {
+    GameFn<int(__cdecl*)(int, int, unsigned char)>(kVaMoveUnit)(unit, direction, 3);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
+int SehCityScale(int zoom, int* width, int* height, int* left, int* top) {
+  __try {
+    auto scale = GameFn<int(__cdecl*)(int, int)>(kVaScaleByZoom);
+    auto inset = GameFn<int(__fastcall*)(void*, int, int)>(kVaCityScale);
+    auto* city = At<char>(kVaCityWindow);
+    *width = scale(64, zoom);
+    *height = scale(32, zoom);
+    *left = inset(city, 0, 5);
+    *top = inset(city, 0, 11);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
+}
+
+int SehCityResources(int x, int y) {
+  __try {
+    GameFn<void(__cdecl*)(int, int)>(kVaCityResourcesClicked)(x, y);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return 1;
+  }
 }
 
 int SehCityWindowShow(int city) {

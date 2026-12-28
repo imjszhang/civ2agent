@@ -91,6 +91,7 @@ struct SysDialog {
 struct TopFind {
   HWND enabled = nullptr;
   HWND disabled = nullptr;
+  bool ambiguous = false;
 };
 
 // A message box over the file dialog disables the file dialog; the enabled
@@ -102,7 +103,8 @@ BOOL CALLBACK FindTop(HWND hwnd, LPARAM lp) {
   if (ClassOf(hwnd) != kDialogClass) return TRUE;
   auto* find = reinterpret_cast<TopFind*>(lp);
   if (IsWindowEnabled(hwnd)) {
-    if (!find->enabled) find->enabled = hwnd;
+    if (find->enabled && find->enabled != hwnd) find->ambiguous = true;
+    else find->enabled = hwnd;
   } else if (!find->disabled) {
     find->disabled = hwnd;
   }
@@ -112,6 +114,7 @@ BOOL CALLBACK FindTop(HWND hwnd, LPARAM lp) {
 struct Controls {
   SysDialog* dialog;
   HWND first_edit = nullptr;
+  bool multiple_edits = false, multiple_names = false;
 };
 
 BOOL CALLBACK CollectControls(HWND hwnd, LPARAM lp) {
@@ -120,13 +123,15 @@ BOOL CALLBACK CollectControls(HWND hwnd, LPARAM lp) {
   std::wstring cls = ClassOf(hwnd);
   int id = GetDlgCtrlID(hwnd);
   if (cls == L"Edit") {
-    if (!c->first_edit) c->first_edit = hwnd;
+    if (c->first_edit) c->multiple_edits = true;
+    else c->first_edit = hwnd;
     // The Explorer dialog nests the box: Edit in ComboBox in ComboBoxEx32 (cmb13).
     HWND up = GetParent(hwnd);
     HWND up2 = up ? GetParent(up) : nullptr;
     bool named = id == kFileNameEdit || (up && GetDlgCtrlID(up) == kFileNameCombo) ||
                  (up2 && GetDlgCtrlID(up2) == kFileNameCombo);
-    if (named && !c->dialog->name_box) c->dialog->name_box = hwnd;
+    if (named && c->dialog->name_box) c->multiple_names = true;
+    else if (named) c->dialog->name_box = hwnd;
     return TRUE;
   }
   if (cls == L"Button") {
@@ -155,11 +160,12 @@ bool ReadSysDialog(SysDialog& out) {
   if (!hwnd) return false;
   out = {};
   out.hwnd = hwnd;
-  out.enabled = IsWindowEnabled(hwnd) != FALSE;
+  out.enabled = !find.ambiguous && IsWindowEnabled(hwnd) != FALSE;
   out.title = Utf8(Text(hwnd));
   Controls c{&out};
   EnumChildWindows(hwnd, CollectControls, reinterpret_cast<LPARAM>(&c));
-  if (!out.name_box) out.name_box = c.first_edit;
+  if (c.multiple_names || (!out.name_box && c.multiple_edits)) out.enabled = false;
+  if (!out.name_box && !c.multiple_edits) out.name_box = c.first_edit;
   out.file = out.name_box != nullptr;
   std::stable_sort(out.buttons.begin(), out.buttons.end(),
                    [](const Button& a, const Button& b) { return a.left < b.left; });
@@ -214,12 +220,16 @@ std::string SysDialogRespond(int option, const std::string& text, const std::str
   if (!text.empty()) {
     index = -1;
     for (size_t i = 0; i < d.buttons.size(); ++i) {
-      if (d.buttons[i].text == text) index = static_cast<int>(i);
+      if (d.buttons[i].text != text) continue;
+      if (index >= 0) return ErrJson("illegal", "同名按钮不唯一");
+      index = static_cast<int>(i);
     }
     if (index < 0) return ErrJson("illegal", "对话框上没有这个按钮");
   } else if (index < 0 && file) {
     for (size_t i = 0; i < d.buttons.size(); ++i) {
-      if (d.buttons[i].id == IDOK) index = static_cast<int>(i);
+      if (d.buttons[i].id != IDOK) continue;
+      if (index >= 0) return ErrJson("illegal", "文件确认按钮不唯一");
+      index = static_cast<int>(i);
     }
     if (index < 0) return ErrJson("no_dialog", "找不到保存或打开按钮");
   }
@@ -237,13 +247,22 @@ std::string SysDialogRespond(int option, const std::string& text, const std::str
     if (bytes <= 0 || lossy) return ErrJson("illegal", "文件名里有游戏不支持的字符");
     if (bytes > kGameNameBytes) return ErrJson("illegal", "文件名太长：游戏最多收 255 字节（一个汉字 2 字节）");
     DWORD_PTR done = 0;
-    SendMessageTimeoutW(d.name_box, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(name.c_str()), SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                        kSendTimeoutMs, &done);
-    if (Text(d.name_box) != name) return ErrJson("illegal", "文件名框没有收下这段文字");
+    if (!IsChild(d.hwnd, d.name_box) || !IsWindowEnabled(d.name_box) ||
+        !SendMessageTimeoutW(d.name_box, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(name.c_str()),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, kSendTimeoutMs, &done) || !done ||
+        Text(d.name_box) != name) return UnconfirmedJson("未核实文件名，未按确认");
   }
   // Posted, as a click is: a question the button raises (replace the file?)
   // must find this thread free to answer it.
-  PostMessageW(GetParent(button.hwnd), WM_COMMAND, MAKEWPARAM(button.id, BN_CLICKED),
-               reinterpret_cast<LPARAM>(button.hwnd));
+  SysDialog current;
+  if (!ReadSysDialog(current) || !current.enabled || current.hwnd != d.hwnd || current.title != d.title ||
+      current.name_box != d.name_box || current.message != d.message || index >= static_cast<int>(current.buttons.size()) ||
+      current.buttons[index].hwnd != button.hwnd || current.buttons[index].id != button.id ||
+      current.buttons[index].text != button.text || !current.buttons[index].enabled || !IsChild(d.hwnd, button.hwnd))
+    return UnconfirmedJson("系统窗口已变，未确认");
+  HWND parent = GetParent(button.hwnd);
+  if (!parent || (parent != d.hwnd && !IsChild(d.hwnd, parent)) ||
+      !PostMessageW(parent, WM_COMMAND, MAKEWPARAM(button.id, BN_CLICKED), reinterpret_cast<LPARAM>(button.hwnd)))
+    return UnconfirmedJson("文件操作消息未核实");
   return OkJson("\"index\":" + std::to_string(index) + ",\"text\":" + JsonString(button.text) + ",\"via\":\"windows\"");
 }

@@ -83,25 +83,6 @@ std::string NoticeJson() {
   return dlg ? "{" + DialogHeadJson(dlg) + "}" : "null";
 }
 
-BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp) {
-  auto* find = reinterpret_cast<MenuFind*>(lp);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
-  char buf[160] = {};
-  GetWindowTextA(hwnd, buf, 160);
-  if (strcmp(buf, find->title_a) != 0) return TRUE;
-  RECT rect{};
-  GetWindowRect(hwnd, &rect);
-  int area = (rect.right - rect.left) * (rect.bottom - rect.top);
-  if (area < 4000 || area > 900 * 700) return TRUE;
-  if (!find->hwnd || area < find->best_area) {
-    find->hwnd = hwnd;
-    find->best_area = area;
-  }
-  return TRUE;
-}
-
 // The checkbox array is allocated by the popup builder. The game reads
 // each live value here when OK is pressed, not from the original row flags.
 static char* CheckControl(char* base, int row) {
@@ -326,9 +307,21 @@ DialogChoices ChoicesFor(void* dlg) {
   return out;
 }
 
-static bool OwnedControl(HWND hwnd) {
+static bool OwnedControl(void* dlg, HWND hwnd) {
+  HWND parent = DialogWindow(dlg);
   DWORD owner = 0;
-  return hwnd && GetWindowThreadProcessId(hwnd, &owner) == GetCurrentThreadId() && owner == GetCurrentProcessId();
+  return parent && hwnd && IsChild(parent, hwnd) && GetWindowThreadProcessId(hwnd, &owner) == GetCurrentThreadId() &&
+         owner == GetCurrentProcessId();
+}
+
+static bool SamePopup(void* dlg) {
+  return TopPopup() == dlg && DialogPtr() == dlg && Readable(dlg, kDlgFlags + sizeof(std::uint32_t)) &&
+         !(*reinterpret_cast<std::uint32_t*>(static_cast<char*>(dlg) + kDlgFlags) & kDlgClosing);
+}
+
+static bool SelectedRow(void* dlg, const MenuChoice& choice) {
+  return SamePopup(dlg) && Readable(dlg, kDlgListSelected + sizeof(char*)) &&
+         *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgListSelected) == choice.record;
 }
 
 // Resolve and validate a system row before changing the active page. The
@@ -342,15 +335,24 @@ static std::string PickSystemRow(void* dlg, const MenuChoice& choice, const std:
   const char* control = *reinterpret_cast<const char* const*>(base + kDlgSysListControls + page * 4);
   if (!Readable(control, kControlHwnd + sizeof(HWND))) return ErrJson("no_dialog", "找不到列表控件");
   HWND list = *reinterpret_cast<const HWND*>(control + kControlHwnd);
-  if (!OwnedControl(list) || !IsWindowEnabled(list)) return ErrJson("no_dialog", "列表控件不可操作");
+  if (!OwnedControl(dlg, list) || !IsWindowEnabled(list)) return ErrJson("no_dialog", "列表控件不可操作");
   const char* text = *reinterpret_cast<const char* const*>(choice.record + kListText);
   const LPARAM label = reinterpret_cast<LPARAM>(text);
   LRESULT at = SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), label);
   if (at == LB_ERR || SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(at), label) != at)
     return ErrJson("unsupported", "系统列表无法唯一定位这一行");
+  const auto same_list = [&] {
+    return SamePopup(dlg) && OwnedControl(dlg, list) && IsWindowEnabled(list) &&
+           *reinterpret_cast<const char* const*>(base + kDlgSysListControls + page * 4) == control &&
+           Readable(control, kControlHwnd + sizeof(HWND)) &&
+           *reinterpret_cast<const HWND*>(control + kControlHwnd) == list;
+  };
+  if (!same_list()) return ErrJson("stale_dialog", "列表控件已变化");
   if (dual && SehDlgPickList(dlg, page)) return UnconfirmedJson("列表切换未确认");
-  if (SendMessageA(list, LB_SETCURSEL, static_cast<WPARAM>(at), 0) != at ||
-      SendMessageA(list, LB_GETCURSEL, 0, 0) != at || SehDlgSysListDone())
+  if (!same_list() || *reinterpret_cast<int*>(base + kDlgListPage) != page ||
+      SendMessageA(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), label) != at ||
+      !same_list() || SendMessageA(list, LB_SETCURSEL, static_cast<WPARAM>(at), 0) != at ||
+      !same_list() || SendMessageA(list, LB_GETCURSEL, 0, 0) != at || !same_list() || SehDlgSysListDone())
     return UnconfirmedJson("系统列表选择未确认");
   return OkJson(head + ",\"via\":\"game\"");
 }
@@ -373,8 +375,7 @@ std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string&
       auto* control = CheckControl(base, choice.row);
       if (!control) return ErrJson("no_dialog", "找不到复选框");
       HWND box = *reinterpret_cast<HWND*>(control + kControlHwnd);
-      DWORD owner = 0;
-      if (!GetWindowThreadProcessId(box, &owner) || owner != GetCurrentProcessId() || !IsWindowEnabled(box))
+      if (!OwnedControl(dlg, box) || !IsWindowEnabled(box))
         return ErrJson("illegal", "复选框未就绪或不可选");
       const bool checked = *reinterpret_cast<int*>(control + kCheckValue) != 0;
       if (checked != choice.checked) return ErrJson("stale_dialog", "复选框状态已变");
@@ -394,7 +395,8 @@ std::string AnswerNative(void* dlg, const MenuChoice& choice, const std::string&
         return ErrJson("stale_dialog", "选项所在列表已变化");
       if (flags & kDlgSystemListbox) return PickSystemRow(dlg, choice, head);
       if (SehDlgPickList(dlg, choice.page)) return UnconfirmedJson("列表切换未确认");
-      if (SehDlgHighlight(dlg, choice.record)) return UnconfirmedJson("列表选择未确认");
+      if (!SamePopup(dlg) || *reinterpret_cast<int*>(base + kDlgListPage) != choice.page ||
+          SehDlgHighlight(dlg, choice.record) || !SelectedRow(dlg, choice)) return UnconfirmedJson("列表选择未确认");
       return OkJson(head + ",\"via\":\"game\",\"selected\":true,\"list\":" + std::to_string(choice.page));
     }
     case Answer::Button:
@@ -427,7 +429,7 @@ std::string DialogEditsJson(void* dlg) {
   for (int i = 0; i < edits; ++i) {
     HWND hwnd = *reinterpret_cast<const HWND*>(controls + i * kEditControlStride + kControlHwnd);
     char buf[256] = {};
-    if (OwnedControl(hwnd)) GetWindowTextA(hwnd, buf, sizeof(buf));
+    if (OwnedControl(dlg, hwnd)) GetWindowTextA(hwnd, buf, sizeof(buf));
     if (i) out += ',';
     out += "{\"index\":" + std::to_string(i) + ",\"text\":" + JsonString(ReadGameText(buf, sizeof(buf) - 1)) + "}";
   }
@@ -522,7 +524,7 @@ std::string SetDialogEdits(void* dlg, const std::vector<std::string>& utf8) {
   for (size_t i = 0; i < utf8.size(); ++i) {
     const char* control = controls + i * kEditControlStride;
     HWND hwnd = *reinterpret_cast<const HWND*>(control + kControlHwnd);
-    if (!OwnedControl(hwnd)) return ErrJson("no_dialog", "输入框还没画出来，稍后再试");
+    if (!SamePopup(dlg) || !OwnedControl(dlg, hwnd) || !IsWindowEnabled(hwnd)) return ErrJson("no_dialog", "输入框还没画出来，稍后再试");
     std::string text;
     if (!ToGameText(utf8[i], text)) return ErrJson("illegal", "输入的文字里有游戏不支持的字符");
     // Typing stops at the box's limit (15 bytes for a city name), but
@@ -537,11 +539,20 @@ std::string SetDialogEdits(void* dlg, const std::vector<std::string>& utf8) {
     if (!EditAccepts(control, text)) return ErrJson("illegal", "输入框不接受其中的字符");
     typed.push_back({hwnd, text});
   }
-  for (const auto& [hwnd, text] : typed) {
-    SendMessageA(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+  for (size_t i = 0; i < typed.size(); ++i) {
+    HWND hwnd = typed[i].first;
+    const auto& text = typed[i].second;
+    auto same_edit = [&] {
+      return SamePopup(dlg) && OwnedControl(dlg, hwnd) && IsWindowEnabled(hwnd) &&
+             *reinterpret_cast<const char* const*>(base + kDlgEditControls) == controls &&
+             Readable(controls, (i + 1) * kEditControlStride) &&
+             *reinterpret_cast<const HWND*>(controls + i * kEditControlStride + kControlHwnd) == hwnd;
+    };
+    if (!same_edit() || !SendMessageA(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str())) || !same_edit())
+      return UnconfirmedJson("输入控件发生变化，未继续提交");
     char back[256] = {};
     GetWindowTextA(hwnd, back, sizeof(back));
-    if (text != back) return UnconfirmedJson("输入内容未确认，请检查当前窗口");
+    if (text != back || !same_edit()) return UnconfirmedJson("输入内容未确认，请检查当前窗口");
   }
   return {};
 }
@@ -577,12 +588,18 @@ std::string ClickMenuOption(int index, const std::string& text, const std::vecto
   // Pressing 确定 by itself still commits whatever was already highlighted.
   if (ResearchDialog(dlg) && choice.answer == Answer::ListRow) {
     if (choice.disabled) return ErrJson("illegal", "这一行不可选");
-    *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgListSelected) = choice.record;
+    if (!SamePopup(dlg)) return ErrJson("no_dialog", "科研选择窗口已变化");
+    if (SehDlgHighlight(dlg, choice.record) || !SelectedRow(dlg, choice))
+      return UnconfirmedJson("科研选项高亮未确认");
     return OkJson(head + ",\"via\":\"game\",\"selected\":true");
   }
   if (ResearchDialog(dlg) && choice.answer == Answer::Button && choice.std_type == kStdButtonOk) {
     const char* rec = *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgListSelected);
-    if (!rec) return ErrJson("illegal", "还没有选中科技，先点科技名再确定");
+    bool selectable = false;
+    for (const auto& row : choices)
+      if (row.answer == Answer::ListRow && rec && row.record == rec && !row.disabled) selectable = true;
+    if (!SamePopup(dlg) || !selectable || choice.disabled)
+      return ErrJson("illegal", "还没有选中可用科技，先点科技名再确定");
     if (SehDlgSelectRow(dlg, rec)) return UnconfirmedJson("对话框处理函数异常");
     return OkJson(head + ",\"via\":\"game\"");
   }

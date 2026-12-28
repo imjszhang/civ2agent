@@ -48,14 +48,10 @@ int DirectionTo(int ux, int uy, int tx, int ty) {
   if (!Readable(dxs, 8) || !Readable(dys, 8)) return -1;
   auto* map = MapH();
   if (!Readable(map, sizeof(*map))) return -1;
-  int widths[2] = {map->size_x, map->size_x * 2};
-  int nwidth = map->flat ? 1 : 2;
-  for (int w = 0; w < nwidth; ++w) {
-    int dx = map->flat ? (tx - ux) : NormalizeDelta(tx - ux, widths[w]);
-    int dy = ty - uy;
-    for (int dir = 0; dir < 8; ++dir) {
-      if (dxs[dir] == dx && dys[dir] == dy) return dir;
-    }
+  if (!ValidPosition(*map, ux, uy) || !ValidPosition(*map, tx, ty)) return -1;
+  const int dx = map->flat ? tx - ux : NormalizeDelta(tx - ux, map->size_x);
+  for (int dir = 0; dir < 8; ++dir) {
+    if (dxs[dir] == dx && dys[dir] == ty - uy) return dir;
   }
   return -1;
 }

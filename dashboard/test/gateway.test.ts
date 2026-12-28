@@ -899,9 +899,9 @@ test("restart needs a fresh read of the independently running process under the 
 
 test("only a verified labor refusal can clear a failed city visit", async () => {
   const args={city:2,x:130,y:90,assignment:"entertain",turn:89};
-  const attempt={...args,v:1,game_pid:123,input:"none",stage:"down",closed:true};
+  const attempt={...args,v:2,game_pid:123,input:"none",stage:"ready",closed:true};
   const safe={ok:false,raw_ok:false,raw_error:"game_fault",error:"labor_blocked",effect:"blocked",game_pid:123,
-    labor_attempt:attempt,labor_verified:true,turn_before:89,turn_after:89,dispatched:false,action_applied:false,
+    action_path:"game_resources",labor_attempt:attempt,labor_verified:true,turn_before:89,turn_after:89,dispatched:false,action_applied:false,
     turn_advanced:false,acknowledgement:false,requires_response:false,dialog_id:null,dialog:null,city_window:null,
     tax_window:null,pending_action:null};
   for(const patch of [{},{labor_verified:false},{dialog_id:"123-1"},{turn_after:90},{error:"game_fault"},

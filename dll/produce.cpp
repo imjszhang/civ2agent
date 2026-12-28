@@ -97,8 +97,8 @@ static bool SameRun(int run) {
 static std::string ProduceResult(std::string result, const char* stage, bool closed = false) {
   const auto& p = g_produce;
   if (p.labor.bit) {
-    const char* input = p.input == LaborInput::None ? "none" : p.input == LaborInput::Down ? "down" : "paired";
-    result.insert(1, R"("labor_attempt":{"v":1,"city":)" + std::to_string(p.city) +
+    const char* input = p.input == LaborInput::None ? "none" : p.input == LaborInput::Entered ? "entered" : "returned";
+    result.insert(1, R"("labor_attempt":{"v":2,"city":)" + std::to_string(p.city) +
                          R"(,"game_pid":)" + std::to_string(GetCurrentProcessId()) +
                          R"(,"turn":)" + std::to_string(MatchLive() ? G()->turn : -1) +
                          R"(,"x":)" + std::to_string(p.tile_x) + R"(,"y":)" + std::to_string(p.tile_y) +
@@ -180,62 +180,60 @@ static LaborTarget PrepareLabor(const ActArgs& a) {
   return {};
 }
 
-struct CityPick {
-  HWND only = nullptr;
-  int count = 0;
-};
-static BOOL CALLBACK PickLaborWindow(HWND window, LPARAM param) {
-  char cls[64]{};
-  RECT r{};
-  if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() || !IsWindowVisible(window) ||
-      !IsWindowEnabled(window) || !GetClassNameA(window, cls, sizeof cls) || strcmp(cls, "MSWindowClass") ||
-      !GetWindowRect(window, &r) || r.right - r.left != 976 || r.bottom - r.top != 680) return TRUE;
-  auto& pick = *reinterpret_cast<CityPick*>(param);
-  ++pick.count;
-  pick.only = window;
-  return TRUE;
-}
-
-// No refusal in this function can attest to an unchanged city. Even
-// before DOWN, opening and closing the city may have affected workers.
-static std::string PostLabor(const LaborTarget& target) {
+// The original city resource action, including the game's own occupied
+// tile and specialist rules. Never call SetWorker/SetSpecialist or click a
+// different target after an uncertain return.
+static std::string AssignLabor(const LaborTarget& target) {
   const auto& city = Cities()[g_produce.city];
   if (!g_produce.visit.SameWorkers(city) || !!(city.workers & target.bit) != target.release)
     return CloseAndFinish(ErrJson("game_fault", "打开城市后工作分配与预期不符"), "workers");
   if (CityWindowLocked() || GameTaxWindowOpen())
-    return FinishProduce(UnconfirmedJson("城市窗口被锁定，未点击"), "lock");
-  if (!BackgroundDesktop()) return FinishProduce(UnconfirmedJson("游戏已不在后台，未点击"), "desktop");
-  CityPick pick;
-  HWND main = MainWindow();
-  if (main) EnumChildWindows(main, PickLaborWindow, reinterpret_cast<LPARAM>(&pick));
-  RECT r{};
-  if (pick.count != 1 || !GetWindowRect(pick.only, &r))
-    return CloseAndFinish(ErrJson("game_fault", "未找到唯一的城市资源图窗口"), "window");
-  POINT pt{r.left + target.x, r.top + target.y};
-  if (!ScreenToClient(pick.only, &pt) || !GetClientRect(pick.only, &r) || !PtInRect(&r, pt) ||
-      ChildWindowFromPointEx(pick.only, pt, CWP_SKIPINVISIBLE) != pick.only)
-    return CloseAndFinish(ErrJson("game_fault", "无法核对资源图工作格位置"), "point");
-  // Both messages are delivered only to this same-thread child. No cursor
-  // movement, foreground activation, desktop input or keyboard fallback.
-  const auto point = MAKELPARAM(pt.x, pt.y);
-#if defined(CIV2_TEST_LABOR_REFUSE_ONCE) || defined(CIV2_TEST_LABOR_HALF_ONCE)
-  static bool injected = false;
-  if (!injected) {
-    injected = true;
-#ifdef CIV2_TEST_LABOR_HALF_ONCE
-    g_produce.input = LaborInput::Down;
-#endif
-  } else
-#endif
-  {
-    g_produce.input = PostLaborPair([&](bool down) {
-      return PostMessageA(pick.only, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0, point) != FALSE;
-    });
+    return FinishProduce(UnconfirmedJson("城市窗口被锁定，未调工"), "lock");
+  if (!BackgroundDesktop()) return FinishProduce(UnconfirmedJson("游戏已不在后台"), "desktop");
+  auto* window = At<char>(kVaCityWindow);
+  const HWND owned = CityWindow();
+  if (!owned || !Readable(window, kCityWinResourceMap + sizeof(RECT))) {
+    if (GetTickCount() - g_produce.at < 1200) {
+      KeepPumping(GetTickCount());
+      return {};
+    }
+    return CloseAndFinish(ErrJson("game_fault", "无法核实本城窗口身份"), "owner");
   }
-  if (g_produce.input == LaborInput::None)
-    return CloseAndFinish(ErrJson("game_fault", "工作格按下消息未能入队"), "down");
-  if (g_produce.input == LaborInput::Down)
-    return FinishProduce(UnconfirmedJson("工作格抬起消息未能入队"), "up");
+  const int size = *reinterpret_cast<int*>(window + kCityWinSize);
+  const int zoom = *reinterpret_cast<int*>(window + kCityWinZoom);
+  const auto area = *reinterpret_cast<RECT*>(window + kCityWinResources);
+  const auto map = *reinterpret_cast<RECT*>(window + kCityWinResourceMap);
+  ResourceLayout layout{int(area.left), int(area.top), int(area.right), int(area.bottom)};
+  int x = 0, y = 0;
+  if (size < 1 || size > 3 || zoom < -7 || zoom > 8 ||
+      SehCityScale(zoom, &layout.width, &layout.height, &layout.inset_x, &layout.inset_y) ||
+      !layout.Center(target, x, y) || !PtInRect(&map, POINT{x,y}))
+    return CloseAndFinish(ErrJson("game_fault", "未核实资源图与工作格"), "point");
+  if (DialogPtr() || GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen()) return HandOffProduce();
+  if (!SameVisit() || !g_produce.visit.SameWorkers(Cities()[g_produce.city]) ||
+      OpenCityWindow() != g_produce.city || CityWindow() != owned || CityWindowLocked() ||
+      GameTaxWindowOpen() || !BackgroundDesktop())
+    return FinishProduce(UnconfirmedJson("调工目标城市已发生变化"), "city");
+#if defined(CIV2_TEST_LABOR_REFUSE_ONCE) || defined(CIV2_TEST_LABOR_LOST_RETURN_ONCE)
+  static bool injected = false;
+  const bool inject = !injected;
+  injected = true;
+#ifdef CIV2_TEST_LABOR_REFUSE_ONCE
+  if (inject) return CloseAndFinish(ErrJson("game_fault", "测试调工未派发"), "ready");
+#endif
+#endif
+  // Set the phase before a re-entrant handler. A nested popup takes over
+  // the original request and must never dispatch the worker change again.
+  const int run = g_produce.run;
+  g_produce.stage = ProduceStage::Assigning;
+  g_produce.input = LaborInput::Entered;
+  int fault = SehCityResources(x, y);
+#ifdef CIV2_TEST_LABOR_LOST_RETURN_ONCE
+  if (inject) fault = 1;  // disposable fixture, simulate a lost return
+#endif
+  if (!SameRun(run)) return {};
+  if (fault) return CloseAndFinish(UnconfirmedJson("调工处理未确认返回"), "call");
+  g_produce.input = LaborInput::Returned;
   g_produce.stage = ProduceStage::Assigned;
   g_produce.at = GetTickCount();
   KeepPumping(g_produce.at);
@@ -308,10 +306,9 @@ std::string PollProduce() {
       break;
     case ProduceStage::Opened: {
       if (dlg) return HandOffProduce();
-      if (now - g_produce.at < kProduceStepMs) break;
       if (OpenCityWindow() != g_produce.city) return FinishProduce(ErrJson("game_fault", "城市窗口已经关了"));
       if (GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen()) return HandOffProduce();
-      if (g_produce.labor.bit) return PostLabor(g_produce.labor);
+      if (g_produce.labor.bit) return AssignLabor(g_produce.labor);
       // Change runs the list's own loop; PollProduce answers it from there
       // (Picking, Picked) and the call returns once the list has closed.
       g_produce.stage = ProduceStage::Picking;
@@ -325,9 +322,11 @@ std::string PollProduce() {
       g_produce.at = now;
       break;
     }
+    case ProduceStage::Assigning:
+      if (dlg || GameModalScreenOpen()) return HandOffProduce();
+      return {};
     case ProduceStage::Assigned: {
       if (dlg || GameModalScreenOpen()) return HandOffProduce();
-      if (now - g_produce.at < kProduceStepMs) break;
       return CloseAndFinish(OkJson("\"city\":" + std::to_string(g_produce.city)));
     }
     case ProduceStage::Closing:

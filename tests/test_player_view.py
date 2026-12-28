@@ -152,6 +152,10 @@ class PlayerReads(unittest.TestCase):
         self.assertFalse(board.complete_snapshot(old))
         self.assertEqual(receive("snapshot", old)["error"], "protocol_mismatch")
         hello = dict(ok=True, player_view=1, protocol=6)
+        self.assertEqual(receive("hello", hello)["error"], "protocol_mismatch")
+        for invalid in (True, 0, "1", 2):
+            self.assertEqual(receive("hello", dict(hello, action_paths=invalid))["error"], "protocol_mismatch")
+        hello["action_paths"] = 1
         self.assertEqual(receive("hello", hello), hello)
         self.assertEqual(receive("hello", dict(hello, player_view=True))["error"], "protocol_mismatch")
 

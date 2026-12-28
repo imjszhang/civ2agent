@@ -9,7 +9,7 @@ namespace detail {
 ModalKind CurrentModal() {
   if (!MatchLive()) return ModalKind::None;
   if (ReadIntAt(kVaViewWindow + kViewOpen) > 0) return ModalKind::View;
-  if (ReadIntAt(kVaPediaStage) != 0 || ReadIntAt(kVaPediaLive) != 0) return ModalKind::Pedia;
+  if (PediaWindow()) return ModalKind::Pedia;
   return ModalKind::None;
 }
 
@@ -165,14 +165,14 @@ std::string ModalScreenJson() {
 
 std::string CloseModalScreen(ModalKind kind) {
   if (kind == ModalKind::Pedia) {
-    if (SehPediaClose()) return ErrJson("game_fault", "关闭科技页时出错");
-    if (auto* stage = At<int>(kVaPediaStage); Readable(stage, sizeof(int))) *stage = 0;
-    if (SehPediaDismiss()) return ErrJson("game_fault", "关闭科技页时出错");
+    HWND owner = PediaWindow();
+    if (!owner || DialogPtr()) return ErrJson("no_dialog", "当前科技页已经变化");
+    if (SehPediaClose() || PediaWindow() == owner) return UnconfirmedJson("关闭科技页未确认");
     return OkJson(std::string("\"index\":0,\"text\":") + JsonString("关闭") + ",\"via\":\"game\",\"changed\":true,\"dialog\":" +
                   DialogJson());
   }
   if (kind == ModalKind::View) {
-    if (SehViewClose()) return ErrJson("game_fault", "关闭情报页时出错");
+    if (SehViewClose()) return UnconfirmedJson("关闭情报页未确认");
     return OkJson(std::string("\"index\":0,\"text\":") + JsonString("关闭") + ",\"via\":\"game\",\"changed\":true,\"dialog\":" +
                   DialogJson());
   }
@@ -181,8 +181,8 @@ std::string CloseModalScreen(ModalKind kind) {
 
 // Bind the live top of the modal stack to its owner and window. The
 // multimedia notification window can stay hidden during an entire movie.
-static char* TopView() {
-  if (!g_base || !MatchLive()) return nullptr;
+static char* RunningView() {
+  if (!g_base || !g_hash_ok) return nullptr;
   const int depth = ReadIntAt(kVaModalDepth);
   auto** stack = At<char*>(kVaModalStack);
   if (depth < 0 || depth > 14 || !Readable(stack, 16 * sizeof(char*))) return nullptr;
@@ -192,6 +192,8 @@ static char* TopView() {
   return modal;
 }
 
+static char* TopView() { return MatchLive() ? RunningView() : nullptr; }
+
 static HWND ViewWindow(char* modal) {
   if (!modal) return nullptr;
   auto* win = *reinterpret_cast<char**>(modal + kModalWindowObj);
@@ -199,9 +201,30 @@ static HWND ViewWindow(char* modal) {
   HWND hwnd = *reinterpret_cast<HWND*>(win + kWindowHwnd);
   char cls[40]{};
   DWORD owner = 0;
-  if (!GetWindowThreadProcessId(hwnd, &owner) || owner != GetCurrentProcessId() || !IsWindowVisible(hwnd) ||
+  if (GetWindowThreadProcessId(hwnd, &owner) != GetCurrentThreadId() || owner != GetCurrentProcessId() || !IsWindowVisible(hwnd) ||
       !GetClassNameA(hwnd, cls, sizeof(cls)) || strcmp(cls, "MSWindowClass") != 0) return nullptr;
   return hwnd;
+}
+
+// The startup multimedia HWND may stay hidden. Consult only the top
+// running view on the verified game thread. Never wake other controls.
+bool SkipOpeningMovie() {
+  if (MatchLive() || TopPopup() || g_pending.intro) return true;
+  auto* view = RunningView();
+  HWND film = ViewWindow(view);
+  if (!film || !IsWindowEnabled(film) || GetMenu(film) || !MainWindow() ||
+      GetWindowThreadProcessId(film, nullptr) != GetCurrentThreadId() ||
+      *reinterpret_cast<void**>(view + kModalHandler) != nullptr ||
+      *reinterpret_cast<void**>(view + kModalLeftHandler) != At<void>(kVaIntroClick) ||
+      GetWindow(film, GW_CHILD) || GetWindowTextLengthW(film) ||
+      ReadIntAt(kVaModalDepth) != 0 || film == MainWindow()) return true;
+  g_pending.intro = film;
+  __try {
+    GameFn<void(__cdecl*)()>(kVaIntroClick)();
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
 }
 
 static bool OwnedView(char* modal, std::uint32_t slot, int offset) {
@@ -304,61 +327,27 @@ HWND CouncilHwnd(void* modal) {
   return ViewWindow(static_cast<char*>(modal));
 }
 
-BOOL CALLBACK CollectCouncilChild(HWND hwnd, LPARAM lp) {
-  auto* pick = reinterpret_cast<CouncilPick*>(lp);
-  if (!IsWindowVisible(hwnd)) return TRUE;
-  char cls[40] = {};
-  GetClassNameA(hwnd, cls, sizeof(cls));
-  if (strcmp(cls, "MSControlClass") != 0) return TRUE;
-  RECT rect{};
-  if (!GetWindowRect(hwnd, &rect)) return TRUE;
-  int width = rect.right - rect.left;
-  int height = rect.bottom - rect.top;
-  if (width < 8 || height < 8) return TRUE;
-  if (pick->count >= pick->cap) {
-    pick->overflow = true;
-    return FALSE;
-  }
-  CouncilButton& button = pick->out[pick->count++];
-  button.hwnd = hwnd;
-  button.left = rect.left;
-  button.top = rect.top;
-  button.right = rect.right;
-  button.bottom = rect.bottom;
-  char name[80] = {};
-  GetWindowTextA(hwnd, name, sizeof(name));
-  button.text = ReadGameText(name, 60);
-  return TRUE;
-}
-
 int CouncilButtons(CouncilButton* out, int cap) {
-  void* modal = CouncilModal();
-  if (!modal || cap < 1) return 0;
-  CouncilPick pick{out, 0, cap};
-  EnumChildWindows(CouncilHwnd(modal), CollectCouncilChild, reinterpret_cast<LPARAM>(&pick));
-  std::sort(out, out + pick.count, [](const CouncilButton& a, const CouncilButton& b) {
-    if (a.top / 8 != b.top / 8) return a.top < b.top;
-    return a.left < b.left;
-  });
-  // Match the actual controls installed by the game. The painted captions
-  // aren't window text, and the member offsets aren't in visual order.
+  auto* modal = static_cast<char*>(CouncilModal());
+  HWND parent = CouncilHwnd(modal);
+  if (!out || cap < 6 || !parent) return 0;
+  // The member table is in callback order. A painted caption or a new
+  // unrelated child window cannot change the mapping of a council action.
   static const char* names[] = {"军事", "科技", "贸易", "外交", "态度", "取消"};
-  auto* view = static_cast<char*>(modal) - kCouncilModal;
-  if (pick.overflow || pick.count != 6) return 0;
-  bool seen[6]{};
-  for (int i = 0; i < pick.count; ++i) {
-    for (int n = 0; n < 6; ++n) {
-      auto* control = view + kCouncilButtons[n];
-      if (*reinterpret_cast<HWND*>(control + kControlHwnd) != out[i].hwnd) continue;
-      if (seen[n] || *reinterpret_cast<void**>(control + 0x30) != At<void>(kVaCouncilAnswer)) return 0;
-      seen[n] = true;
-      out[i].control_id = n == 5 ? kCouncilCancel : n;
-      if (out[i].text.empty()) out[i].text = names[n];
-      break;
-    }
-    if (out[i].control_id < 0) return 0;
+  auto* view = modal - kCouncilModal;
+  for (int n = 0; n < 6; ++n) {
+    auto* control = view + kCouncilButtons[n];
+    HWND hwnd = *reinterpret_cast<HWND*>(control + kControlHwnd);
+    DWORD pid = 0;
+    char cls[40]{};
+    if (!hwnd || !IsChild(parent, hwnd) || !IsWindowVisible(hwnd) ||
+        GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId() || pid != GetCurrentProcessId() ||
+        !GetClassNameA(hwnd, cls, sizeof(cls)) || strcmp(cls, "MSControlClass") != 0 ||
+        *reinterpret_cast<void**>(control + 0x30) != At<void>(kVaCouncilAnswer)) return 0;
+    for (int prior = 0; prior < n; ++prior) if (out[prior].hwnd == hwnd) return 0;
+    out[n] = {hwnd, n == 5 ? kCouncilCancel : n, names[n]};
   }
-  return pick.count;
+  return 6;
 }
 
 static int Speaker(char* view) {

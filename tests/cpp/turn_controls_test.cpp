@@ -1,5 +1,7 @@
 #include "turn_controls.h"
 #include "labor.h"
+#include "operation.h"
+#include <set>
 
 #include <iostream>
 
@@ -15,7 +17,7 @@ int main() {
   CHECK(!ResourceDiamond(0,0,1,5,true).bit && !ResourceDiamond(3,3,1,5,true).bit);
   CHECK(!ResourceDiamond(1,2,1,5,true).bit && !ResourceDiamond(2,0,21,5,true).bit);
   auto t = ResourceDiamond(2,0,1,5,true);
-  CHECK(t.x==234 && t.y==237 && t.bit==2 && t.city_id==5 && t.release);
+  CHECK(t.dx==2 && t.dy==0 && t.bit==2 && t.city_id==5 && t.release);
   City city{};
   city.id = 5;
   city.x = 2;
@@ -39,13 +41,26 @@ int main() {
   city.workers = t.bit;
   city.specialists = 1;
   CHECK(!visit.SameWorkers(city));
-  std::string calls;
-  auto post = [&](bool down) { calls += down ? "D" : "U"; };
-  CHECK(PostLaborPair([&](bool down) { post(down); return false; }) == LaborInput::None && calls == "D");
-  calls.clear();
-  CHECK(PostLaborPair([&](bool down) { post(down); return down; }) == LaborInput::Down && calls == "DU");
-  calls.clear();
-  CHECK(PostLaborPair([&](bool down) { post(down); return true; }) == LaborInput::Paired && calls == "DU");
+  CHECK(!OperationFor("") && !OperationFor("SetWorker") && OperationFor("labor")->handles_dialogs);
+  std::set<std::string_view> names;
+  for (auto& op : kOperations) {
+    CHECK(names.insert(op.name).second && op.path && op.path[0]);
+    CHECK(OperationFor(op.name) == &op);
+  }
+  CHECK(names.size() == 15);
+  for (int h : {16,24,32,36,48}) {
+    ResourceLayout layout{12,31,12+9*h,31+6*h,h*2,h,h/4,h/2};
+    int x=0,y=0;
+    std::set<std::pair<int,int>> hit;
+    for (int a=-4;a<=4;a++) for (int b=-4;b<=4;b++) {
+      auto tile=ResourceDiamond(a,b,0,5,false);
+      CHECK(layout.Center(tile,x,y) == bool(tile.bit));
+      if (tile.bit) CHECK(hit.emplace(x,y).second);
+    }
+    CHECK(hit.size()==20 && layout.Center(t,x,y) && x==12+h/4+6*h && y==31+3*h);
+    layout.right-=2*h;
+    CHECK(!layout.Center(t,x,y));
+  }
   civ2::reports::CityManagement row{2,4,2};
   CHECK(!Assignable(row,4,4,true));
   row.worked = std::vector<civ2::reports::WorkedTile>{{2,4},{4,4}};

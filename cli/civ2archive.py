@@ -429,7 +429,7 @@ def _visible_execution(row, verified):
         out["snapshot"] = _visible_board(row["snapshot"])
         verified = out["snapshot"].get("player_view") == 1
     if verified:
-        out.update(_pick(row, "dialog_id expired_dialog_id labor_verified"))
+        out.update(_pick(row, "dialog_id expired_dialog_id labor_verified action_path"))
         if isinstance(row.get("labor_attempt"), dict):
             out["labor_attempt"] = _pick(row["labor_attempt"], "v city x y assignment game_pid turn stage input closed")
         out.update(_visible_windows(row))

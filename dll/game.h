@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -71,8 +72,8 @@ void InvalidateWindowId();
 // asked for false keeps the map it already has.
 std::string GameSnapshotJson(bool tiles = true, bool omit_reports = false);
 std::string GameEventsJson();
-std::string GameActJson(const ActArgs& args);
-// end_turn and the unit acts post the game's own menu command or key and
+std::string GameActJson(const ActArgs& args, const char*& path, const std::function<bool()>& current);
+// Movement enters the game handler, menus and turn controls post commands and
 // return an empty string. The command then stays pending until
 // GamePollPending sees the result at the game's outermost message loop.
 std::string GameBeginEndTurnJson(const std::string& key, const std::string& lease, int expected);
@@ -82,11 +83,6 @@ std::string GameBeginSkipIntroJson();
 bool GamePendingActive();
 std::string GamePollPending(int depth);
 void GameCancelPending();
-// Safe from the pipe thread, which also posts WM_NULL to wake the game
-// thread. press_escape clicks and presses Escape to skip the opening movie;
-// the end-of-turn prompt is answered from the game thread (GamePollPending).
-void GameWakeUi(bool press_escape);
-
 // Called on the game thread when a dialog appears under the active command.
 bool GameTakeModalAbort(std::string& response_json);
 void GameObserveDialog();

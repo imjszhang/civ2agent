@@ -60,9 +60,9 @@ struct SkipIntroFlow : Flow {
       g_pending = {};
       return SkipIntroJson(true);
     }
-    if (now - g_pending.posted > 400) {
-      EnumWindows(KickWindow, kKickEscape);
-      g_pending.posted = now;
+    if (!SkipOpeningMovie()) {
+      g_pending = {};
+      return UnconfirmedJson("开场影片跳过请求未核实");
     }
     KeepPumping(now);
     return {};
@@ -104,7 +104,7 @@ struct UnitFlow : Flow {
     DWORD now = GetTickCount();
     // The game only returns to its outermost message loop once it is waiting
     // for the player again, so results are read there.
-    if (depth != 1 || DialogPtr()) {
+    if (g_pending.calling || depth != 1 || DialogPtr()) {
       KeepPumping(now);
       return {};
     }
@@ -134,12 +134,9 @@ struct UnitFlow : Flow {
       int can = 0;
       if (moved && !(u.x == g_pending.target_x && u.y == g_pending.target_y) && !SehCan(unit, &can) && can) {
         int dir = StepToward(u.x, u.y, g_pending.target_x, g_pending.target_y);
-        HWND map = MapWindow();
-        if (dir >= 0 && map) {
+        if (dir >= 0) {
           SnapshotUnit();
-          PostKey(map, DirectionKey(dir));
-          KeepPumping(now);
-          return {};
+          return MoveStep(dir);
         }
       }
     }

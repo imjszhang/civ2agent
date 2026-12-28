@@ -10,7 +10,7 @@ import { inspectReceipt, openPlayer, verifySwitches } from 'civ2agent-client';
 import { createSwitches } from '../cli/switch-receipts.mjs';
 
 const sid = 'player-session';
-const info = {ok:true,tools:['settle_checkpoint','confirm_turn'],protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:2,lease_timing:1,turn_progress:1,access:'player',record_mode:'managed'};
+const info = {ok:true,tools:['settle_checkpoint','confirm_turn'],protocol:6,player_view:1,execution_records:2,lifecycle_receipts:1,game_reports:2,lease_timing:1,turn_progress:1,action_paths:1,access:'player',record_mode:'managed'};
 const packet = (id,result)=>JSON.stringify({jsonrpc:'2.0',id,result});
 const tool = data=>({content:[{type:'text',text:JSON.stringify(data)}],isError:!data.ok});
 
@@ -133,7 +133,7 @@ test('player transport validates its origin and token locally', async t=>{
 });
 
 test('correlate fragmented SSE with progress, preserve in-band failures and serialize calls',async t=>{
-  const modal={ok:false,error:'modal_open',effect:'unknown',request_id:'r-1',dispatched:true,reason:'请应答'};
+  const modal={ok:false,action_path:'turn_controls',error:'modal_open',effect:'unknown',request_id:'r-1',dispatched:true,reason:'请应答'};
   const m=await gateway(t,async (res,id)=>{
     res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8'});
     res.write(': ping\r\n\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r');
@@ -338,7 +338,7 @@ test('missing capability or journal prevents the first write',async t=>{
 });
 
 test('missing or incompatible report and lease capabilities stop the player at the handshake',async t=>{
-  for(const key of ['game_reports','lease_timing','turn_progress'])for(const version of [undefined,0,true,'1',key==='game_reports'?1:2]){
+  for(const key of ['game_reports','lease_timing','turn_progress','action_paths'])for(const version of [undefined,0,true,'1',key==='game_reports'?1:2]){
     const m=await gateway(t,null,{serverInfo:{...info,[key]:version}});
     const rpc=await openPlayer(m.args);
     await assert.rejects(rpc.call('server_info'),/wrong_player_role/);
@@ -463,4 +463,23 @@ test('turn controls validate the exact key and label before audit or dispatch', 
   await assert.rejects(p.call('found-city',{unit:1}),/player_unavailable/);
   assert.deepEqual(m.audit.at(-1),['state','started',undefined]);
   assert.deepEqual(m.calls.map(c=>c.name),['server_info','state','state']);
+});
+
+test('a missing or mismatched execution path cannot be followed by another call',async t=>{
+  for(const [name,value,reason] of [
+    ['move',{ok:true,dispatched:true},'missing_action_path'],
+    ['order',{ok:false,dispatched:true,error:'modal_open'},'missing_action_path'],
+    ['labor',{ok:false,dispatched:false,labor_attempt:{}},'missing_action_path'],
+    ['move',{ok:true,action_path:'unit_menu'},'wrong_action_path'],
+    ['respond',{ok:true,action_path:'windows_dialog'},'wrong_action_path'],
+    ['dialog',{ok:true,action_path:'game_dialog'},'wrong_action_path']
+  ]){
+    const m=await gateway(t,(res,id)=>res.writeHead(200,{'content-type':'application/json'}).end(packet(id,tool(value))));
+    const rpc=await openPlayer(m.args);
+    await rpc.call('server_info');
+    await assert.rejects(rpc.call(name,{}),new RegExp(reason));
+    await assert.rejects(rpc.call(name,{}),/player_unavailable/);
+    assert.deepEqual(m.calls.map(c=>c.name),['server_info',name]);
+    await rpc.close();
+  }
 });

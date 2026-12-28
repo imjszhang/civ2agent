@@ -1,6 +1,6 @@
 {
   "name": "civ2agent-client",
-  "version": "2.26.0",
+  "version": "2.27.0",
   "description": "Civ2 v2 player transport, lifecycle and POSIX archive client",
   "private": true,
   "type": "module",
@@ -23,6 +23,8 @@
     "cli/civ2archive.py",
     "cli/civ2lib/__init__.py",
     "cli/civ2lib/record_check.py",
+    "cli/civ2lib/operations.py",
+    "cli/civ2lib/action_paths.json",
     "cli/civ2lib/modal.py",
     "cli/civ2lib/terminal.py",
     "cli/civ2lib/board.py",

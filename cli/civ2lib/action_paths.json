@@ -1,0 +1,14 @@
+{
+  "activate": ["game_select"],
+  "move": ["game_move"],
+  "goto": ["game_move"],
+  "order": ["unit_menu"],
+  "found-city": ["unit_menu"],
+  "produce": ["game_production"],
+  "labor": ["game_resources"],
+  "close-city": ["game_city_exit"],
+  "revolt": ["kingdom_menu"],
+  "rates": ["tax_controls"],
+  "end-turn": ["turn_controls"],
+  "respond": ["game_dialog", "game_page", "game_film", "game_council"]
+}

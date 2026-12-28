@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 
+from civ2lib.operations import path_matches
 from civ2lib.board import player_snapshot, player_windows
 
 
@@ -15,7 +16,7 @@ ARGUMENTS = ("unit", "x", "y", "city", "order", "assignment", "item", "item_id",
 RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
           "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error",
-          "expired_dialog_id", "labor_attempt", "labor_verified")
+          "expired_dialog_id", "labor_attempt", "labor_verified", "action_path")
 _BASE = frozenset("v id instance_id turn seq at source kind request_id prev hash".split())
 _FIELDS = {
     "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest", "turn_key")),
@@ -35,22 +36,27 @@ def labor_proof(p, args):
     return (isinstance(p, dict) and set(p) == {
         "v", "game_pid", "turn", "city", "x", "y", "assignment", "stage", "input", "closed"}
         and all(type(p[k]) is int for k in ("v", "game_pid", "turn", "city", "x", "y"))
-        and p["v"] == 1 and p["game_pid"] > 0 and p["turn"] > 0 and type(p["closed"]) is bool
+        and p["v"] == 2 and p["game_pid"] > 0 and p["turn"] > 0 and type(p["closed"]) is bool
         and all(type(args.get(k)) is int and p[k] == args[k] >= 0 for k in ("city", "x", "y"))
         and p["assignment"] == args.get("assignment") in ("work", "entertain")
-        and p["input"] in ("none", "down", "paired")
-        and p["stage"] in ("show", "city", "workers", "desktop", "lock", "window", "point",
-                           "down", "up", "close", "modal", "done"))
+        and ((p["input"] == "none" and p["stage"] in
+              ("show", "city", "workers", "desktop", "lock", "owner", "point", "ready", "close", "modal"))
+             or (p["input"] == "entered" and p["stage"] in
+                 ("call", "city", "close", "lock", "desktop", "modal"))
+             or (p["input"] == "returned" and p["stage"] in
+                 ("done", "city", "close", "lock", "desktop", "modal")))
+        and (p["stage"] != "modal" or not p["closed"]))
 
 
 def labor_refused(p):
-    return p["input"] == "none" and p["closed"] is True and p["stage"] in ("window", "point", "down")
+    return p["input"] == "none" and p["closed"] is True and p["stage"] in ("owner", "point", "ready")
 
 
 def check_labor(row, intent):
     p = row.get("labor_attempt")
     if "labor_attempt" in row or "labor_verified" in row or row.get("error") == "labor_blocked":
-        check(row["command"] == "labor" and labor_proof(p, intent["args"]) and
+        check(row["command"] == "labor" and row.get("action_path") == "game_resources"
+              and labor_proof(p, intent["args"]) and
               row["seq"] == intent["seq"] + 1 and p["turn"] == intent["turn"], "invalid labor attempt")
         if "labor_verified" in row or row.get("error") == "labor_blocked" or row.get("dispatched") is False:
             check(labor_refused(p) and row.get("labor_verified") is True and row.get("error") == "labor_blocked"
@@ -61,10 +67,12 @@ def check_labor(row, intent):
                   and all(k in row and row[k] is None for k in ("dialog_id", "dialog", "city_window", "tax_window"))
                   and not row.get("observation_error"), "invalid labor refusal")
         elif row.get("effect") != "unknown":
-            check(p["stage"] == "done" and p["input"] == "paired" and p["closed"] and
+            check(p["stage"] == "done" and p["input"] == "returned" and p["closed"] and
                   row.get("raw_ok") is True and row.get("dispatched") is True and
                   row.get("effect") in ("applied", "unchanged"), "invalid labor effect")
     elif row["command"] == "labor":
+        check(row.get("effect") not in ("applied", "unchanged") and row.get("action_applied") is not True,
+              "missing labor attempt")
         check(not (row.get("dispatched") is False and "game_fault" in (row.get("error"), row.get("raw_error"))),
               "unverified labor refusal")
 
@@ -239,6 +247,8 @@ def _links(rows):
                       ("turn", "command", "instance_id", "source")), "invalid action result")
                 check(not row.get("acknowledgement") or row.get("dispatched") is False,
                       "acknowledgement marked dispatched")
+                if "action_path" in row:
+                    check(path_matches(row["command"], row["action_path"]), "wrong action path")
                 check_labor(row, intent)
                 if "expired_dialog_id" in row:
                     old = row["expired_dialog_id"]

@@ -104,6 +104,7 @@ def preflight(url, token, payload):
         require(info["ok"] and info["protocol"] == 6 and "turn_records" not in info
                 and ("turn_controls" not in info or type(info["turn_controls"]) is int and info["turn_controls"] == 1)
                 and type(info.get("turn_progress")) is int and info["turn_progress"] == 1
+                and type(info.get("action_paths")) is int and info["action_paths"] == 1
                 and type(info.get("lease_timing")) is int and info["lease_timing"] == 1
                 and type(info.get("game_reports")) is int and info["game_reports"] == 2
                 and type(info.get("lifecycle_receipts")) is int and info["lifecycle_receipts"] == 1
@@ -119,7 +120,7 @@ def preflight(url, token, payload):
             game.get("reason") or "").startswith("没有进行中的游戏局")
         busy = view["busy"] or game.get("error") == "busy"
         require(idle or game["ok"] or busy, "unknown game state")
-        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=len(names),
+        return dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, action_paths=1, tools=len(names),
                     busy=busy, held=held, active=not idle, **({"turn_controls": 1} if "turn_controls" in info else {}))
 
 

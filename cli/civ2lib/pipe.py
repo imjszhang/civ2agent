@@ -3,10 +3,11 @@ import json
 import os
 import re
 import time
+import secrets
 
 from civ2lib.board import player_read, without_lease
 from civ2lib.config import GamePathError, check_location, slot
-from civ2lib import slot_process
+from civ2lib import slot_process, operations
 
 PIPE = r"\\.\pipe\civ2agent-v6-player1-reports2"
 PROTOCOL = 6
@@ -114,6 +115,9 @@ def _wire_object(pairs):
 
 
 def exchange(payload, connect_s):
+    write = payload.get("op") in ("act", "end_turn", "skip_intro")
+    if write and "id" not in payload:
+        payload = dict(payload, id=1 + secrets.randbelow(2147483647))
     selected = slot()
     if payload.get("file") and not selected:
         check_location(payload["file"])
@@ -170,6 +174,10 @@ def exchange(payload, connect_s):
             return fail("wrong_game", "无法确认后台实例")
     elif "slot_id" in response or response.get("game_pid", pid) != pid:
         return fail("wrong_game", "默认游戏管道返回了另一个实例")
+    if write and not operations.bound_reply(payload, response):
+        return fail("cli_fault", "游戏返回的操作入口或请求标识不匹配，须复核执行结果")
+    if not write and "action_path" in response:
+        return fail("cli_fault", "只读请求返回了写入凭据")
     # The final target check must be correlated to this exact pipe call.
     # receipts.send verifies its echo before trusting any of the proof.
     if "target_guard" not in response and "labor_attempt" not in response:

@@ -4,12 +4,28 @@
 namespace civ2 {
 namespace detail {
 
+// Resolve from the game's live owner (TCityWindow, TMapWindow, or
+// TDialogWindow.GraphicsInfo). No title matching, HWND caching or area ranking.
+static HWND OwnedWindow(const void* info) {
+  if (!g_hash_ok || !info || !Readable(info, kWindowStructure + sizeof(void*))) return nullptr;
+  auto* object = *reinterpret_cast<char* const*>(static_cast<const char*>(info) + kWindowStructure);
+  if (!Readable(object, kWindowHwnd + sizeof(HWND))) return nullptr;
+  HWND window = *reinterpret_cast<HWND*>(object + kWindowHwnd);
+  DWORD pid = 0;
+  if (!window || GetWindowThreadProcessId(window, &pid) != GetCurrentThreadId() ||
+      pid != GetCurrentProcessId() || !IsWindowVisible(window)) return nullptr;
+  return window;
+}
+
+HWND PediaWindow() {
+  return OwnedWindow(At<char>(kVaPediaWindow) + kGraphicsWindowInfo);
+}
+
 HWND DialogWindow(void* dlg) {
-  const char* title_a = *reinterpret_cast<const char**>(static_cast<char*>(dlg) + kDlgTitle);
-  if (!title_a || !Readable(title_a, 1)) return nullptr;
-  MenuFind find{title_a, nullptr, 0};
-  EnumWindows(FindMenuWindow, reinterpret_cast<LPARAM>(&find));
-  return find.hwnd;
+  if (!Readable(dlg, sizeof(void*))) return nullptr;
+  auto* graphics = *static_cast<char**>(dlg);
+  return Readable(graphics, kGraphicsWindowInfo + sizeof(void*)) ?
+      OwnedWindow(graphics + kGraphicsWindowInfo) : nullptr;
 }
 
 bool PostKey(HWND hwnd, UINT vk) {
@@ -21,49 +37,20 @@ bool PostKey(HWND hwnd, UINT vk) {
   return PostMessageA(hwnd, WM_KEYUP, vk, up) && written;
 }
 
-BOOL CALLBACK PickMainWindow(HWND hwnd, LPARAM lp) {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || !GetMenu(hwnd)) return TRUE;
-  RECT rect{};
-  GetWindowRect(hwnd, &rect);
-  int area = (rect.right - rect.left) * (rect.bottom - rect.top);
-  auto* pick = reinterpret_cast<TopPick*>(lp);
-  if (area > pick->area) {
-    pick->hwnd = hwnd;
-    pick->area = area;
-  }
-  return TRUE;
-}
-
-BOOL CALLBACK PickMapChild(HWND hwnd, LPARAM lp) {
-  char cls[40] = {};
-  GetClassNameA(hwnd, cls, sizeof(cls));
-  if (strcmp(cls, "MSWindowClass") != 0 || !IsWindowVisible(hwnd)) return TRUE;
-  RECT rect{};
-  GetWindowRect(hwnd, &rect);
-  int area = (rect.right - rect.left) * (rect.bottom - rect.top);
-  auto* pick = reinterpret_cast<TopPick*>(lp);
-  if (area > pick->area) {
-    pick->hwnd = hwnd;
-    pick->area = area;
-  }
-  return TRUE;
-}
-
 HWND MainWindow() {
-  TopPick pick;
-  EnumWindows(PickMainWindow, reinterpret_cast<LPARAM>(&pick));
-  return pick.hwnd;
+  auto main = OwnedWindow(At<char>(kVaMainWindowInfo));
+  return main && GetMenu(main) ? main : nullptr;
 }
 
-HWND MapWindow() {
-  HWND main = MainWindow();
-  if (!main) return nullptr;
-  TopPick pick;
-  EnumChildWindows(main, PickMapChild, reinterpret_cast<LPARAM>(&pick));
-  return pick.hwnd;
+static HWND GameChild(std::uint32_t address) {
+  auto main = MainWindow();
+  auto window = OwnedWindow(At<char>(address + kGraphicsWindowInfo));
+  return main && window && IsChild(main, window) && IsWindowEnabled(window) ? window : nullptr;
 }
+
+HWND CityWindow() { return GameChild(kVaCityWindow); }
+
+HWND MapWindow() { return GameChild(kVaMapWindow); }
 
 // The film window created for a wonder. Stale after the window is destroyed.
 // The startup handle stays hidden, so visibility is required. Its procedure
@@ -72,62 +59,37 @@ HWND MovieWindow() {
   auto** slot = At<HWND>(kVaMovieWindow);
   if (!Readable(slot, sizeof(HWND))) return nullptr;
   HWND hwnd = *slot;
-  if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return nullptr;
+  DWORD pid = 0;
+  if (!hwnd || GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId() ||
+      pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return nullptr;
   wchar_t cls[32] = {};
   if (GetClassNameW(hwnd, cls, 32) == 0 || wcscmp(cls, L"MSMMWindow") != 0) return nullptr;
   return hwnd;
 }
 
-BOOL CALLBACK KickChild(HWND hwnd, LPARAM flags) {
-  DWORD pid = 0;
-  if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId()) return TRUE;
-  PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
-  PostMessageA(hwnd, WM_LBUTTONUP, 0, 0);
-  if (flags & kKickEnter) PostKey(hwnd, VK_RETURN);
-  if (flags & kKickEscape) {
-    PostKey(hwnd, VK_ESCAPE);
-    PostKey(hwnd, VK_SPACE);
-  }
-  return TRUE;
-}
-
-BOOL CALLBACK KickWindow(HWND hwnd, LPARAM flags) {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
-  PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
-  PostMessageA(hwnd, WM_LBUTTONUP, 0, 0);
-  if (flags & kKickEnter) PostKey(hwnd, VK_RETURN);
-  if (flags & kKickEscape) {
-    PostKey(hwnd, VK_ESCAPE);
-    PostKey(hwnd, VK_SPACE);
-  }
-  PostMessageA(hwnd, WM_NULL, 0, 0);
-  EnumChildWindows(hwnd, KickChild, flags);
-  return TRUE;
-}
-
-// Only for fixed global commands, never for the context-sensitive unit menu.
 MenuCommand FindCommand(const wchar_t* shortcut) {
   MenuCommand found;
   HWND main = MainWindow();
   HMENU bar = main ? GetMenu(main) : nullptr;
-  if (!bar) return found;
-  int top = GetMenuItemCount(bar);
+  if (!bar || !IsWindowEnabled(main)) return {};
+  const int top = GetMenuItemCount(bar);
   for (int i = 0; i < top; ++i) {
     HMENU sub = GetSubMenu(bar, i);
     if (!sub) continue;
-    int count = GetMenuItemCount(sub);
+    const UINT parent = GetMenuState(bar, i, MF_BYPOSITION);
+    if (parent == UINT(-1)) return {};
+    const int count = GetMenuItemCount(sub);
     for (int j = 0; j < count; ++j) {
       wchar_t caption[128] = {};
-      if (!GetMenuStringW(sub, j, caption, 128, MF_BYPOSITION)) continue;
+      const int n = GetMenuStringW(sub, j, caption, 128, MF_BYPOSITION);
+      if (n <= 0 || n >= 127) continue;
       const wchar_t* tab = wcschr(caption, L'\t');
       if (!tab || wcscmp(tab + 1, shortcut) != 0) continue;
-      found.id = GetMenuItemID(sub, j);
-      UINT state = GetMenuState(sub, j, MF_BYPOSITION);
-      if (state == UINT(-1) || found.id == UINT(-1)) return {};
-      found.enabled = (state & (MF_GRAYED | MF_DISABLED)) == 0;
-      return found;
+      const UINT id = GetMenuItemID(sub, j);
+      const UINT state = GetMenuState(sub, j, MF_BYPOSITION);
+      if (found.id || !id || id > 0xffff || state == UINT(-1) || (state & (MF_POPUP | MF_SEPARATOR)) ||
+          (parent & (MF_GRAYED | MF_DISABLED))) return {};
+      found = {id, (state & (MF_GRAYED | MF_DISABLED)) == 0};
     }
   }
   return found;
@@ -224,10 +186,5 @@ std::string UnitCommandsJson() {
   return out + "]";
 }
 
-UINT DirectionKey(int dir) {
-  static const UINT kKeys[8] = {VK_NUMPAD9, VK_NUMPAD6, VK_NUMPAD3, VK_NUMPAD2,
-                                VK_NUMPAD1, VK_NUMPAD4, VK_NUMPAD7, VK_NUMPAD8};
-  return dir >= 0 && dir < 8 ? kKeys[dir] : 0;
-}
 }  // namespace detail
 }  // namespace civ2

@@ -165,7 +165,7 @@ class TestLifecycleClient(unittest.TestCase):
             start_game resume_game recover_game close_game list_saves state status dialog
             end-turn found-city move goto close-city respond activate order produce rates labor revolt""".split()
         calls = []
-        replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=names),
+        replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, action_paths=1, tools=names),
                        read_game=dict(ok=True, busy=False, holder=None, source=None),
                        game_status=dict(ok=False, error="illegal", reason="没有进行中的游戏局"))
 
@@ -180,7 +180,7 @@ class TestLifecycleClient(unittest.TestCase):
             with patch.object(client, "_admin", return_value=nullcontext(rpc)):
                 return client.preflight("http://pc", "admin", dict(record_mode="generic"))
 
-        self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=len(names),
+        self.assertEqual(probe(), dict(role="admin", protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, action_paths=1, tools=len(names),
                                        active=False, held=False, busy=False))
         self.assertEqual(calls, ["server_info", "read_game", "game_status"])
         with patch.dict(replies["server_info"], turn_controls=1):
@@ -208,6 +208,9 @@ class TestLifecycleClient(unittest.TestCase):
                               ("server_info", dict(turn_progress=None)),
                               ("server_info", dict(turn_progress=True)),
                               ("server_info", dict(turn_progress=2)),
+                              ("server_info", dict(action_paths=None)),
+                              ("server_info", dict(action_paths=True)),
+                              ("server_info", dict(action_paths=2)),
                               ("server_info", dict(lease_timing=None)),
                               ("server_info", dict(lease_timing=True)),
                               ("server_info", dict(lease_timing=2)),
@@ -397,13 +400,13 @@ class TestLifecycleClient(unittest.TestCase):
         files = pack()
         session = dict(json.loads(files["session.json"]), game_pid=42, instance_id="run", record_mode="managed")
         target = dict(city=3, x=1, y=3, assignment="entertain")
-        attempt = dict(target, v=1, turn=1, game_pid=42, stage="down", closed=True, input="none")
+        attempt = dict(target, v=2, turn=1, game_pid=42, stage="ready", closed=True, input="none")
         append(files, 1, "intent", "adjust", command="labor", args=target, action_digest="a"*64)
         append(files, 1, "result", "adjust", command="labor", dispatched=False, ok=False, raw_ok=False,
                action_applied=False, acknowledgement=False, requires_response=False, turn_advanced=False,
                turn_before=1, turn_after=1, dialog_id=None, dialog=None, city_window=None, tax_window=None,
                error="labor_blocked", raw_error="game_fault", labor_verified=True, effect="blocked",
-               labor_attempt=attempt)
+               action_path="game_resources", labor_attempt=attempt)
         proof = dict(request_id="adjust", instance_id="run", action_digest="a"*64, prev="", command="labor",
                      turn=1, labor={k: v for k, v in attempt.items() if k != "city"})
         args = dict(id="sample", title="test", turn=1, sequence=2, record_mode="managed", phase="record",
@@ -427,7 +430,7 @@ class TestLifecycleClient(unittest.TestCase):
     def test_generic_slot_labor_refusal_needs_the_same_logged_visit(self):
         session = dict(id="s", instance_id="i", record_mode="generic")
         target = dict(city=3, x=1, y=3, assignment="entertain")
-        attempt = dict(target, v=1, turn=89, game_pid=42, stage="down", closed=True, input="none")
+        attempt = dict(target, v=2, turn=89, game_pid=42, stage="ready", closed=True, input="none")
         proof = dict(request_id="r", turn=89, labor={k: v for k, v in attempt.items() if k != "city"})
         result = dict(labor_attempt=attempt, error="labor_blocked", labor_verified=True, dispatched=False,
                       effect="blocked", raw_error="game_fault")

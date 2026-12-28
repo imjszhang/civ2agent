@@ -42,16 +42,16 @@ target_compile_options(civ2agent PRIVATE /W3 /EHa /utf-8)
 target_link_libraries(civ2agent PRIVATE advapi32 user32 kernel32)
 set_target_properties(civ2agent PROPERTIES OUTPUT_NAME civ2agent)
 
-# Disposable test builds only. Never send half of a real click or enable
+# Disposable test builds only. Never enable handler fault
 # injection through the pipe, environment, or game files.
-option(CIV2_TEST_LABOR_REFUSE_ONCE "Simulate one rejected labor press in an isolated test build" OFF)
-option(CIV2_TEST_LABOR_HALF_ONCE "Simulate one interrupted labor click in an isolated test build" OFF)
-if(CIV2_TEST_LABOR_REFUSE_ONCE AND CIV2_TEST_LABOR_HALF_ONCE)
+option(CIV2_TEST_LABOR_REFUSE_ONCE "Simulate one rejected labor request in an isolated test build" OFF)
+option(CIV2_TEST_LABOR_LOST_RETURN_ONCE "Simulate one lost labor handler return in an isolated test build" OFF)
+if(CIV2_TEST_LABOR_REFUSE_ONCE AND CIV2_TEST_LABOR_LOST_RETURN_ONCE)
   message(FATAL_ERROR "Select only one labor test fault")
 elseif(CIV2_TEST_LABOR_REFUSE_ONCE)
   target_compile_definitions(civ2agent PRIVATE CIV2_TEST_LABOR_REFUSE_ONCE=1)
-elseif(CIV2_TEST_LABOR_HALF_ONCE)
-  target_compile_definitions(civ2agent PRIVATE CIV2_TEST_LABOR_HALF_ONCE=1)
+elseif(CIV2_TEST_LABOR_LOST_RETURN_ONCE)
+  target_compile_definitions(civ2agent PRIVATE CIV2_TEST_LABOR_LOST_RETURN_ONCE=1)
 endif()
 
 # No checked profile means no new readings, even in a debug build.

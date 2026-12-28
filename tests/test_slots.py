@@ -310,7 +310,7 @@ class SlotTest(unittest.TestCase):
             self.assertIsNone(dialogs.game_running())
 
     def test_pipe_wire_and_response_binding(self):
-        hello = dict(ok=True, protocol=6, player_view=1, background=True, game_pid=712)
+        hello = dict(ok=True, protocol=6, player_view=1, action_paths=1, background=True, game_pid=712)
         with patch.object(pipe, "open", create=True) as opened, patch.object(slot_process, "verify", return_value=712) as guard:
             stream = opened.return_value
             for row in (hello, dict(hello, slot_id=self.b.name), dict(hello, slot_id=self.a.name, game_pid=549)):

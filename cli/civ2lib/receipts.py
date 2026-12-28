@@ -4,12 +4,11 @@ import re
 import secrets
 import time
 
-from civ2lib import modal, record_check
+from civ2lib import modal, record_check, operations
 from civ2lib.board import complete_snapshot, player_read
 from civ2lib.pipe import fail
 
-TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
-                     "activate", "order", "produce", "rates", "labor", "revolt"))
+TRACKED = frozenset(operations.PATHS)
 REFUSALS = frozenset(("illegal", "not_your_turn", "usage", "busy", "wrong_game", "stale_dialog",
                       "no_dialog", "session_policy", "unsupported", "version_mismatch",
                       "unsupported_limits", "not_in_game", "window_covered"))
@@ -45,11 +44,11 @@ def send(transact, request, connect_s, *, window_action=False):
             if "labor_attempt" in value:
                 p = value["labor_attempt"]
                 if not (labor and type(value.get("id")) is int and value["id"] == nonce
-                        and record_check.labor_proof(p, request)
+                        and value.get("action_path") == "game_resources" and record_check.labor_proof(p, request)
                         and p["game_pid"] == request.get("expected_pid") and p["turn"] == request.get("expected_turn")
                         and not {"target_guard", "effect", "action_applied", "raw_error"}.intersection(value)
                         and value.get("dispatched") is not False and not refused(value)
-                        and (not value["ok"] or (p["stage"] == "done" and p["input"] == "paired"
+                        and (not value["ok"] or (p["stage"] == "done" and p["input"] == "returned"
                                                 and p["closed"] and type(value.get("city")) is int
                                                 and value["city"] == p["city"]))):
                     return fail("cli_fault", "调工凭据与请求不符，须复核执行结果")
@@ -244,11 +243,11 @@ def _labor_effect(request, before, after):
 
 
 def _labor_refusal(request, reply, before, after):
-    # Opening the window alone can move workers. A failed DOWN is only
+    # Opening the window alone can move workers. A refused call is only
     # recoverable after a separate, complete and identical public read.
     p = reply.get("labor_attempt")
     if not (p and record_check.labor_refused(p) and reply.get("error") == "game_fault"
-            and set(reply) == {"ok", "error", "reason", "labor_attempt"} and reply["ok"] is False
+            and set(reply) == {"ok", "error", "reason", "labor_attempt", "action_path"} and reply["ok"] is False
             and after and all(complete_snapshot(s) and s["background"] for s in (before, after))
             and _labor_effect(request, before, after) == "unchanged"):
         return False

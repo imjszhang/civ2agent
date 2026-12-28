@@ -62,6 +62,8 @@ struct Pending {
   int year = 0;
   DWORD posted = 0;
   DWORD last_wake = 0;
+  HWND intro = nullptr;
+  bool calling = false;  // native handlers can pump the message loop
 };
 
 constexpr DWORD kNoEffectMs = 1500;
@@ -81,12 +83,6 @@ using FnDlgSelect = void(__fastcall*)(void*, int, const void*, int);
 // A modal page that is not a popup. Pedia is the advance page after a
 // discovery; View is the foreign-ministry report and the same viewer.
 enum class ModalKind { None, Pedia, View };
-
-struct MenuFind {
-  const char* title_a;
-  HWND hwnd;
-  int best_area;
-};
 
 // Only recognized controls have an answer. No screen coordinate fallback.
 enum class Answer { None, Button, Row, ListRow, SysListRow, Check, Icon, DualRow };
@@ -111,12 +107,6 @@ struct DialogChoices {
   int default_index = -1;  // option highlighted in the dialog, lists only
 };
 
-struct TopPick {
-  HWND hwnd = nullptr;
-  int area = 0;
-};
-
-
 // The advisors page (title painted as 「某某最高议会」) is a modal view, not a
 // popup. Its wait flag is set and its click handler is empty, so it matches
 // neither a dialog nor a wonder still. The window object hangs off the modal
@@ -128,23 +118,8 @@ constexpr int kWindowHwnd = 4;
 struct CouncilButton {
   HWND hwnd = nullptr;
   int control_id = -1;
-  int left = 0;
-  int top = 0;
-  int right = 0;
-  int bottom = 0;
   std::string text;
 };
-
-struct CouncilPick {
-  CouncilButton* out = nullptr;
-  int count = 0;
-  int cap = 0;
-  bool overflow = false;
-};
-
-constexpr LPARAM kKickEnter = 1;
-
-constexpr LPARAM kKickEscape = 2;
 
 struct MenuCommand {
   UINT id = 0;
@@ -154,7 +129,7 @@ struct MenuCommand {
 // produce, step by step on the game thread: the city window opens, Change runs
 // @PRODUCTION (its loop dispatches through our hook, where the row is chosen),
 // then the window closes again unless the player had it open.
-enum class ProduceStage { Idle, Showing, Opened, Assigned, Closing, Picking, Picked, Changed };
+enum class ProduceStage { Idle, Showing, Opened, Assigning, Assigned, Closing, Picking, Picked, Changed };
 
 struct ProduceRun {
   ProduceStage stage = ProduceStage::Idle;
@@ -182,6 +157,10 @@ enum class RatesStage { Idle, Opening, Sliding, Closing };
 struct RatesRun {
   RatesStage stage = RatesStage::Idle;
   int run = 0;
+  int turn = -1, human = -1;
+  char* panel = nullptr;
+  HWND parent = nullptr;
+  HWND bars[3] = {};
   int want[3] = {};   // tax, science, lux
   int start[3] = {};  // as the window opened
   int max_rate = -1;
@@ -237,6 +216,10 @@ void LogFile(const char* line);
 std::string Sha256File(const char* path);
 bool LimitsAllowed();
 int SehCan(int unit, int* ret);
+int SehMoveUnit(int unit, int direction);
+int SehCityResources(int x, int y);
+int SehCityScale(int zoom, int* width, int* height, int* left, int* top);
+std::string MoveStep(int direction);
 int SehYear(int turn, int* ret);
 MapSquare* SehSquare(int x, int y, int* fault);
 const char* SehString(int index);
@@ -282,7 +265,7 @@ std::string PediaJson();
 std::string ViewJson();
 std::string ModalScreenJson();
 int SehPediaClose();
-int SehPediaDismiss();
+HWND PediaWindow();
 int SehViewClose();
 std::string CloseModalScreen(ModalKind kind);
 const char* SehCivText(std::uint32_t va, int civ);
@@ -293,6 +276,9 @@ void CheckObservationScope();
 bool Blocked(std::string& err);
 bool RequireMatch(std::string& err);
 int NormalizeDelta(int delta, int width);
+inline bool ValidPosition(const MapHeader& map, int x, int y) {
+  return x >= 0 && y >= 0 && x < map.size_x && y < map.size_y && ((x + y) & 1) == 0;
+}
 int DirectionTo(int ux, int uy, int tx, int ty);
 std::string UnitBrief(int index);
 bool HumansTurn();
@@ -300,7 +286,6 @@ bool OwnUnit(int index, std::string& err);
 int OwnCityCount();
 int ActiveOwnUnit();
 bool ContainsCjk(const std::string& utf8);
-BOOL CALLBACK FindMenuWindow(HWND hwnd, LPARAM lp);
 std::string CleanListText(const std::string& text);
 bool BuildNativeChoices(void* dlg, std::vector<MenuChoice>& out);
 bool UnitStackDialog(void* dlg);
@@ -320,8 +305,7 @@ bool ToGameText(const std::string& utf8, std::string& out);
 bool EditAccepts(const char* control, const std::string& text);
 std::string SetDialogEdits(void* dlg, const std::vector<std::string>& utf8);
 std::string ClickMenuOption(int index, const std::string& text, const std::vector<std::string>* edits);
-BOOL CALLBACK PickMainWindow(HWND hwnd, LPARAM lp);
-BOOL CALLBACK PickMapChild(HWND hwnd, LPARAM lp);
+HWND CityWindow();
 HWND MainWindow();
 HWND MapWindow();
 HWND MovieWindow();
@@ -332,22 +316,19 @@ int CurrentFilmScene();
 std::string MovieJson();
 void* CouncilModal();
 HWND CouncilHwnd(void* modal);
-BOOL CALLBACK CollectCouncilChild(HWND hwnd, LPARAM lp);
 int CouncilButtons(CouncilButton* out, int cap);
 std::string CouncilJson();
 std::string AnswerCouncil(int option, const std::string& text);
 bool PalacePartOpen(const char* throne, int partId);
 bool PalaceTarget(const char* throne, int& x, int& y);
 std::string ClickFilmImpl();
-BOOL CALLBACK KickChild(HWND hwnd, LPARAM flags);
-BOOL CALLBACK KickWindow(HWND hwnd, LPARAM flags);
+bool SkipOpeningMovie();
 bool MenuHasStartGame();
 std::string SkipIntroJson(bool skipped);
 MenuCommand FindCommand(const wchar_t* shortcut);
 MenuCommand RevolutionCommand();
 std::vector<UnitCommand> UnitCommands(HWND main);
 std::string UnitCommandsJson();
-UINT DirectionKey(int dir);
 int StepToward(int ux, int uy, int tx, int ty);
 void SnapshotUnit();
 void BeginUnitPending(PendingKind kind, int unit, int tx, int ty);
@@ -383,10 +364,8 @@ int TaxField(char* w, int offset);
 std::string TaxWindowJson();
 int SehMenuExec(int menu, int command);
 int SehTaxOk();
-void DragSlider(char* w, int bar_offset, int pos);
 std::string FinishRates(const std::string& response);
 std::string HandOffRates();
-void PressTaxOk();
 std::string BeginRates(const ActArgs& a);
 std::string PollRates();
 std::string BeginProduce(const ActArgs& a);

@@ -56,7 +56,7 @@ const UNCERTAIN = new Set(["timeout", "not_connected", "cli_fault", "game_fault"
 function verifiedLaborBlock(r: CliResult, a: CliResult) {
   const p = r.labor_attempt as CliResult | undefined;
   return r.error === "labor_blocked" && r.raw_error === "game_fault" && r.labor_verified === true &&
-    p?.v === 1 && p.input === "none" && p.closed === true && ["window","point","down"].includes(String(p.stage)) &&
+    r.action_path === "game_resources" && p?.v === 2 && p.input === "none" && p.closed === true && ["owner","point","ready"].includes(String(p.stage)) &&
     p.game_pid === r.game_pid && Number.isSafeInteger(r.game_pid) && p.turn === r.turn_before &&
     Number.isSafeInteger(p.turn) && p.turn === r.turn_after && (a.turn === undefined || a.turn === p.turn) &&
     ["city","x","y","assignment"].every(k => p[k] === a[k]) && r.effect === "blocked" &&

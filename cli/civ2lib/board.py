@@ -75,7 +75,7 @@ _WINDOWS = dict(city_window=(_NULL, dict(city=int, name=str, modal=bool),
                 notice=(_NULL, dict(title=str, text=str)), dialog=(_NULL, dict))
 _LEASE = (_NULL, dict(client=str, idle_s=int))
 _MENU = dict(ok=bool, in_game=bool, game_pid=int, dialog_id=(_NULL, str), **_WINDOWS)
-_HELLO = dict(protocol=int, player_view=int, desktop_paused=bool, background=bool, game_pid=int, process_independent=bool,
+_HELLO = dict(protocol=int, player_view=int, action_paths=int, desktop_paused=bool, background=bool, game_pid=int, process_independent=bool,
               exe_hash=str, uia_loaded=bool, in_game=bool, limits_ok=bool, multi_type=int,
               dialog_open=bool, lease=_LEASE, city_window=_WINDOWS["city_window"], tax_window=_WINDOWS["tax_window"])
 _EVENTS = dict(dialog=dict(type=str, dialog=(_NULL, dict)), dialog_closed=dict(type=str),
@@ -205,7 +205,7 @@ def player_read(op, response):
             type(response.get("player_view")) is not int or response["player_view"] != 1):
         return False
     if op == "hello":
-        return _fields(response, dict(ok=bool, protocol=int, player_view=int), _HELLO)
+        return response.get("action_paths") == 1 and _fields(response, dict(ok=bool, protocol=int, player_view=int), _HELLO)
     if op == "events":
         return (_shape(response, dict(ok=bool, events=[dict])) and
                 all(isinstance(e.get("type"), str) and _shape(e, _EVENTS.get(e["type"])) and

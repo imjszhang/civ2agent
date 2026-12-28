@@ -1,3 +1,4 @@
+#include "background.h"
 #include "flow.h"
 #include "internal.h"
 #include "jsonutil.h"
@@ -57,7 +58,8 @@ int StepToward(int ux, int uy, int tx, int ty) {
   if (!Readable(dxs, 8) || !Readable(dys, 8)) return -1;
   auto* map = MapH();
   if (!Readable(map, sizeof(*map))) return -1;
-  int width = map->size_x * 2;
+  if (!ValidPosition(*map, ux, uy) || !ValidPosition(*map, tx, ty)) return -1;
+  const int width = map->size_x;
   auto distance = [&](int x, int y) {
     int dx = map->flat ? (tx - x) : NormalizeDelta(tx - x, width);
     int dy = ty - y;
@@ -66,7 +68,9 @@ int StepToward(int ux, int uy, int tx, int ty) {
   int best = -1;
   int best_dist = distance(ux, uy);
   for (int dir = 0; dir < 8; ++dir) {
-    int d = distance(ux + dxs[dir], uy + dys[dir]);
+    const int x = ux + dxs[dir], y = uy + dys[dir];
+    if (y < 0 || y >= map->size_y || (map->flat && (x < 0 || x >= width))) continue;
+    int d = distance(x, y);
     if (d < best_dist) {
       best = dir;
       best_dist = d;
@@ -115,6 +119,31 @@ bool UnitChanged() {
          u.orders != g_pending.orders || u.home_city != g_pending.home;
 }
 
+// One player step. A synchronous callback may complete this job at a
+// dialog, run another job, or leave the game. Never touch its replacement.
+std::string MoveStep(int direction) {
+  auto owner = g_flow;
+  if (!owner || !BackgroundDesktop() || direction < 0 || direction >= 8 || g_pending.calling ||
+      !MatchLive() || !HumansTurn() || G()->turn != g_pending.turn ||
+      !WaitAtTurnEnd(G()->graphic_options) || !UnitAlive() || !Moving(g_pending.unit) ||
+      DialogPtr() || GameWindowModal() || GameCityWindowOpen() || GameModalScreenOpen() ||
+      GameMovieOpen() || GameCouncilOpen() || GameUnregisteredLock()) {
+    g_pending = {};
+    return UnconfirmedJson("移动前现场已变化，须核实本次指令");
+  }
+  g_pending.calling = true;
+  const int fault = SehMoveUnit(g_pending.unit, direction);
+  if (owner != g_flow) return {};
+  g_pending.calling = false;
+  if (fault) {
+    g_pending = {};
+    return ErrJson("game_fault", "单位移动处理异常，须核实实际位置").insert(1, "\"dispatched\":true,");
+  }
+  g_pending.posted = GetTickCount();
+  KeepPumping(g_pending.posted);
+  return {};
+}
+
 void KeepPumping(DWORD now) {
   if (now - g_pending.last_wake < 30) return;
   g_pending.last_wake = now;
@@ -160,7 +189,7 @@ std::string SelectForCommand(int unit) {
   if (InStack(unit)) return ErrJson("illegal", "这个单位和别的单位在同一格，先用 activate 选中它");
   const Unit& u = Units()[unit];
   if (SehClickUnit(u.x, u.y)) return ErrJson("game_fault", "选中单位时出错");
-  if (!Moving(unit)) return ErrJson("illegal", "点了这个单位也选不中它，它这回合已经不能行动");
+  if (!Moving(unit)) return UnconfirmedJson("选中后未核实活动单位，请核对现场");
   return {};
 }
 }  // namespace detail

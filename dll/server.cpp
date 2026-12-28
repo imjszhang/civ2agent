@@ -5,6 +5,7 @@
 #include "internal.h"
 #include "jsonutil.h"
 #include "lease.h"
+#include "operation.h"
 #include "sysdlg.h"
 
 #include <windows.h>
@@ -32,6 +33,7 @@ struct Job {
   std::string op;
   std::string slot_id;
   ActArgs act;
+  const char* path = nullptr;  // game-thread only, shared by nested modal completion
   int expected_pid = -1;
   int expected_turn = -1;
   std::string dialog_id, turn_key;
@@ -72,6 +74,8 @@ void FinishJob(const std::shared_ptr<Job>& job, const std::string& response) {
     return;
   }
   job->response = response;
+  if (job->path && !response.empty() && response.front() == '{')
+    job->response.insert(1, std::string("\"action_path\":") + JsonString(job->path) + ",");
   job->done = true;
   job->cv.notify_all();
 }
@@ -95,12 +99,6 @@ bool SafeOp(const Job& job) {
   if (job.act.name == "produce" || job.act.name == "close_city") return GameCityWindowOpen();
   if (job.act.name == "rates") return GameTaxWindowOpen();
   return false;
-}
-
-// These acts expect dialogs: respond answers one, produce and rates go
-// through the game's own windows and tell their dialogs from unexpected ones.
-bool HandlesDialogs(const std::string& name) {
-  return name == "respond" || name == "labor" || name == "produce" || name == "rates";
 }
 
 // The common file dialog can restore its minimized owner. Veto that
@@ -169,6 +167,7 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
     return;
   }
   if (job->op == "skip_intro") {
+    job->path = "game_intro";
     std::string resp = GameBeginSkipIntroJson();
     if (resp.empty() && GamePendingActive()) return;
     if (!IsDone(job)) FinishJob(job, WithId(job->id, resp));
@@ -181,9 +180,19 @@ void ExecuteJob(const std::shared_ptr<Job>& job) {
       FinishJob(job, WithId(job->id, guard));
       return;
     }
-    g_abort_on_dialog = job->op == "end_turn" || !HandlesDialogs(job->act.name);
+    const bool ending = job->op == "end_turn";
+    const auto* op = civ2::detail::OperationFor(ending ? "end_turn" : job->act.name);
+    if (!op || (!ending && op->name == "end_turn")) {
+      FinishJob(job, WithId(job->id, ErrJson("illegal", "未知操作")));
+      return;
+    }
+    job->path = op->name == "respond" && job->act.windows ? "windows_dialog" : op->path;
+    g_abort_on_dialog = !op->handles_dialogs;
     std::string resp = job->op == "end_turn" ? GameBeginEndTurnJson(job->turn_key, job->lease, job->expected_turn)
-                                             : GameActJson(job->act);
+                                             : GameActJson(job->act, job->path, [&job] {
+                                                 return g_running == job && !IsDone(job) && !IsAbandoned(job);
+                                               });
+    if (g_running != job || IsDone(job)) return;
     if (civ2::detail::g_flow)
       g_abort_on_dialog = job->op == "end_turn" || !civ2::detail::g_flow->HandlesDialogs();
     if (resp.empty() && GamePendingActive()) return;
@@ -213,10 +222,11 @@ void Pump() {
     }
   }
   if (g_running && !IsDone(g_running) && GamePendingActive()) {
+    auto owner = g_running;
     std::string resp = GamePollPending(g_depth);
     // The poll can run a game loop that finishes the job (and resets
     // g_running) further down, before it returns here.
-    if (!resp.empty() && g_running && !IsDone(g_running)) {
+    if (!resp.empty() && g_running == owner && !IsDone(owner)) {
       g_abort_on_dialog = false;
       FinishJob(g_running, WithId(g_running->id, resp));
     }
@@ -280,7 +290,8 @@ std::string SystemDialogReply(const Job& job, const std::string& dialog) {
       return "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"打开的是 Windows 对话框，不是刚才那个，先用 dialog "
              "看一下\",\"dialog\":" + dialog + "}";
     if (job.act.has_edit) return ErrJson("illegal", "Windows 对话框没有游戏的输入框，文件名用 file");
-    return SysDialogRespond(job.act.option, job.act.text, job.act.has_file ? &job.act.file : nullptr, job.dialog_id);
+    auto result = SysDialogRespond(job.act.option, job.act.text, job.act.has_file ? &job.act.file : nullptr, job.dialog_id);
+    return result.insert(1, "\"action_path\":\"windows_dialog\",");
   }
   return "{\"ok\":false,\"dispatched\":false,\"error\":\"modal_open\",\"reason\":\"Windows 对话框（保存或打开文件）在等回答，先 respond\","
          "\"dialog\":" + dialog + "}";
@@ -800,8 +811,6 @@ void ServeLoop() {
             // A modal can arrive before the end-turn job has returned to
             // its caller. Wake the nested loop, including for a pending
             // response. The game thread owns the queue and abort decision.
-            // Keys and clicks for the opening movie must not reach a file dialog.
-            if (sys.empty()) GameWakeUi(job->op == "skip_intro");
             WakeGame();
             lock.lock();
           }

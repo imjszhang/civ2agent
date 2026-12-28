@@ -9,7 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
-- Bind city labor receipts to the exact click phase and original city window. Confirm safe no-input refusals with a full readback and matching execution records. Check production cleanup after nested messages. Client 2.26.0, CLI, gateway and DLL ship together.
+- Route movement and city labor through game handlers. Bind modal actions to their live owners and guard nested callbacks. Verify research selection and use the actual page close handler.
+- Bind each write to a call ID and a supported action path. Labor attempt v2 distinguishes no call, entered and returned. Verify no-call refusals against a complete post-close observation. Client 2.27.0, CLI, gateway and DLL ship together for new games.
 
 - Expose the verified revolution menu, a city labor command and two exact unit orders for rehoming and disbanding. Check the selected target, visible resource map and actual outcome. Client 2.25.0, gateway, CLI and DLL ship together.
 

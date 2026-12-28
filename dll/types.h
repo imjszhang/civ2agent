@@ -312,6 +312,20 @@ constexpr std::uint32_t kVaPopupCaptions = 0x00635A48;  // OK, Help, Cancel
 constexpr int kStdButtonOk = 0;      // standard button types at kDlgButtonLayout
 constexpr int kStdButtonCancel = 2;
 
+// MGE 5.4.0f, Civ2UIA Civ2Types, Civ2ProcImplF and UiaPatchMapWindow.
+// Only handlers on the normal player path, never unit or city setters.
+constexpr std::uint32_t kVaMoveUnit = 0x00402829;
+constexpr std::uint32_t kVaMainWindowInfo = 0x006553D8;
+constexpr int kGraphicsWindowInfo = 0x48;
+constexpr int kWindowStructure = 0x08;
+constexpr int kCityWinSize = 0x15D4;
+constexpr int kCityWinZoom = 0x15D8;
+constexpr int kCityWinResources = 0x15EC;
+constexpr int kCityWinResourceMap = 0x165C;
+constexpr std::uint32_t kVaCityScale = 0x004016BD;
+constexpr std::uint32_t kVaScaleByZoom = 0x00401E83;
+constexpr std::uint32_t kVaCityResourcesClicked = 0x004014C9; // cdecl (city-local x, y)
+
 // City window (TCityWindow at 0x6A91B8). Static analysis of 0x509590,
 // 0x50A473 and 0x50BC4F. Open means Hidden == 0 and CityIndex != -1.
 constexpr std::uint32_t kVaCityWindow = 0x006A91B8;
@@ -331,17 +345,17 @@ constexpr std::uint32_t kVaImprovements = 0x0064C488;    // 67 x 8 bytes, string
 // 1 on the detail page, 2 on the description. Live 0x6A678C is 1 while the
 // window's document is up. Close is 0x4F5DD1 (thunk 0x401DCF): it raises the
 // done flag 0x6A677C, and 0x4F8D04 then drops the document.
-constexpr std::uint32_t kVaPediaStage = 0x006A6784;
+// Page history survives the view. Only the current graphics owner proves that the page exists.
 constexpr std::uint32_t kVaPediaKind = 0x006A6780;   // 1 and 8 are advances; other kinds are the encyclopedia
 constexpr std::uint32_t kVaPediaItem = 0x006A85A0;   // the advance (or other item) on the page
-constexpr std::uint32_t kVaPediaLive = 0x006A678C;
 // The page object passed to the advance draw (0x564E6D, ecx = 0x6A6668).
 // +0x120 is the page index; +0x7EC is the table of item ids the page shows.
 constexpr std::uint32_t kVaPediaWindow = 0x006A6668;
 constexpr int kPediaPage = 0x120;
 constexpr int kPediaEntries = 0x7EC;
-constexpr std::uint32_t kVaPediaClose = 0x004F5DD1;  // cdecl (): the page's close
-constexpr std::uint32_t kVaPediaDismiss = 0x004F8D04;  // cdecl (): drops the document once close has run
+// Registered close button (common to each page layout), not the document
+// destructor. The game releases the document and finishes the modal loop.
+constexpr std::uint32_t kVaPediaClose = 0x004F5B24;  // cdecl ()
 
 // The picture viewer used by the foreign-ministry report (0x43060B) and the
 // same family of modal pages. Object at 0x63EB10; +0x450 is the open id
@@ -401,6 +415,7 @@ constexpr std::uint32_t kVaModalDepth = 0x00637EA8;  // int, -1 idle, else 0..14
 constexpr std::uint32_t kVaModalStack = 0x00637EB0;  // void*[16], index == depth
 constexpr int kModalRunning = 0x8C;
 constexpr int kModalHandler = 0xA4;
+constexpr std::uint32_t kVaIntroClick = 0x0046DEA1;
 constexpr std::uint32_t kVaClickContinue = 0x00403585;
 // The throne view object while a palace still is on screen. FUN_0044ce16
 // stores it; the wait object is this + 0x54C. The scene number is at +0x1924.

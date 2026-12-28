@@ -10,7 +10,7 @@
 - 要求逐回合控制时先核实 `server_info.turn_controls=1`，再对完整 `state` 核实 `turn_controls.wait_at_turn_end=true`。缺失、未知或关闭均不能当作等待已启用。不要代改偏好。
 - `state.turn_controls.revolt=true` 才可用 `revolt` 打开王国革命菜单。确认和新政府只按当时窗口另答。无政府期可能跨多个回合，不重发。游戏要求税率时单独处理，重新读政体和经济。
 - `order(home)` 只在另一座本方城市内设定单位归属。`order(disband)` 请求解散当前单位，若有确认需另答。归属看单位 home，解散核对同一单位是否仍在，窗口打开本身不算成功。
-- 仅在当前城市报告可核验时用 `labor(city,x,y,assignment)`。entertain 撤下非市心工作格，work 把一名娱乐人员放回可尝试的非重叠格。变化后重读工作格、粮食、市民和净盾，数据缺失时不推断。
+- 仅在当前城市报告可核验时用 `labor(city,x,y,assignment)`。entertain 撤下非市心工作格，work 把一名娱乐人员放回可尝试的非重叠格。变化后重读工作格、粮食、市民和净盾，数据缺失时不推断。收到已核验的 labor_blocked 时按最新局面重判该城，不重发上一步或原计划。未确认结果必须停下。
 - `state(only="units,turn_controls")` 的 `turn_controls.commands` 仅反映本次 `active_unit` 已选中时的单位命令菜单。`null` 无法证明命令可用。`order` 和 `found-city` 要求先选中目标，核实同一行 `enabled=true` 和 `action`，建城对应 `found_city`，其他值对应 `order` 参数，`action=null` 没有受支持的映射。选中其他目标须单独 `activate` 后再读，这可能唤醒单位或中断工作。不要为枚举菜单逐个激活单位。不要把建要塞当作设防、建筑铁路当作铺路、加入城市当作建城，也不要把 `skip` 当作全局 `end-turn`。
 - `cities[].size` 表示城市规模，合计仍是规模。`building_name` 是当前生产项。`output` 中的 `food`、`shields`、`trade` 是本回合三项产出。`improvement_names` 只列已建设施。旧的顶层城市 `food`、`shields` 和 `improvements` 为空，不推断库存、进度、已建奇观或维护费。
 - `civ.tech_names` 与 `civ.techs` 逐项对应，保留同名项。`research_name` 是当前研究。仅当 `beakers` 和 `research_cost` 同时有效时才报告精确进度。产出、设施、科技名、进度与下列三张报表默认关闭，需由主机独立核实原生界面并启用。遇到弹窗或不稳定时点仍可能为空。不要为获取报告主动改变局面。

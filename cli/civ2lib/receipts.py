@@ -4,8 +4,8 @@ import re
 import secrets
 import time
 
-from civ2lib import modal
-from civ2lib.board import player_read
+from civ2lib import modal, record_check
+from civ2lib.board import complete_snapshot, player_read
 from civ2lib.pipe import fail
 
 TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
@@ -31,15 +31,31 @@ def _bound_refusal(value, request, nonce):
 def send(transact, request, connect_s, *, window_action=False):
     try:
         nonce = None
-        if (window_action and request.get("op") == "act" and request.get("dialog_id") and not request.get("windows")
+        labor = window_action and request.get("op") == "act" and request.get("name") == "labor"
+        if labor or (window_action and request.get("op") == "act" and request.get("dialog_id") and not request.get("windows")
                 and request.get("name") in ("respond", "close_city", "rates", "produce")):
             nonce = 1 + secrets.randbelow(2147483647)
         wire = dict(request, id=nonce) if nonce else request
         value = transact(wire, connect_s=connect_s)
         if isinstance(value, dict) and type(value.get("ok")) is bool:
             # Only the CLI may normalize a refusal into a recoverable outcome.
-            if {"expired_dialog_id", "replaced_dialog_id", "refusal_stage", "turn_readback"}.intersection(value):
+            if ({"expired_dialog_id", "replaced_dialog_id", "refusal_stage", "turn_readback",
+                 "labor_verified"}.intersection(value) or value.get("error") == "labor_blocked"):
                 return fail("cli_fault", "游戏回执包含保留字段，须复核执行结果")
+            if "labor_attempt" in value:
+                p = value["labor_attempt"]
+                if not (labor and type(value.get("id")) is int and value["id"] == nonce
+                        and record_check.labor_proof(p, request)
+                        and p["game_pid"] == request.get("expected_pid") and p["turn"] == request.get("expected_turn")
+                        and not {"target_guard", "effect", "action_applied", "raw_error"}.intersection(value)
+                        and value.get("dispatched") is not False and not refused(value)
+                        and (not value["ok"] or (p["stage"] == "done" and p["input"] == "paired"
+                                                and p["closed"] and type(value.get("city")) is int
+                                                and value["city"] == p["city"]))):
+                    return fail("cli_fault", "调工凭据与请求不符，须复核执行结果")
+                value.pop("id")
+            elif labor and (value["ok"] or (value.get("error") == "game_fault" and value.get("dispatched") is False)):
+                return fail("cli_fault", "缺少原生调工凭据，须复核执行结果")
             if "target_guard" in value:
                 if not _bound_refusal(value, request, nonce):
                     return fail("cli_fault", "游戏线程拒绝凭据不匹配，须复核执行结果")
@@ -225,6 +241,24 @@ def _labor_effect(request, before, after):
     if expected == new[1] and count == new[3]:
         return "applied"
     return "unchanged" if old == new else "unknown"
+
+
+def _labor_refusal(request, reply, before, after):
+    # Opening the window alone can move workers. A failed DOWN is only
+    # recoverable after a separate, complete and identical public read.
+    p = reply.get("labor_attempt")
+    if not (p and record_check.labor_refused(p) and reply.get("error") == "game_fault"
+            and set(reply) == {"ok", "error", "reason", "labor_attempt"} and reply["ok"] is False
+            and after and all(complete_snapshot(s) and s["background"] for s in (before, after))
+            and _labor_effect(request, before, after) == "unchanged"):
+        return False
+    city = entity(before, "cities", request["city"])
+    if not any((r["x"], r["y"]) == (city["x"], city["y"]) and r["economy"]
+               for r in before["reports"]["city_management"]["cities"]):
+        return False
+    return ({k: v for k, v in before.items() if k != "lease"} ==
+            {k: v for k, v in after.items() if k != "lease"} and
+            (before.get("lease") or {}).get("client") == (after.get("lease") or {}).get("client"))
 
 
 def effect(name, request, reply, before, after):
@@ -472,6 +506,9 @@ def execute(name, request, connect_s, transact):
                 readback = "menu_after_timeout"
     after = sample if sample["ok"] and same_process(before, sample) else {}
     try:
+        if name == "labor" and _labor_refusal(request, reply, before, after):
+            return receipt(name, reply, before, after, "blocked", False,
+                           error="labor_blocked", labor_verified=True)
         outcome = effect(name, request, reply, before, after)
         if late_refusal and outcome == "unknown" and not sample["ok"]:
             outcome = refusal_effect(name, request, reply, before)

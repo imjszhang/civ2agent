@@ -131,3 +131,30 @@ test('timeout alone cannot establish a turn, retry a save or resend an action',(
   assert.throws(()=>settle({}, {verified:false}),/unverified_checkpoint/);
   assert.equal(audit.progress().turn,1);
 });
+
+for(const mode of ['generic','managed']){
+  test(mode+' verifies an unchanged labor refusal against this request before resync',()=>{
+    function visit(patch={},bind={}) {
+      const {audit,archives}=simulated(mode);
+      const id='game', instance_id='f'.repeat(32), request_id=randomUUID();
+      const parameters={city:22,x:78,y:96,assignment:'entertain'};
+      if(mode==='managed') audit.registered({id,instance_id,turn:1,action:'labor',parameters,action_request_id:request_id});
+      audit.onTool('labor','started',windowBinding('labor',{...parameters,id,instance_id,turn:1,lease:'held',request_id,...bind}));
+      const p={v:1,game_pid:7,turn:1,...parameters,stage:'point',input:'none',closed:true};
+      audit.onTool('labor','completed',{...clear,session_id:id,instance_id,game_pid:7,request_id,turn_before:1,
+        turn_after:1,turn_advanced:false,record_seq:2,raw_ok:false,ok:false,error:'labor_blocked',raw_error:'game_fault',
+        dispatched:false,effect:'blocked',acknowledgement:false,requires_response:false,recovery_required:false,
+        action_applied:false,pending_action:null,labor_attempt:p,labor_verified:true,...patch});
+      const {city,...labor}=p;
+      assert.deepEqual(archives.at(-1).refusal.labor,labor);
+      assert.equal(archives.at(-1).refusal.request_id,request_id);
+      assert.equal(!!archives.at(-1).refusal.action_digest,mode==='managed');
+    }
+    visit();
+    for(const patch of [{record_seq:3},{dialog_id:'7-22'},{labor_verified:undefined},{recovery_required:true},
+      {action_applied:null},{raw_error:null},{turn_after:2},{request_id:'wrong'},{labor_attempt:{input:'none'}}])
+      assert.throws(()=>visit(patch),/unverified_labor_refusal/);
+    for(const bind of [{city:21},{lease:'other'},{assignment:'work'},{turn:2}])
+      assert.throws(()=>visit({},bind),/unverified_labor_refusal/);
+  });
+}

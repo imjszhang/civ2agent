@@ -36,6 +36,13 @@ def city_view(working=True):
     return board(cities=[dict(CITY, size=1)], reports=dict(city_management=dict(turn=4, cities=[row])))
 
 
+def labor_success(wire):
+    target = {k: wire[k] for k in ("city", "x", "y", "assignment")}
+    proof = dict(target, v=1, game_pid=wire["expected_pid"], turn=wire["expected_turn"],
+                 input="paired", stage="done", closed=True)
+    return dict(ok=True, id=wire["id"], city=wire["city"], labor_attempt=proof)
+
+
 # action, request fields, before, after
 CASES = (
     ("close-city", {}, board(city_window=WINDOW, dialog_id="101-1"), board()),
@@ -59,7 +66,8 @@ def check_writes(case, sent, request, count, *, window_action=True):
     case.assertEqual(len(sent), count)
     for wire in sent:
         expected = dict(request)
-        if window_action and request.get("dialog_id") and not request.get("windows"):
+        if window_action and (request.get("name") == "labor" or
+                              request.get("dialog_id") and not request.get("windows")):
             case.assertIs(type(wire["id"]), int)
             case.assertTrue(0 < wire["id"] <= 2147483647)
             case.assertNotIn("id", request)
@@ -94,7 +102,15 @@ class Receipts(unittest.TestCase):
 
     def run_action(self, name, args, replies, writes=1):
         command, params = commands.call_args(name, json.dumps(args))
-        pipe = Mock(side_effect=replies)
+        sequence = iter(replies)
+
+        def transact(wire, **_):
+            reply = next(sequence)
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply(wire) if callable(reply) else reply
+
+        pipe = Mock(side_effect=transact)
         with patch.object(commands, "transact", pipe), patch.object(dialogs, "transact", pipe), \
                 patch.object(commands, "live_lock", return_value=None), patch.object(dialogs.time, "sleep"):
             req, result = commands.run(command, params, 2)
@@ -109,8 +125,9 @@ class Receipts(unittest.TestCase):
     def test_all_actions_applied_refused_unknown(self):
         self.assertEqual({case[0] for case in CASES}, receipts.TRACKED)
         for name, args, before, after in CASES:
+            success = labor_success if name == "labor" else OK
             with self.subTest(action=name, case="applied"):
-                result = self.run_action(name, args, [before, OK, after, after])
+                result = self.run_action(name, args, [before, success, after, after])
                 self.assertTrue(result["ok"] and result["action_applied"] and result["dispatched"])
                 self.assertEqual(result["effect"], "applied")
                 self.assertIs(result["requires_response"], False)
@@ -119,7 +136,7 @@ class Receipts(unittest.TestCase):
                 self.assertFalse(result["ok"] or result["action_applied"] or result["dispatched"])
                 self.assertEqual((result["effect"], result["raw_error"]), ("blocked", "busy"))
             with self.subTest(action=name, case="post-read-failed"):
-                result = self.run_action(name, args, [before, OK, TIMEOUT])
+                result = self.run_action(name, args, [before, success, TIMEOUT])
                 self.assertFalse(result["ok"])
                 self.assertEqual((result["effect"], result["error"]), ("unknown", "unconfirmed"))
                 self.assertIs(result["raw_ok"], True)

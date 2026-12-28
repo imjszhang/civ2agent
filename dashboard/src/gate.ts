@@ -51,6 +51,20 @@ const ACTIONS = new Set(["move", "goto", "order", "produce", "respond", "activat
   "found-city", "rates", "labor", "revolt", "end-turn"]);
 const UNCERTAIN = new Set(["timeout", "not_connected", "cli_fault", "game_fault"]);
 
+// A city visit is already an interaction. Never let a bare "not sent"
+// clear a failed visit before the CLI has verified a fresh board.
+function verifiedLaborBlock(r: CliResult, a: CliResult) {
+  const p = r.labor_attempt as CliResult | undefined;
+  return r.error === "labor_blocked" && r.raw_error === "game_fault" && r.labor_verified === true &&
+    p?.v === 1 && p.input === "none" && p.closed === true && ["window","point","down"].includes(String(p.stage)) &&
+    p.game_pid === r.game_pid && Number.isSafeInteger(r.game_pid) && p.turn === r.turn_before &&
+    Number.isSafeInteger(p.turn) && p.turn === r.turn_after && (a.turn === undefined || a.turn === p.turn) &&
+    ["city","x","y","assignment"].every(k => p[k] === a[k]) && r.effect === "blocked" &&
+    ["ok","raw_ok","action_applied","dispatched","turn_advanced","acknowledgement","requires_response"].every(k => r[k] === false) &&
+    ["dialog_id","dialog","city_window","tax_window","pending_action"].every(k => r[k] === null) &&
+    !r.record_error && !r.observation_error && !r.unidentified_modal;
+}
+
 /** Only protocol fields, never the command body, holder, lease, or free-form CLI output. */
 function receipt(requestId: string | undefined, command: string, source: GateSource, result?: CliResult, args: CliResult = {}) {
   const error = typeof result?.error === "string" && /^[a-z_]{1,48}$/.test(result.error) ? result.error : null;
@@ -666,6 +680,12 @@ export class Gate {
     this.holder.touched = this.now();
     const prior = this.currentWrite;
     this.currentWrite = null;
+    if (command === "labor" && (result.labor_verified !== undefined || result.error === "labor_blocked" ||
+        (result.dispatched === false && (result.labor_attempt || result.error === "game_fault" || result.raw_error === "game_fault"))) &&
+        !verifiedLaborBlock(result, args)) {
+      Object.assign(result, {ok:false, error:"game_fault", effect:"unknown", dispatched:null, action_applied:null,
+        record_error:"unverified_labor"});
+    }
     try {
       if (prior) {
         const item = receipt(prior.request_id ?? undefined, command, this.holder.source, result, args);

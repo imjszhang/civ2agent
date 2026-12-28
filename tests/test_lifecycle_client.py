@@ -393,6 +393,61 @@ class TestLifecycleClient(unittest.TestCase):
             self.assertFalse((Path(temp) / "games/sample").exists())
 
     @unittest.skipUnless(os.name == "posix", "Mac archive")
+    def test_labor_refusal_only_syncs_the_active_process_and_bound_attempt(self):
+        files = pack()
+        session = dict(json.loads(files["session.json"]), game_pid=42, instance_id="run", record_mode="managed")
+        target = dict(city=3, x=1, y=3, assignment="entertain")
+        attempt = dict(target, v=1, turn=1, game_pid=42, stage="down", closed=True, input="none")
+        append(files, 1, "intent", "adjust", command="labor", args=target, action_digest="a"*64)
+        append(files, 1, "result", "adjust", command="labor", dispatched=False, ok=False, raw_ok=False,
+               action_applied=False, acknowledgement=False, requires_response=False, turn_advanced=False,
+               turn_before=1, turn_after=1, dialog_id=None, dialog=None, city_window=None, tax_window=None,
+               error="labor_blocked", raw_error="game_fault", labor_verified=True, effect="blocked",
+               labor_attempt=attempt)
+        proof = dict(request_id="adjust", instance_id="run", action_digest="a"*64, prev="", command="labor",
+                     turn=1, labor={k: v for k, v in attempt.items() if k != "city"})
+        args = dict(id="sample", title="test", turn=1, sequence=2, record_mode="managed", phase="record",
+                    refusal=proof)
+        with tempfile.TemporaryDirectory() as temp, patch.object(client.archive, "fetch", return_value=(files, "a")), \
+                patch.object(client.archive.time, "sleep"):
+            root = Path(temp)
+            files["session.json"] = encode(dict(session, game_pid=43))
+            with self.assertRaisesRegex(ValueError, "wrong labor process"):
+                client.sync("url", "token", args, root, "test")
+            files["session.json"] = encode(session)
+            for changes in (dict(v=True), dict(closed=1), dict(turn=1.0), dict(city=3), dict(stage="point")):
+                wrong = dict(proof, labor=dict(proof["labor"], **changes))
+                with self.subTest(changes=changes), self.assertRaises(client.InterfaceProofError):
+                    client.sync("url", "token", dict(args, refusal=wrong), root, "test")
+            self.assertFalse((root / "games/sample").exists())
+            receipt = client.sync("url", "token", args, root, "test")
+            self.assertEqual(receipt["verified_refusal"], "adjust")
+            self.assertEqual(receipt["executions"]["seq"], 2)
+
+    def test_generic_slot_labor_refusal_needs_the_same_logged_visit(self):
+        session = dict(id="s", instance_id="i", record_mode="generic")
+        target = dict(city=3, x=1, y=3, assignment="entertain")
+        attempt = dict(target, v=1, turn=89, game_pid=42, stage="down", closed=True, input="none")
+        proof = dict(request_id="r", turn=89, labor={k: v for k, v in attempt.items() if k != "city"})
+        result = dict(labor_attempt=attempt, error="labor_blocked", labor_verified=True, dispatched=False,
+                      effect="blocked", raw_error="game_fault")
+        req = dict(name="labor", expected_pid=42, expected_turn=89, **target)
+        log = dict(request_id="r", command="labor", session_id="s", instance_id="i",
+                   request=req, response=dict(result, game_pid=42, record_seq=2))
+
+        def verify(*entries):
+            files = {"log.jsonl": b"".join(encode(e) + b"\n" for e in entries)}
+            client._labor_process(session, files, proof, 2, result)
+
+        verify(log)
+        for bad in ([], [log, log], [dict(log, request_id="old")], [dict(log, instance_id="other")],
+                    [dict(log, request=dict(req, expected_pid=43))], [dict(log, request=dict(req, city=2))],
+                    [dict(log, response=dict(log["response"], record_seq=4))],
+                    [dict(log, response=dict(log["response"], labor_verified=1))]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify(*bad)
+
+    @unittest.skipUnless(os.name == "posix", "Mac archive")
     def test_rejected_ui_does_not_certify_or_discard_the_raw_chain(self):
         f = example()
         f["session.json"] = encode(dict(json.loads(f["session.json"]), game_pid=42, instance_id="run"))

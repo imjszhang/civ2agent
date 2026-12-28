@@ -22,8 +22,8 @@ export function windowBinding(action, args) {
     lease_sha256:typeof lease==='string'?digest(lease):undefined};
   if (action==='confirm_turn') return {id,instance_id,turn,request_id,origin_request_id:parameters.origin_request_id,
     lease_sha256:typeof lease==='string'?digest(lease):undefined};
-  if (!parameters.dialog_id || !['respond','close-city','rates','produce'].includes(action)) return;
-  return {id, instance_id, turn, request_id, dialog_id:parameters.dialog_id,
+  if (action!=='labor' && (!parameters.dialog_id || !['respond','close-city','rates','produce'].includes(action))) return;
+  return {id, instance_id, turn, request_id, ...(action==='labor'?{parameters}:{dialog_id:parameters.dialog_id}),
     lease_sha256:typeof lease==='string' ? digest(lease) : undefined,
     action_digest:actionDigest({id,instance_id,turn,action,parameters})};
 }
@@ -334,6 +334,11 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       if (phase==='started') {
         if (discardedWindow && name!=='confirm_turn') fail('unverified_window_change');
         answering = undefined;
+        if (name==='labor' && value?.parameters && ready() && !fence && !stopping && !arriving && !modal &&
+            value.turn===turn && value.id===id && value.instance_id===instance &&
+            value.lease_sha256===lease && value.request_id &&
+            (task.recordMode==='generic' || (pending?.key===value.request_id && pending.digest===value.action_digest)))
+          answering=value;
         if (actions.has(name) && value?.dialog_id && !fence && !segment.protect && ready() && !stopping &&
             confirmedWindow && observedWindow && observedWindow===value.dialog_id &&
             (observedAction===name || (name==='produce' && observedAction==='close-city' && !arriving)) &&
@@ -572,6 +577,28 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
         value.city_window === null && value.tax_window === null;
     }
     let refusal;
+    if (value.labor_verified!==undefined || value.error==='labor_blocked' ||
+        (name==='labor' && row.dispatched===false && (value.labor_attempt || row.raw_error==='game_fault'))) {
+      const p=value.labor_attempt, args=answering?.parameters;
+      if (name!=='labor' || !args || !p || value.labor_verified!==true || row.request_id!==answering.request_id ||
+          !['window','point','down'].includes(p.stage) || !isDeepStrictEqual(p,{
+            v:1,city:args.city,x:args.x,y:args.y,assignment:args.assignment,game_pid:pid,turn,
+            input:'none',closed:true,stage:p.stage}) ||
+          row.session_id!==id || row.instance_id!==instance || row.game_pid!==pid || row.admitted===false ||
+          row.turn_before!==turn || row.turn_after!==turn || row.turn_advanced!==false ||
+          row.ok!==false || row.raw_ok!==false || row.error!=='labor_blocked' || row.raw_error!=='game_fault' ||
+          row.effect!=='blocked' || row.dispatched!==false || row.action_applied!==false || row.acknowledgement!==false ||
+          row.recovery_required!==false || row.requires_response!==false || row.record_seq!==sequence+2 ||
+          value.pending_action!==null || value.record_error || value.unidentified_modal || value.window_resolved ||
+          value.checkpoint || value.expired_dialog_id!==undefined ||
+          ['dialog_id','dialog','city_window','tax_window'].some(k=>value[k]!==null))
+        return fail('unverified_labor_refusal');
+      const {city, ...labor}=p;
+      refusal={request_id:row.request_id,command:name,turn,instance_id:instance,labor,
+        ...(task.recordMode==='managed' && {action_digest:answering.action_digest})};
+      row.labor_stage=p.stage;
+      board=continuity=undefined;
+    }
     if (actions.has(name) && value.expired_dialog_id!==undefined) {
       if (follow) return fail('unverified_window_follow');
       const cp=value.checkpoint, expected=currentTurn();

@@ -15,7 +15,7 @@ ARGUMENTS = ("unit", "x", "y", "city", "order", "assignment", "item", "item_id",
 RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",
           "turn_advanced", "dialog_id", "dialog", "city_window", "tax_window", "observation_error",
-          "expired_dialog_id")
+          "expired_dialog_id", "labor_attempt", "labor_verified")
 _BASE = frozenset("v id instance_id turn seq at source kind request_id prev hash".split())
 _FIELDS = {
     "intent": _BASE.union(("command", "args", "snapshot", "context", "action_digest", "turn_key")),
@@ -28,6 +28,45 @@ _FIELDS = {
 def check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def labor_proof(p, args):
+    """Native city visit, not a claim that the player's requested change took effect."""
+    return (isinstance(p, dict) and set(p) == {
+        "v", "game_pid", "turn", "city", "x", "y", "assignment", "stage", "input", "closed"}
+        and all(type(p[k]) is int for k in ("v", "game_pid", "turn", "city", "x", "y"))
+        and p["v"] == 1 and p["game_pid"] > 0 and p["turn"] > 0 and type(p["closed"]) is bool
+        and all(type(args.get(k)) is int and p[k] == args[k] >= 0 for k in ("city", "x", "y"))
+        and p["assignment"] == args.get("assignment") in ("work", "entertain")
+        and p["input"] in ("none", "down", "paired")
+        and p["stage"] in ("show", "city", "workers", "desktop", "lock", "window", "point",
+                           "down", "up", "close", "modal", "done"))
+
+
+def labor_refused(p):
+    return p["input"] == "none" and p["closed"] is True and p["stage"] in ("window", "point", "down")
+
+
+def check_labor(row, intent):
+    p = row.get("labor_attempt")
+    if "labor_attempt" in row or "labor_verified" in row or row.get("error") == "labor_blocked":
+        check(row["command"] == "labor" and labor_proof(p, intent["args"]) and
+              row["seq"] == intent["seq"] + 1 and p["turn"] == intent["turn"], "invalid labor attempt")
+        if "labor_verified" in row or row.get("error") == "labor_blocked" or row.get("dispatched") is False:
+            check(labor_refused(p) and row.get("labor_verified") is True and row.get("error") == "labor_blocked"
+                  and row.get("effect") == "blocked" and row.get("raw_error") == "game_fault"
+                  and row.get("turn_before") == row.get("turn_after") == p["turn"]
+                  and all(row.get(k) is False for k in ("ok", "raw_ok", "action_applied", "dispatched",
+                          "acknowledgement", "requires_response", "turn_advanced"))
+                  and all(k in row and row[k] is None for k in ("dialog_id", "dialog", "city_window", "tax_window"))
+                  and not row.get("observation_error"), "invalid labor refusal")
+        elif row.get("effect") != "unknown":
+            check(p["stage"] == "done" and p["input"] == "paired" and p["closed"] and
+                  row.get("raw_ok") is True and row.get("dispatched") is True and
+                  row.get("effect") in ("applied", "unchanged"), "invalid labor effect")
+    elif row["command"] == "labor":
+        check(not (row.get("dispatched") is False and "game_fault" in (row.get("error"), row.get("raw_error"))),
+              "unverified labor refusal")
 
 
 def version(session):
@@ -200,6 +239,7 @@ def _links(rows):
                       ("turn", "command", "instance_id", "source")), "invalid action result")
                 check(not row.get("acknowledgement") or row.get("dispatched") is False,
                       "acknowledgement marked dispatched")
+                check_labor(row, intent)
                 if "expired_dialog_id" in row:
                     old = row["expired_dialog_id"]
                     check(_text(old) and re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", old)

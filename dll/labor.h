@@ -5,6 +5,33 @@
 
 namespace civ2::detail {
 
+// An open city can refresh its workforce before the player clicks anything.
+// Keep the guards on the game thread; never publish internal slot data.
+struct CityVisit {
+  int turn, id, owner, x, y, size, workers;
+  std::uint32_t specialists;
+
+  static CityVisit Capture(int turn, const City& c) {
+    return {turn, c.id, c.owner, c.x, c.y, c.size, c.workers, c.specialists};
+  }
+  bool Matches(int current, const City& c) const {
+    return turn == current && id == c.id && owner == c.owner && x == c.x && y == c.y && size == c.size;
+  }
+  bool SameWorkers(const City& c) const {
+    return workers == c.workers && specialists == c.specialists;
+  }
+};
+
+enum class LaborInput { None, Down, Paired };
+
+// "paired" means both messages were accepted, not that the game applied
+// the order. Only a fresh management report can establish its effect.
+template <typename Post>
+inline LaborInput PostLaborPair(Post post) {
+  if (!post(true)) return LaborInput::None;
+  return post(false) ? LaborInput::Paired : LaborInput::Down;
+}
+
 // Relative to the outside of the 976 x 680 MGE city window. Accept only
 // a resource diamond, excluding the city, its four corners and all buttons.
 struct LaborTarget {

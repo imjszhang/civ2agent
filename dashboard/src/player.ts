@@ -83,6 +83,9 @@ function receipt(body: CliResult): CliResult {
     "unidentified_modal changed raw_changed arrived film selected palace_part attached status active running in_game " +
     "exited saved restored unlocked pause_verified");
   if (body.ok !== true) clean.error = errorOf(body);
+  if (body.labor_attempt !== undefined)
+    clean.labor_attempt = pick(body.labor_attempt, "v city x y assignment game_pid turn stage input closed");
+  if (typeof body.labor_verified === "boolean") clean.labor_verified = body.labor_verified;
   // Omit game filenames and paths from diagnostic fields; retain failure signals.
   if (typeof clean.saved !== "boolean") delete clean.saved;
   if (typeof clean.id !== "string") delete clean.id;

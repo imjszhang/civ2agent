@@ -16,6 +16,36 @@ int main() {
   CHECK(!ResourceDiamond(1,2,1,5,true).bit && !ResourceDiamond(2,0,21,5,true).bit);
   auto t = ResourceDiamond(2,0,1,5,true);
   CHECK(t.x==234 && t.y==237 && t.bit==2 && t.city_id==5 && t.release);
+  City city{};
+  city.id = 5;
+  city.x = 2;
+  city.y = 4;
+  city.owner = 2;
+  city.size = 2;
+  city.workers = t.bit;
+  const auto visit = CityVisit::Capture(58, city);
+  CHECK(visit.Matches(58, city) && visit.SameWorkers(city) && !visit.Matches(59, city));
+  for (int i = 0; i < 5; ++i) {
+    auto other = city;
+    if (i == 0) ++other.id;
+    if (i == 1) ++other.x;
+    if (i == 2) ++other.y;
+    if (i == 3) ++other.owner;
+    if (i == 4) ++other.size;
+    CHECK(!visit.Matches(58, other));
+  }
+  city.workers |= 4; // same target bit, different assignment in the same window
+  CHECK(!visit.SameWorkers(city));
+  city.workers = t.bit;
+  city.specialists = 1;
+  CHECK(!visit.SameWorkers(city));
+  std::string calls;
+  auto post = [&](bool down) { calls += down ? "D" : "U"; };
+  CHECK(PostLaborPair([&](bool down) { post(down); return false; }) == LaborInput::None && calls == "D");
+  calls.clear();
+  CHECK(PostLaborPair([&](bool down) { post(down); return down; }) == LaborInput::Down && calls == "DU");
+  calls.clear();
+  CHECK(PostLaborPair([&](bool down) { post(down); return true; }) == LaborInput::Paired && calls == "DU");
   civ2::reports::CityManagement row{2,4,2};
   CHECK(!Assignable(row,4,4,true));
   row.worked = std::vector<civ2::reports::WorkedTile>{{2,4},{4,4}};

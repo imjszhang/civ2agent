@@ -422,14 +422,16 @@ def _visible_execution(row, verified):
                 "observation_error confirms from_turn evidence_request_id observed_turn action_digest")
     args = row.get("args")
     if isinstance(args, dict):
-        out["args"] = _pick(args, "unit x y city order item item_id tax science dialog_id option text")
+        out["args"] = _pick(args, "unit x y city order item item_id tax science assignment dialog_id option text")
         if isinstance(args.get("edits"), list) and all(isinstance(x, str) for x in args["edits"]):
             out["args"]["edits"] = args["edits"]
     if isinstance(row.get("snapshot"), dict):
         out["snapshot"] = _visible_board(row["snapshot"])
         verified = out["snapshot"].get("player_view") == 1
     if verified:
-        out.update(_pick(row, "dialog_id expired_dialog_id"))
+        out.update(_pick(row, "dialog_id expired_dialog_id labor_verified"))
+        if isinstance(row.get("labor_attempt"), dict):
+            out["labor_attempt"] = _pick(row["labor_attempt"], "v city x y assignment game_pid turn stage input closed")
         out.update(_visible_windows(row))
         if isinstance(row.get("context"), dict):
             out["context"] = _visible_windows(row["context"])

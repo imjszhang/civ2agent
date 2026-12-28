@@ -60,6 +60,7 @@ export class PlayerRefs {
       if (typeof o.index==="number") o.index=ref(name==="produce"?"city":"unit",o.index);
       if (typeof o.active_unit==="number") o.active_unit=ref("unit",o.active_unit) ?? -1;
       if (isRow(o.city_window)) o.city_window=render(o.city_window);
+      if (isRow(o.labor_attempt)) o.labor_attempt=render(o.labor_attempt);
       if (isRow(o.dialog)) {
         const { window: _native, options, ...dialog } = o.dialog;
         const selection = typeof dialog.title === "string" && dialog.title.includes("选择现役部队");

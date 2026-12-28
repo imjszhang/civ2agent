@@ -173,6 +173,35 @@ void TestPlayerGates() {
   }
   *At<int>(kVaCityWindow + kCityWinCityIndex) = 1;
   Expect(CityWindowJson() == hidden, "no foreign city via window");
+  {
+    // A replaced window must never be closed, even during error cleanup.
+    // This image has no executable handlers. Run the actual poll paths.
+    g_pending.kind = PendingKind::Produce;
+    g_produce = {};
+    g_produce.visit = CityVisit::Capture(10, Cities()[0]);
+    g_produce.city = 0;
+    g_produce.stage = ProduceStage::Closing;
+    Expect(PollProduce().empty() && g_pending.kind == PendingKind::Produce,
+           "nested close poll cannot finish an in-flight exit");
+    g_produce.stage = ProduceStage::Changed;
+    g_produce.at = GetTickCount() - kProduceStepMs;
+    g_produce.answer = R"({"ok":true})";
+    Expect(PollProduce().find("game_fault") != std::string::npos && OpenCityWindow() == 1 &&
+           g_pending.kind == PendingKind::None, "production success cannot hide a replacement");
+    g_pending.kind = PendingKind::Produce;
+    g_produce.labor = ResourceDiamond(2, 0, 1, 10, true);
+    g_produce.tile_x = 2;
+    g_produce.tile_y = 0;
+    g_produce.input = LaborInput::Paired;
+    g_produce.stage = ProduceStage::Assigned;
+    const auto result = PollProduce();
+    Expect(result.find(R"("labor_attempt":{"v":1,"city":0,)") != std::string::npos &&
+           result.find(R"("turn":10,"x":2,"y":0,"assignment":"entertain")") != std::string::npos &&
+           result.find(R"("input":"paired","stage":"city","closed":false)") != std::string::npos &&
+           OpenCityWindow() == 1 && g_pending.kind == PendingKind::None,
+           "a completed pair with a replaced window is not a verified assignment");
+    g_produce = {};
+  }
   auto report = ViewJson();
   CivAt(2)->treaties[3] = kTreatyContact | kTreatyEmbassy;
   CivAt(3)->gold = 777777;

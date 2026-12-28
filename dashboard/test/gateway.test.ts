@@ -896,3 +896,21 @@ test("restart needs a fresh read of the independently running process under the 
   stopped=await run.requestShutdown();
   assert.equal(stopped,true);
 });
+
+test("only a verified labor refusal can clear a failed city visit", async () => {
+  const args={city:2,x:130,y:90,assignment:"entertain",turn:89};
+  const attempt={...args,v:1,game_pid:123,input:"none",stage:"down",closed:true};
+  const safe={ok:false,raw_ok:false,raw_error:"game_fault",error:"labor_blocked",effect:"blocked",game_pid:123,
+    labor_attempt:attempt,labor_verified:true,turn_before:89,turn_after:89,dispatched:false,action_applied:false,
+    turn_advanced:false,acknowledgement:false,requires_response:false,dialog_id:null,dialog:null,city_window:null,
+    tax_window:null,pending_action:null};
+  for(const patch of [{},{labor_verified:false},{dialog_id:"123-1"},{turn_after:90},{error:"game_fault"},
+    {labor_attempt:{...attempt,input:"down"}},{labor_attempt:{...attempt,city:1}}]) {
+    const gate=new Gate(60_000,()=>0);
+    const lease=String(gate.claim("labor","mcp").lease);
+    const result=await runMutation(gate,"labor",lease,"mcp",async()=>({...safe,...patch}),undefined,"test-labor",args);
+    const blocked=Object.keys(patch).length===0;
+    assert.equal(result.effect,blocked?"blocked":"unknown");
+    assert.equal(gate.writeStatus().recovery_required,!blocked);
+  }
+});

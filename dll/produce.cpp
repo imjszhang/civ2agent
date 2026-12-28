@@ -84,25 +84,71 @@ bool IsProductionList(void* dlg, int city) {
   return title.find(CityName(Cities()[city])) != std::string::npos;
 }
 
-std::string FinishProduce(const std::string& response) {
+static bool SameVisit() {
+  const int city = g_produce.city;
+  return MatchLive() && HumansTurn() && OwnCitySlot(Cities(), G()->total_cities, Human(), city) &&
+         g_produce.visit.Matches(G()->turn, Cities()[city]);
+}
+
+static bool SameRun(int run) {
+  return g_pending.kind == PendingKind::Produce && g_produce.run == run;
+}
+
+static std::string ProduceResult(std::string result, const char* stage, bool closed = false) {
+  const auto& p = g_produce;
+  if (p.labor.bit) {
+    const char* input = p.input == LaborInput::None ? "none" : p.input == LaborInput::Down ? "down" : "paired";
+    result.insert(1, R"("labor_attempt":{"v":1,"city":)" + std::to_string(p.city) +
+                         R"(,"game_pid":)" + std::to_string(GetCurrentProcessId()) +
+                         R"(,"turn":)" + std::to_string(MatchLive() ? G()->turn : -1) +
+                         R"(,"x":)" + std::to_string(p.tile_x) + R"(,"y":)" + std::to_string(p.tile_y) +
+                         R"(,"assignment":)" + JsonString(p.labor.release ? "entertain" : "work") +
+                         R"(,"input":)" + JsonString(input) + R"(,"stage":)" + JsonString(stage) +
+                         R"(,"closed":)" + (closed ? "true}," : "false},"));
+  }
   g_pending = {};
   g_produce.stage = ProduceStage::Idle;
+  return result;
+}
+
+static std::string FinishProduce(const std::string& response, const char* stage = "city", bool closed = false) {
+  auto result = ProduceResult(response, stage, closed);
   RefreshShadow();
-  return response;
+  return result;
 }
 
 // A popup the player would have to answer came up mid-way (a shield-loss
 // confirmation, advice). Report it as it stands; nothing is answered for the
 // agent and the city window is left as it is.
-std::string HandOffProduce() {
-  g_pending = {};
-  g_produce.stage = ProduceStage::Idle;
-  return std::string("{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"游戏弹出了对话框，先 respond\",\"city_window\":") +
-         CityWindowJson() + ",\"dialog\":" + DialogJson() + "}";
+static std::string HandOffProduce() {
+  return ProduceResult(std::string(R"({"ok":false,"error":"modal_open","reason":"游戏弹出了对话框，先 respond","city_window":)") +
+                       CityWindowJson() + ",\"dialog\":" + DialogJson() + "}", "modal");
 }
 
-void CloseCityWindowIfOpened() {
-  if (!g_produce.was_open && !CityWindowLocked() && OpenCityWindow() >= 0) SehCityWindowExit();
+// Only close the same city we opened. Exit pumps the game's message loop:
+// a nested poll can hand off a popup or even start a different request.
+static std::string CloseAndFinish(const std::string& response, const char* stage = "done") {
+  if (!SameVisit() || OpenCityWindow() != g_produce.city)
+    return FinishProduce(UnconfirmedJson("城市窗口已变化，未关闭"));
+  if (DialogPtr() || GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen()) return HandOffProduce();
+  if (g_produce.was_open) return FinishProduce(response, stage);
+  if (CityWindowLocked() || GameTaxWindowOpen())
+    return FinishProduce(UnconfirmedJson("城市窗口被锁定，未关闭"), "lock");
+  if (!BackgroundDesktop()) return FinishProduce(UnconfirmedJson("游戏已不在后台，未关闭"), "desktop");
+  g_produce.stage = ProduceStage::Closing;
+  const int run = g_produce.run;
+  const int fault = SehCityWindowExit();
+  if (!SameRun(run)) return {};
+  if (!SameVisit()) return FinishProduce(UnconfirmedJson("关窗时城市状态已变化"));
+  if (DialogPtr() || GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen()) return HandOffProduce();
+  const auto* hidden = At<int>(kVaCityWindow + kCityWinHidden);
+  if (fault || !Readable(hidden, sizeof(int)) || !*hidden || CityWindowLocked() || GameTaxWindowOpen() ||
+      !BackgroundDesktop())
+    return FinishProduce(UnconfirmedJson("未确认城市窗口已关闭"), "close");
+  if (g_produce.labor.bit && g_produce.input == LaborInput::None &&
+      !g_produce.visit.SameWorkers(Cities()[g_produce.city]))
+    return FinishProduce(ErrJson("game_fault", "城市窗口刷新时工作分配已变化"), "workers", true);
+  return FinishProduce(response, stage, true);
 }
 
 // Use the same attested, player-visible report as observe. Never open a
@@ -150,25 +196,50 @@ static BOOL CALLBACK PickLaborWindow(HWND window, LPARAM param) {
   return TRUE;
 }
 
-static bool PostLabor(const LaborTarget& target) {
+// No refusal in this function can attest to an unchanged city. Even
+// before DOWN, opening and closing the city may have affected workers.
+static std::string PostLabor(const LaborTarget& target) {
   const auto& city = Cities()[g_produce.city];
-  if (city.id != target.city_id || !!(city.workers & target.bit) != target.release ||
-      !BackgroundDesktop() || CityWindowLocked() || GameModalScreenOpen() || GameTaxWindowOpen()) return false;
+  if (!g_produce.visit.SameWorkers(city) || !!(city.workers & target.bit) != target.release)
+    return CloseAndFinish(ErrJson("game_fault", "打开城市后工作分配与预期不符"), "workers");
+  if (CityWindowLocked() || GameTaxWindowOpen())
+    return FinishProduce(UnconfirmedJson("城市窗口被锁定，未点击"), "lock");
+  if (!BackgroundDesktop()) return FinishProduce(UnconfirmedJson("游戏已不在后台，未点击"), "desktop");
   CityPick pick;
   HWND main = MainWindow();
-  if (!main) return false;
-  EnumChildWindows(main, PickLaborWindow, reinterpret_cast<LPARAM>(&pick));
+  if (main) EnumChildWindows(main, PickLaborWindow, reinterpret_cast<LPARAM>(&pick));
   RECT r{};
-  if (pick.count != 1 || !GetWindowRect(pick.only, &r)) return false;
+  if (pick.count != 1 || !GetWindowRect(pick.only, &r))
+    return CloseAndFinish(ErrJson("game_fault", "未找到唯一的城市资源图窗口"), "window");
   POINT pt{r.left + target.x, r.top + target.y};
   if (!ScreenToClient(pick.only, &pt) || !GetClientRect(pick.only, &r) || !PtInRect(&r, pt) ||
-      ChildWindowFromPointEx(pick.only, pt, CWP_SKIPINVISIBLE) != pick.only) return false;
+      ChildWindowFromPointEx(pick.only, pt, CWP_SKIPINVISIBLE) != pick.only)
+    return CloseAndFinish(ErrJson("game_fault", "无法核对资源图工作格位置"), "point");
   // Both messages are delivered only to this same-thread child. No cursor
   // movement, foreground activation, desktop input or keyboard fallback.
   const auto point = MAKELPARAM(pt.x, pt.y);
-  if (!PostMessageA(pick.only, WM_LBUTTONDOWN, MK_LBUTTON, point)) return false;
-  g_produce.input_sent = true;
-  return PostMessageA(pick.only, WM_LBUTTONUP, 0, point) != FALSE;
+#if defined(CIV2_TEST_LABOR_REFUSE_ONCE) || defined(CIV2_TEST_LABOR_HALF_ONCE)
+  static bool injected = false;
+  if (!injected) {
+    injected = true;
+#ifdef CIV2_TEST_LABOR_HALF_ONCE
+    g_produce.input = LaborInput::Down;
+#endif
+  } else
+#endif
+  {
+    g_produce.input = PostLaborPair([&](bool down) {
+      return PostMessageA(pick.only, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0, point) != FALSE;
+    });
+  }
+  if (g_produce.input == LaborInput::None)
+    return CloseAndFinish(ErrJson("game_fault", "工作格按下消息未能入队"), "down");
+  if (g_produce.input == LaborInput::Down)
+    return FinishProduce(UnconfirmedJson("工作格抬起消息未能入队"), "up");
+  g_produce.stage = ProduceStage::Assigned;
+  g_produce.at = GetTickCount();
+  KeepPumping(g_produce.at);
+  return {};
 }
 
 // Opens the city window the way a click on the city does. Empty while the
@@ -201,7 +272,10 @@ std::string BeginProduce(const ActArgs& a) {
   g_produce = {};
   g_produce.run = ++g_produce_runs;
   g_produce.city = a.city;
+  g_produce.visit = CityVisit::Capture(game->turn, Cities()[a.city]);
   g_produce.labor = labor;
+  g_produce.tile_x = a.x;
+  g_produce.tile_y = a.y;
   g_produce.item = a.item;
   g_produce.item_id = a.item_id;
   g_produce.was_open = open == a.city;
@@ -209,10 +283,12 @@ std::string BeginProduce(const ActArgs& a) {
   if (open != a.city) {
     g_produce.stage = ProduceStage::Showing;
     int run = g_produce.run;
-    if (SehCityWindowShow(a.city)) return FinishProduce(ErrJson("game_fault", "打开城市窗口时出错"));
+    const int fault = SehCityWindowShow(a.city);
     // A popup during Show (tutorial help) may have taken the command over.
-    if (g_pending.kind != PendingKind::Produce || g_produce.run != run) return {};
-    if (OpenCityWindow() != a.city) return FinishProduce(ErrJson("game_fault", "城市窗口没有打开"));
+    if (!SameRun(run)) return {};
+    if (!SameVisit() || OpenCityWindow() != a.city)
+      return FinishProduce(ErrJson("game_fault", "未核实目标城市窗口"), "show");
+    if (fault) return CloseAndFinish(ErrJson("game_fault", "打开城市窗口时出错"), "show");
   }
   g_produce.stage = ProduceStage::Opened;
   g_produce.at = GetTickCount();
@@ -222,7 +298,7 @@ std::string BeginProduce(const ActArgs& a) {
 std::string PollProduce() {
   // A message loop may have run between steps. Never inspect the contents
   // of a slot once the player has lost the city.
-  if (!MatchLive() || !OwnCitySlot(Cities(), G()->total_cities, Human(), g_produce.city))
+  if (!SameVisit())
     return FinishProduce(UnconfirmedJson("城市状态已变化，请重新核对"));
   DWORD now = GetTickCount();
   void* dlg = DialogPtr();
@@ -234,28 +310,17 @@ std::string PollProduce() {
       if (dlg) return HandOffProduce();
       if (now - g_produce.at < kProduceStepMs) break;
       if (OpenCityWindow() != g_produce.city) return FinishProduce(ErrJson("game_fault", "城市窗口已经关了"));
-      if (g_produce.labor.bit) {
-        if (!PostLabor(g_produce.labor)) {
-          if (g_produce.input_sent) return FinishProduce(UnconfirmedJson("工作格点击未完整投递"));
-          g_produce.stage = ProduceStage::ClosingLabor;
-          CloseCityWindowIfOpened();
-          return FinishProduce(ErrJson("game_fault", "无法核对资源图或工作格已变化"));
-        }
-        g_produce.stage = ProduceStage::Assigned;
-        g_produce.at = now;
-        break;
-      }
+      if (GameModalScreenOpen() || GameMovieOpen() || GameCouncilOpen()) return HandOffProduce();
+      if (g_produce.labor.bit) return PostLabor(g_produce.labor);
       // Change runs the list's own loop; PollProduce answers it from there
       // (Picking, Picked) and the call returns once the list has closed.
       g_produce.stage = ProduceStage::Picking;
       int run = g_produce.run;
       int fault = SehCityChange();
-      if (g_pending.kind != PendingKind::Produce || g_produce.run != run) return {};  // handed off or cancelled
-      if (fault) return FinishProduce(ErrJson("game_fault", "「更改」处理函数异常"));
-      if (g_produce.stage == ProduceStage::Picking) {
-        CloseCityWindowIfOpened();
-        return FinishProduce(ErrJson("game_fault", "游戏没有打开生产列表"));
-      }
+      if (!SameRun(run)) return {};  // handed off or cancelled
+      if (fault) return CloseAndFinish(ErrJson("game_fault", "「更改」处理函数异常"));
+      if (g_produce.stage == ProduceStage::Picking)
+        return CloseAndFinish(ErrJson("game_fault", "游戏没有打开生产列表"));
       g_produce.stage = ProduceStage::Changed;
       g_produce.at = now;
       break;
@@ -263,24 +328,15 @@ std::string PollProduce() {
     case ProduceStage::Assigned: {
       if (dlg || GameModalScreenOpen()) return HandOffProduce();
       if (now - g_produce.at < kProduceStepMs) break;
-      if (OpenCityWindow() != g_produce.city || Cities()[g_produce.city].id != g_produce.labor.city_id ||
-          CityWindowLocked()) return FinishProduce(UnconfirmedJson("工作格窗口已变化"));
-      // The Exit handler pumps messages while hiding the window. Keep a
-      // nested poll from handling the just-closed window a second time.
-      g_produce.stage = ProduceStage::ClosingLabor;
-      const int run = g_produce.run;
-      CloseCityWindowIfOpened();
-      if (g_pending.kind != PendingKind::Produce || g_produce.run != run) return {};
-      if (OpenCityWindow() >= 0) return FinishProduce(UnconfirmedJson("工作格调整后窗口仍在"));
-      return FinishProduce(OkJson("\"city\":" + std::to_string(g_produce.city)));
+      return CloseAndFinish(OkJson("\"city\":" + std::to_string(g_produce.city)));
     }
-    case ProduceStage::ClosingLabor:
+    case ProduceStage::Closing:
       if (dlg || GameModalScreenOpen()) return HandOffProduce();
       return {};
     case ProduceStage::Picking: {
       if (GameModalScreenOpen()) return HandOffProduce();
       if (!dlg) break;
-      if (!IsProductionList(dlg, g_produce.city)) return HandOffProduce();
+      if (OpenCityWindow() != g_produce.city || !IsProductionList(dlg, g_produce.city)) return HandOffProduce();
       DialogChoices listed = ChoicesFor(dlg);
       std::vector<MenuChoice>& choices = listed.choices;
       int target = -1, cancel = -1, ok = -1, help = -1;
@@ -327,7 +383,9 @@ std::string PollProduce() {
                              head + ",\"options\":" + options + "}";
       }
       if (pick < 0) return HandOffProduce();  // no way out of the list a player would use
+      const int run = g_produce.run;
       std::string answered = AnswerNative(dlg, choices[pick], "\"index\":" + std::to_string(pick));
+      if (!SameRun(run)) return {};
       if (answered.find("\"error\":\"no_dialog\"") != std::string::npos) break;  // not drawn yet
       if (answered.find("\"ok\":true") == std::string::npos) return HandOffProduce();
       g_produce.list = dlg;
@@ -351,8 +409,7 @@ std::string PollProduce() {
                           ",\"building_name\":" + JsonString(ProductionName(city.building)) +
                           ",\"shields\":null,\"changed\":true");
       }
-      CloseCityWindowIfOpened();
-      return FinishProduce(response);
+      return CloseAndFinish(response);
     }
     default:
       return FinishProduce(ErrJson("game_fault", "生产命令状态异常"));

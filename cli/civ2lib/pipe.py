@@ -172,7 +172,7 @@ def exchange(payload, connect_s):
         return fail("wrong_game", "默认游戏管道返回了另一个实例")
     # The final target check must be correlated to this exact pipe call.
     # receipts.send verifies its echo before trusting any of the proof.
-    if "target_guard" not in response:
+    if "target_guard" not in response and "labor_attempt" not in response:
         response.pop("id", None)
     if not player_read(payload.get("op"), response):
         return fail("protocol_mismatch", "无法确认玩家视角，请配套更新 DLL")

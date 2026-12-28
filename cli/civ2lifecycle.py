@@ -157,10 +157,39 @@ def _verify_refusal(rows, proof, seq, mode, original=None):
             and intent["source"] == result["source"] == "mcp" and intent["prev"] == proof["prev"]
             and intent["request_id"] == proof["request_id"] and intent["command"] == proof["command"]
             and intent["turn"] == proof["turn"] and intent["instance_id"] == proof["instance_id"]
-            and result["expired_dialog_id"] == proof["expired_dialog_id"]
-            and result["dialog_id"] == proof["dialog_id"]
             and (mode != "managed" or intent["action_digest"] == proof["action_digest"]),
-            "window refusal mismatch")
+            "refusal mismatch")
+    if proof["command"] == "labor":
+        # The client sees an opaque city reference. The registered digest binds
+        # that reference, while ordered_rows binds the native slot to the intent.
+        attempt = result["labor_attempt"]
+        require(not original and result.get("labor_verified") is True and
+                archive.record_check.labor_proof(dict(proof["labor"], city=attempt["city"]), intent["args"]) and
+                {k: v for k, v in attempt.items() if k != "city"} == proof["labor"],
+                "labor refusal mismatch")
+    else:
+        require(result["expired_dialog_id"] == proof["expired_dialog_id"] and
+                result["dialog_id"] == proof["dialog_id"], "window refusal mismatch")
+
+
+def _labor_process(session, files, proof, seq, result):
+    pid = proof["labor"]["game_pid"]
+    if "game_pid" in session or session["record_mode"] != "generic":
+        require(type(pid) is int and session.get("game_pid") == pid, "wrong labor process")
+        return
+    # A generic slot export deliberately drops its session PID. Bind the live
+    # PID to the same CLI log entry, never to an older (possibly reloaded) save.
+    entries = (json.loads(line, object_pairs_hook=archive.record_check.archive_object)
+               for line in files["log.jsonl"].splitlines())
+    hits = [e for e in entries if e.get("request_id") == proof["request_id"]]
+    require(len(hits) == 1 and hits[0]["command"] == "labor" and hits[0]["session_id"] == session["id"]
+            and hits[0]["instance_id"] == session["instance_id"], "missing labor log")
+    req, r = hits[0]["request"], hits[0]["response"]
+    require(type(pid) is int and req["expected_pid"] == r["game_pid"] == pid and r["record_seq"] == seq
+            and req["expected_turn"] == proof["turn"] and req["name"] == "labor"
+            and archive.record_check.labor_proof(r["labor_attempt"], req)
+            and all(k in r and r[k] == result[k] and type(r[k]) is type(result[k])
+                    for k in archive.record_check.RESULT if k in result), "wrong labor process")
 
 
 def _verify_window_step(rows, proof, seq, mode, session):
@@ -454,8 +483,11 @@ def sync(url, token, payload, root, host):
         if "refusal" in payload:
             require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
                     and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
-            _check_interface(_verify_refusal, archive.record_check.ordered_rows(files, gid, mode=mode), payload["refusal"], seq, mode,
-                            payload.get("modal_step", {}).get("request"))
+            rows = archive.record_check.ordered_rows(files, gid, mode=mode)
+            _check_interface(_verify_refusal, rows, payload["refusal"], seq, mode,
+                             payload.get("modal_step", {}).get("request"))
+            if payload["refusal"].get("command") == "labor":
+                _labor_process(s, files, payload["refusal"], seq, rows[-1])
         if "modal_step" in payload:
             require("window_step" not in payload and payload.get("phase") in ("record", "checkpoint")
                     and s["turn"] == turn, "invalid modal phase")

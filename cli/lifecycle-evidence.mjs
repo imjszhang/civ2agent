@@ -28,7 +28,7 @@ export function windowBinding(action, args) {
     action_digest:actionDigest({id,instance_id,turn,action,parameters})};
 }
 
-const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','revolt']);
+const actions = new Set(['end-turn','found-city','move','goto','close-city','respond','activate','order','produce','rates','labor','revolt']);
 const writes = new Set([...actions,'confirm_turn','settle_checkpoint','start_game','resume_game','close_game']);
 const popup = new Set(['respond','close-city']);
 

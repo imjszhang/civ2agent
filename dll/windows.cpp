@@ -133,31 +133,29 @@ MenuCommand FindCommand(const wchar_t* shortcut) {
   return found;
 }
 
-// A menu item whose caption starts with prefix, ignoring the shortcut after the tab.
-// Kingdom is not Win32 submenu 2; tax rate uses that number only as MenuExec's menu.
-MenuCommand FindCaption(const wchar_t* prefix) {
+// Refuse ambiguous, renamed or disabled commands. Reading the menu never
+// invokes the game's update handler or opens it on the user's desktop.
+MenuCommand RevolutionCommand() {
   MenuCommand found;
   HWND main = MainWindow();
   HMENU bar = main ? GetMenu(main) : nullptr;
-  if (!bar || !prefix) return found;
-  size_t n = wcslen(prefix);
-  int top = GetMenuItemCount(bar);
-  for (int i = 0; i < top; ++i) {
+  if (!bar || !IsWindowEnabled(main)) return {};
+  for (int i = 0; i < GetMenuItemCount(bar); ++i) {
     HMENU sub = GetSubMenu(bar, i);
-    if (!sub) continue;
-    int count = GetMenuItemCount(sub);
-    for (int j = 0; j < count; ++j) {
-      wchar_t caption[128] = {};
-      if (!GetMenuStringW(sub, j, caption, 128, MF_BYPOSITION)) continue;
-      const wchar_t* tab = wcschr(caption, L'\t');
-      size_t len = tab ? static_cast<size_t>(tab - caption) : wcslen(caption);
-      if (len < n || wcsncmp(caption, prefix, n) != 0) continue;
-      UINT id = GetMenuItemID(sub, j);
-      if (id == 0 || id == static_cast<UINT>(-1)) continue;
-      found.id = id;
-      UINT state = GetMenuState(sub, j, MF_BYPOSITION);
-      found.enabled = (state & (MF_GRAYED | MF_DISABLED)) == 0;
-      return found;
+    const UINT parent = GetMenuState(bar, i, MF_BYPOSITION);
+    if (!sub || parent == UINT(-1) || (parent & (MF_GRAYED | MF_DISABLED))) continue;
+    for (int j = 0; j < GetMenuItemCount(sub); ++j) {
+      wchar_t raw[128] = {};
+      const int n = GetMenuStringW(sub, j, raw, 128, MF_BYPOSITION);
+      if (n < 1 || n >= 127) continue;
+      std::wstring line;
+      for (int k = 0; k < n; ++k) if (raw[k] != L'&') line += raw[k];
+      if (line != L"革命(R)\tShift+R") continue;
+      const UINT id = GetMenuItemID(sub, j);
+      const UINT state = GetMenuState(sub, j, MF_BYPOSITION);
+      // The ID is regenerated when the unit selection changes.
+      if (!id || id > 0xffff || state == UINT(-1) || (state & (MF_POPUP | MF_SEPARATOR)) || found.id) return {};
+      found = {id, (state & (MF_GRAYED | MF_DISABLED)) == 0};
     }
   }
   return found;

@@ -15,7 +15,7 @@ import { PlayerRefs } from "./player-refs.js";
 import { visibleBoard, visibleDialog } from "./visible.js";
 
 const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
-  "respond", "rates", "revolt", "end-turn"]);
+  "respond", "rates", "labor", "revolt", "end-turn"]);
 const allowed = new Set(["server_info", "read_game", "list_games", "game_status", "claim", "release",
   "start_game", "resume_game", "recover_game", "close_game", "list_saves",
   "state", "status", "dialog", "settle_checkpoint", "confirm_turn", ...actions]);

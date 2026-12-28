@@ -92,7 +92,7 @@ def preflight(url, token, payload):
     required = set("""
         server_info lifecycle_control read_game list_games game_status claim release
         start_game resume_game recover_game close_game list_saves state status dialog
-        end-turn found-city move goto close-city respond activate order produce rates revolt
+        end-turn found-city move goto close-city respond activate order produce rates labor revolt
     """.split())
     _mode(payload)
     require(payload.keys() == {"record_mode"}, "unexpected preflight fields")

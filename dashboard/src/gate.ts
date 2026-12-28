@@ -48,7 +48,7 @@ export function validRequestId(value: unknown): value is string {
 
 const HISTORY_SIZE = 512;
 const ACTIONS = new Set(["move", "goto", "order", "produce", "respond", "activate", "close-city",
-  "found-city", "rates", "revolt", "end-turn"]);
+  "found-city", "rates", "labor", "revolt", "end-turn"]);
 const UNCERTAIN = new Set(["timeout", "not_connected", "cli_fault", "game_fault"]);
 
 /** Only protocol fields, never the command body, holder, lease, or free-form CLI output. */

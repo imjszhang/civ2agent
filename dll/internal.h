@@ -5,6 +5,7 @@
 #include "player_view.h"
 #include "types.h"
 #include "turn_controls.h"
+#include "labor.h"
 #include "turn_progress.h"
 
 #include <windows.h>
@@ -51,6 +52,7 @@ struct Pending {
   int x = 0;
   int y = 0;
   int spent = 0;
+  int home = -1;
   int orders = 0;
   int active = -1;
   int cities = 0;
@@ -152,7 +154,7 @@ struct MenuCommand {
 // produce, step by step on the game thread: the city window opens, Change runs
 // @PRODUCTION (its loop dispatches through our hook, where the row is chosen),
 // then the window closes again unless the player had it open.
-enum class ProduceStage { Idle, Showing, Opened, Picking, Picked, Changed };
+enum class ProduceStage { Idle, Showing, Opened, Assigned, ClosingLabor, Picking, Picked, Changed };
 
 struct ProduceRun {
   ProduceStage stage = ProduceStage::Idle;
@@ -161,6 +163,8 @@ struct ProduceRun {
   std::string item;
   int item_id = -1;
   bool was_open = false;
+  LaborTarget labor;
+  bool input_sent = false;
   void* list = nullptr;  // the @PRODUCTION dialog once answered
   std::string answer;    // response decided at the list, when it does not depend on the change
   DWORD at = 0;
@@ -338,7 +342,7 @@ BOOL CALLBACK KickWindow(HWND hwnd, LPARAM flags);
 bool MenuHasStartGame();
 std::string SkipIntroJson(bool skipped);
 MenuCommand FindCommand(const wchar_t* shortcut);
-MenuCommand FindCaption(const wchar_t* prefix);
+MenuCommand RevolutionCommand();
 std::vector<UnitCommand> UnitCommands(HWND main);
 std::string UnitCommandsJson();
 UINT DirectionKey(int dir);

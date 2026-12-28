@@ -485,8 +485,12 @@ std::string GameSnapshotJson(bool tiles, bool omit_reports) {
   out += ",\"dialog\":" + dialog;
   const bool selected = active >= 0 && !civ2::desktopPaused && city == "null" && tax == "null" &&
                         dialog == "null" && !GameUnregisteredLock() && Moving(active);
+  const bool free_map = !civ2::desktopPaused && HumansTurn() && city == "null" && tax == "null" &&
+                        dialog == "null" && !GameUnregisteredLock();
+  const auto revolution = free_map ? RevolutionCommand() : MenuCommand{};
   out += std::string(",\"turn_controls\":{\"wait_at_turn_end\":") +
          (WaitAtTurnEnd(game->graphic_options) ? "true" : "false") +
+         ",\"revolt\":" + (!revolution.id ? "null" : (civ->government && revolution.enabled ? "true" : "false")) +
          ",\"commands\":" + (selected ? UnitCommandsJson() : "null") + "}";
   out += GameWindowFields(dialog, city, tax);
   out += std::string(",\"desktop_paused\":") + (civ2::desktopPaused ? "true" : "false") +
@@ -520,7 +524,10 @@ std::string GameEventsJson() {
 // that dialog is up (the dispatch hook answers the act with modal_open).
 std::string BeginRevolt() {
   if (!HumansTurn()) return ErrJson("not_your_turn", "当前不是人类玩家的行动阶段");
-  MenuCommand cmd = FindCaption(L"革命");
+  const auto* current = CivAt(Human());
+  if (!Readable(current, sizeof(CivHead)) || current->government == 0 || GameWindowModal() || GameCityWindowOpen())
+    return ErrJson("illegal", "政体过渡中或当前界面不可革命").insert(1, "\"dispatched\":false,");
+  MenuCommand cmd = RevolutionCommand();
   if (!cmd.id) return ErrJson("illegal", "王国菜单里没有革命");
   if (!cmd.enabled) return ErrJson("illegal", "现在不能革命");
   HWND main = MainWindow();
@@ -533,7 +540,11 @@ std::string BeginRevolt() {
   AttachPending();
   // The same click the menu itself sends. MenuExec's menu number is not the
   // Win32 submenu index, so the item id from the live menu is what gets posted.
-  PostMessageA(main, WM_COMMAND, cmd.id, 0);
+  if (!PostMessageA(main, WM_COMMAND, cmd.id, 0)) {
+    g_pending = {};
+    g_flow.reset();
+    return ErrJson("game_fault", "革命命令未投递").insert(1, "\"dispatched\":false,");
+  }
   return {};
 }
 
@@ -633,13 +644,24 @@ std::string GameActJson(const ActArgs& a) {
     const auto id = EnabledCommand(UnitCommands(main), found ? "found_city" : a.order);
     if (!id)
       return ErrJson("illegal", "当前菜单未启用该命令或同键含义已变，请重读 state").insert(1, "\"dispatched\":false,");
+    if (!found && a.order == "home") {
+      const auto& u = Units()[unit];
+      int target = -1;
+      for (int i = 0; i < G()->total_cities; ++i) {
+        if (!OwnCitySlot(Cities(), G()->total_cities, Human(), i)) continue;
+        const auto& c = Cities()[i];
+        if (c.x == u.x && c.y == u.y) target = i;
+      }
+      if (target < 0 || target == u.home_city)
+        return ErrJson("illegal", "需在另一座己方城市内设定归属").insert(1, "\"dispatched\":false,");
+    }
     if (!PostMessageA(main, WM_COMMAND, id, 0))
       return ErrJson("game_fault", "单位命令未投递").insert(1, "\"dispatched\":false,");
     BeginUnitPending(found ? PendingKind::FoundCity : PendingKind::Order, unit, 0, 0);
     return {};
   }
 
-  if (name == "produce") return BeginProduce(a);
+  if (name == "produce" || name == "labor") return BeginProduce(a);
 
   if (name == "close_city") {
     // The city window's Exit button. A locked window whose hidden flag has

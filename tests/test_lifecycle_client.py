@@ -163,7 +163,7 @@ class TestLifecycleClient(unittest.TestCase):
     def test_preflight_checks_public_execution_catalog_without_writes(self):
         names = """server_info lifecycle_control read_game read_record pack_game list_games game_status claim release
             start_game resume_game recover_game close_game list_saves state status dialog
-            end-turn found-city move goto close-city respond activate order produce rates revolt""".split()
+            end-turn found-city move goto close-city respond activate order produce rates labor revolt""".split()
         calls = []
         replies = dict(server_info=dict(ok=True, protocol=6, execution_records=2, lifecycle_receipts=1, game_reports=2, lease_timing=1, turn_progress=1, tools=names),
                        read_game=dict(ok=True, busy=False, holder=None, source=None),

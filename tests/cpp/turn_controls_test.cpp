@@ -1,4 +1,5 @@
 #include "turn_controls.h"
+#include "labor.h"
 
 #include <iostream>
 
@@ -6,6 +7,24 @@
 
 int main() {
   using namespace civ2::detail;
+  CHECK(EnabledCommand({{42,"设定所属城市(H)","h",true}}, "home") == 42);
+  CHECK(!EnabledCommand({{42,"移动归属至最近城市(H)","h",true}}, "home"));
+  CHECK(!EnabledCommand({{42,"部队解散(D)","d",true}}, "disband"));
+  CHECK(!EnabledCommand({{42,"部队解散(D)","Shift+D",false}}, "disband"));
+  CHECK(EnabledCommand({{43,"部队解散(D)","Shift+D",true}}, "disband") == 43);
+  CHECK(!ResourceDiamond(0,0,1,5,true).bit && !ResourceDiamond(3,3,1,5,true).bit);
+  CHECK(!ResourceDiamond(1,2,1,5,true).bit && !ResourceDiamond(2,0,21,5,true).bit);
+  auto t = ResourceDiamond(2,0,1,5,true);
+  CHECK(t.x==234 && t.y==237 && t.bit==2 && t.city_id==5 && t.release);
+  civ2::reports::CityManagement row{2,4,2};
+  CHECK(!Assignable(row,4,4,true));
+  row.worked = std::vector<civ2::reports::WorkedTile>{{2,4},{4,4}};
+  row.unworked = std::vector<civ2::reports::UnworkedTile>{{3,5,false},{1,5,true}};
+  row.citizens = civ2::reports::Citizens{0,1,0,0,1,0,0};
+  CHECK(!Assignable(row,2,4,true) && Assignable(row,4,4,true));
+  CHECK(Assignable(row,3,5,false) && !Assignable(row,1,5,false));
+  row.citizens->scientists = 1;
+  CHECK(!Assignable(row,3,5,false));
   CHECK(WaitAtTurnEnd(0x4000));
   CHECK(WaitAtTurnEnd(0x2a7ce0));
   CHECK(!WaitAtTurnEnd(0));

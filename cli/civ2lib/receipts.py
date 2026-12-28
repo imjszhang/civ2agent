@@ -2,13 +2,14 @@
 
 import re
 import secrets
+import time
 
 from civ2lib import modal
 from civ2lib.board import player_read
 from civ2lib.pipe import fail
 
 TRACKED = frozenset(("end-turn", "found-city", "move", "goto", "close-city", "respond",
-                     "activate", "order", "produce", "rates", "revolt"))
+                     "activate", "order", "produce", "rates", "labor", "revolt"))
 REFUSALS = frozenset(("illegal", "not_your_turn", "usage", "busy", "wrong_game", "stale_dialog",
                       "no_dialog", "session_policy", "unsupported", "version_mismatch",
                       "unsupported_limits", "not_in_game", "window_covered"))
@@ -56,8 +57,10 @@ def send(transact, request, connect_s, *, window_action=False):
     return fail("cli_fault", "没有读到有效的游戏回执")
 
 
-def observe(transact, connect_s):
-    state = send(transact, {"op": "snapshot", "tiles": False, "timeout_ms": 1200}, connect_s)
+def observe(transact, connect_s, *, management=False):
+    # The DLL only evaluates city resource charts on full public observations.
+    state = send(transact, {"op": "snapshot", "tiles": management,
+                            "timeout_ms": 5000 if management else 1200}, connect_s)
     if not state["ok"]:
         return state
     if not state.get("in_game") or type(state.get("turn")) is not int:
@@ -183,6 +186,47 @@ def entity(state, collection, index):
     return next((obj for obj in state[collection] if obj["index"] == index), None)
 
 
+def _labor_view(state, index):
+    city = entity(state, "cities", index)
+    report = state["reports"]["city_management"]
+    if not city or report["turn"] != state["turn"]:
+        return None
+    matching = [r for r in report["cities"] if (r["x"], r["y"]) == (city["x"], city["y"])]
+    if len(matching) != 1 or matching[0]["size"] != city["size"]:
+        return None
+    row = matching[0]
+    people = row["citizens"]
+    tiles = {(r["x"], r["y"]) for r in row["worked_tiles"] if not r["center"]}
+    others = {(r["x"], r["y"]) for r in row["unworked_tiles"] if not r["outlined"]}
+    if len(tiles) + 1 != len(row["worked_tiles"]) or len(tiles) + sum(
+            people[k] for k in ("entertainers", "taxmen", "scientists")) != city["size"]:
+        return None
+    return ((city["id"], city["x"], city["y"], city["size"], people["scientists"], people["taxmen"]),
+            tiles, others, people["entertainers"])
+
+
+def _labor_effect(request, before, after):
+    if before["turn"] != after["turn"] or interaction(after) or after.get("city_window"):
+        return "unknown"
+    old, new = (_labor_view(s, request["city"]) for s in (before, after))
+    if not old or not new or old[0] != new[0]:
+        return "unknown"
+    point = (request["x"], request["y"])
+    if point == old[0][1:3]:
+        return "unknown"
+    if request["assignment"] == "entertain":
+        if point not in old[1]:
+            return "unknown"
+        expected, count = old[1] - {point}, old[3] + 1
+    elif request["assignment"] == "work" and point in old[2] and old[3] >= 1 and old[0][4:] == (0, 0):
+        expected, count = old[1] | {point}, old[3] - 1
+    else:
+        return "unknown"
+    if expected == new[1] and count == new[3]:
+        return "applied"
+    return "unchanged" if old == new else "unknown"
+
+
 def effect(name, request, reply, before, after):
     if not after or after["turn"] < before["turn"]:
         return "unknown"
@@ -197,6 +241,8 @@ def effect(name, request, reply, before, after):
         if before["city_window"] and after["city_window"] is None:
             return "applied"
         return no_change if before["city_window"] == after["city_window"] else "unknown"
+    if name == "labor":
+        return _labor_effect(request, before, after) if reply.get("ok") else "unknown"
     if name == "produce":
         old = entity(before, "cities", request["city"])
         new = entity(after, "cities", request["city"])
@@ -219,7 +265,12 @@ def effect(name, request, reply, before, after):
         rates = (new["tax_rate"], new["science_rate"])
         if rates == (old["tax_rate"], old["science_rate"]):
             if (before.get("tax_window") and "tax_window" in after and after["tax_window"] is None
-                    and reply.get("ok") and rates == (request["tax"], request["science"])):
+                    and rates == (request["tax"], request["science"])
+                    and (reply.get("ok") or (modal and reply.get("tax_accepted") is True
+                         and before.get("dialog_id") and after.get("dialog_id") != before["dialog_id"]
+                         and after.get("dialog") and before["turn"] == after["turn"]
+                         and all(before["tax_window"].get(k) == new[k] for k in
+                                 ("tax_rate", "science_rate", "lux_rate"))))):
                 return "applied"  # closed the game's mandatory prompt with the current split
             return no_change
         return "applied" if rates == (request["tax"], request["science"]) else "partial"
@@ -236,6 +287,22 @@ def effect(name, request, reply, before, after):
             return "applied"
         return "unchanged" if not modal and reply.get("changed") is False else "unknown"
     new = entity(after, "units", index)
+    if name == "order" and request.get("order") in ("home", "disband"):
+        if (before["turn"] != after["turn"] or before.get("active_unit") != index or
+                (new and old["id"] != new["id"])):
+            return "unknown"
+        if request["order"] == "disband":
+            if (not new and reply.get("lost") is True and reply.get("index") == index and
+                    not any(u["id"] == old["id"] for u in after["units"])):
+                return "applied"
+            return "unchanged" if not modal and new == old and reply.get("changed") is False else "unknown"
+        if not new or origin != (new["x"], new["y"]):
+            return "unknown"
+        city = entity(after, "cities", new["home"]) if new["home"] is not None else None
+        if (city and old["home"] != new["home"] and (city["x"], city["y"]) == origin
+                and entity(before, "cities", new["home"])["id"] == city["id"]):
+            return "applied"
+        return "unchanged" if not modal and new == old else "unknown"
     if not new:
         return "partial" if reply.get("lost") is True and name in ("move", "goto") else "unknown"
     if old["id"] != new["id"]:
@@ -312,8 +379,56 @@ def _arrival_menu(before, reply, transact, connect_s):
     return view
 
 
+def _after_notice(before, reply, first, transact):
+    """A titleless popup can age into a typed page before any response.
+
+    Never answer a zero-handle control or infer that the turn advanced.
+    Only replace the observation with a later, authenticated game dialog
+    on the same turn. Any conflict leaves the original blockage intact.
+    """
+    pid, turn = before.get("game_pid"), before.get("turn")
+    box = first.get("dialog")
+    old = _serial(pid, first.get("dialog_id"))
+    if not (type(pid) is int and pid > 0 and type(turn) is int and turn > 0 and old and
+            reply.get("error") == "modal_open" and reply.get("ok") is False and
+            reply.get("turn") == turn and reply.get("turn_ended") is False and
+            reply.get("dispatched") is True and reply.get("game_pid", pid) == pid and
+            not reply.get("acknowledgement") and not before.get("desktop_paused") and
+            not before.get("unidentified_modal") and before.get("dialog_id") is None and
+            isinstance(box, dict) and isinstance(box.get("text"), str) and box["text"].strip() and
+            type(box.get("window")) is int and
+            box == dict(title="", text=box["text"], window=0, via="game", kind="controls",
+                        options=[dict(index=0, text="确定")]) and type(box["options"][0]["index"]) is int):
+        return first
+
+    def bound(view):
+        return (view.get("ok") is True and view.get("in_game") is True and
+                view.get("game_pid") == pid and type(view.get("turn")) is int and view["turn"] == turn and
+                not view.get("desktop_paused") and not view.get("unidentified_modal") and
+                view.get("city_window", False) is None and view.get("tax_window", False) is None)
+
+    if not bound(first):
+        return first
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        view = observe(transact, 0.3)
+        if not bound(view):
+            break
+        if view.get("dialog_id") == first["dialog_id"] and view.get("dialog") == box:
+            continue
+        if _serial(pid, view.get("dialog_id")) > old and modal.dialog_type(view.get("dialog")):
+            try:
+                if modal.can_leave(modal.prompt(view, pid)):
+                    return view
+            except (KeyError, ValueError, TypeError):
+                pass
+        break
+    return first
+
+
 def execute(name, request, connect_s, transact):
-    before = observe(transact, connect_s)
+    before = observe(transact, connect_s, management=name == "labor")
     if not before["ok"]:
         return blocked(name, before)
     refusal = guard(request, before)
@@ -336,7 +451,9 @@ def execute(name, request, connect_s, transact):
         if reply.get("error") == "modal_open":
             return receipt(name, reply, before, reply, "blocked", False)
         return blocked(name, reply, {} if reply.get("error") == "wrong_game" else before)
-    sample = observe(transact, 0.3)
+    sample = observe(transact, 0.3, management=name == "labor")
+    if name == "end-turn":
+        sample = _after_notice(before, reply, sample, transact)
     readback = None
     if (name == "end-turn" and reply["ok"] and not ack and type(reply.get("turn")) is int
             and reply["turn"] > before["turn"]):

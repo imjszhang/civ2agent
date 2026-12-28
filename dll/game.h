@@ -20,6 +20,7 @@ struct ActArgs {
   bool has_file = false;
   bool windows = false;  // respond: the caller is answering a Windows dialog (sysdlg.h)
   std::string order;
+  std::string assignment;
   std::string item;  // produce: option text
   int item_id = -1;  // produce: option id
   int tax = -1;

@@ -193,7 +193,7 @@ WINDOW = Param("dialog_id", "string", "最新 dialog 或 state 返回的窗口�
 UNIT = Param("unit", "integer", "己方单位的 index，取自 state 的 units", required=True)
 TARGET_X = Param("x", "integer", "目标格的 x", required=True)
 TARGET_Y = Param("y", "integer", "目标格的 y", required=True)
-ORDERS = ("fortify", "sleep", "wait", "skip", "irrigate", "road", "mine", "clean")
+ORDERS = ("fortify", "sleep", "wait", "skip", "irrigate", "road", "mine", "clean", "home", "disband")
 
 COMMANDS = (
     Command("status", "observe", "连接状态：协议版本、civ2.exe 哈希、是否在对局中、是否有对话框。",
@@ -231,6 +231,10 @@ COMMANDS = (
             build=request("act", "order")),
     Command("found-city", "act", "仅对选中的拓荒者或工程师点「建立新城市」，同键「加入城市」会拒绝；接着弹出的命名框用 respond 回答。",
             params=(UNIT,), build=request("act", "found_city")),
+    Command("labor", "act", "在己方城市资源图调整一人。entertain 撤下一格工人，work 安排娱乐人员回到一格。仅用当前市民与地块明细。",
+            params=(Param("city", "integer", "己方城市的 index", required=True), TARGET_X, TARGET_Y,
+                    Param("assignment", "string", "调整方向", required=True, choices=("entertain", "work"))),
+            build=request("act", "labor", timeout_ms=15000)),
     Command("produce", "act",
             "改城市的生产，和玩家一样：打开城市窗口，按「更改」，从游戏给的列表里选，再关上窗口。"
             "不给 --item 和 --item-id 时只返回可选项（options），不改生产。游戏弹出确认框时返回 modal_open，用 respond 回答。",

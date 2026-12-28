@@ -12,7 +12,7 @@ const protocolVersion = '2025-06-18';
 const allowed = new Set(['server_info','read_game','list_games','game_status','list_saves',
   'claim','release','start_game','resume_game','recover_game','close_game',
   'status','state','dialog','confirm_turn','settle_checkpoint','activate','move','goto','order','found-city',
-  'produce','close-city','respond','rates','revolt','end-turn']);
+  'produce','close-city','respond','rates','labor','revolt','end-turn']);
 
 export function gatewayOrigin(url) {
   let endpoint;

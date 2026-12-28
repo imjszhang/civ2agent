@@ -10,7 +10,7 @@ EXECUTIONS = "executions/"
 EXECUTION_HEAD = EXECUTIONS + "head.json"
 MODES = ("managed", "generic")
 
-ARGUMENTS = ("unit", "x", "y", "city", "order", "item", "item_id", "tax", "science",
+ARGUMENTS = ("unit", "x", "y", "city", "order", "assignment", "item", "item_id", "tax", "science",
              "dialog_id", "option", "text", "edits")
 RESULT = ("ok", "error", "effect", "raw_ok", "raw_error", "dispatched", "acknowledgement",
           "action_applied", "requires_response", "window_resolved", "turn_before", "turn_after",

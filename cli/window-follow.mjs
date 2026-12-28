@@ -80,7 +80,7 @@ export function windowSample(value, pid, native = false) {
 // unknown write separate from the latest observed target. A read is never
 // proof of a write, a clear board, a save or a turn transition.
 export function modalOrigin(command, value, pid, turn, native = false) {
-  if (!['end-turn','activate','produce','found-city','move','goto','order','revolt'].includes(command) ||
+  if (!['end-turn','activate','produce','found-city','move','goto','order','labor','revolt'].includes(command) ||
       value.dispatched !== true || value.acknowledgement !== false || value.ok !== false ||
       value.raw_ok !== false || value.error !== 'modal_open' || value.raw_error !== 'modal_open' ||
       value.effect !== 'unknown' || value.action_applied !== null || value.requires_response !== true ||

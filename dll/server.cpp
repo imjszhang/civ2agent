@@ -100,7 +100,7 @@ bool SafeOp(const Job& job) {
 // These acts expect dialogs: respond answers one, produce and rates go
 // through the game's own windows and tell their dialogs from unexpected ones.
 bool HandlesDialogs(const std::string& name) {
-  return name == "respond" || name == "produce" || name == "rates";
+  return name == "respond" || name == "labor" || name == "produce" || name == "rates";
 }
 
 // The common file dialog can restore its minimized owner. Veto that
@@ -507,6 +507,7 @@ class Parser {
       else if (key == "created") job.created = v;
       else if (key == "name") job.act.name = v;
       else if (key == "order") job.act.order = v;
+      else if (key == "assignment") job.act.assignment = v;
       else if (key == "text") job.act.text = v;
       else if (key == "item") job.act.item = v;
       else if (key == "edit") {

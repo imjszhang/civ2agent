@@ -60,7 +60,7 @@ const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 const save = (v: unknown, turn: number) => typeof v === "string" &&
   /^(?:T\d{4}|P\d{4}(?:-[a-f0-9]{8})?)\.SAV$/.test(v) && Number(v.slice(1,5)) === turn;
 const actions = new Set(["activate", "move", "goto", "order", "found-city", "produce", "close-city",
-  "respond", "rates", "revolt", "end-turn"]);
+  "respond", "rates", "labor", "revolt", "end-turn"]);
 const writes = new Set([...actions, "start_game", "resume_game", "close_game", "settle_checkpoint", "confirm_turn"]);
 
 export class PlayerLifecycle {

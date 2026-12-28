@@ -30,6 +30,8 @@ struct UnitCommand {
       {"m", "采矿(M)", "mine"}, {"m", "建立矿场(M)", "mine"},
       {"f", "设防(F)", "fortify"}, {"s", "睡眠(S)", "sleep"},
       {"p", "清除污染(P)", "clean"}, {"w", "等待(W)", "wait"},
+      {"h", "设定所属城市(H)", "home"},
+      {"Shift+D", "部队解散(D)", "disband"},
       {"SPACE", "结束本回合(S)", "skip"}
     };
     for (const auto& entry : known)

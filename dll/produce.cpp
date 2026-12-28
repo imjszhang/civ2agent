@@ -1,4 +1,5 @@
 #include "flow.h"
+#include "background.h"
 #include "internal.h"
 #include "jsonutil.h"
 
@@ -104,6 +105,72 @@ void CloseCityWindowIfOpened() {
   if (!g_produce.was_open && !CityWindowLocked() && OpenCityWindow() >= 0) SehCityWindowExit();
 }
 
+// Use the same attested, player-visible report as observe. Never open a
+// city to probe availability. Its normal refresh can change assignments.
+static LaborTarget PrepareLabor(const ActArgs& a) {
+#if CIV2_REPORT_WORKED && CIV2_REPORT_CITIZENS
+  if (a.assignment != "entertain" && a.assignment != "work") return {};
+  const auto& city = Cities()[a.city];
+  const bool release = a.assignment == "entertain";
+  const auto access = reports::CurrentAccess();
+  if (!access.worked || !access.citizens || !BackgroundDesktop()) return {};
+  const auto rows = reports::ManagementReport(access, Human(), Cities(), G()->total_cities);
+  if (!rows) return {};
+  const auto& map = *MapH();
+  if (map.size_x <= 0) return {};
+  for (const auto& row : *rows) {
+    if (row.x != city.x || row.y != city.y || !Assignable(row, a.x, a.y, release)) continue;
+    for (int j = 0; j < 21; ++j) {
+      const int dx = At<const signed char>(0x628370)[j];
+      const int dy = At<const signed char>(0x6283a0)[j];
+      const int x = map.flat ? city.x + dx : (city.x + dx + map.size_x) % map.size_x;
+      if (x == a.x && city.y + dy == a.y)
+        return ResourceDiamond(dx, dy, j, city.id, release);
+    }
+  }
+#else
+  (void)a;
+#endif
+  return {};
+}
+
+struct CityPick {
+  HWND only = nullptr;
+  int count = 0;
+};
+static BOOL CALLBACK PickLaborWindow(HWND window, LPARAM param) {
+  char cls[64]{};
+  RECT r{};
+  if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() || !IsWindowVisible(window) ||
+      !IsWindowEnabled(window) || !GetClassNameA(window, cls, sizeof cls) || strcmp(cls, "MSWindowClass") ||
+      !GetWindowRect(window, &r) || r.right - r.left != 976 || r.bottom - r.top != 680) return TRUE;
+  auto& pick = *reinterpret_cast<CityPick*>(param);
+  ++pick.count;
+  pick.only = window;
+  return TRUE;
+}
+
+static bool PostLabor(const LaborTarget& target) {
+  const auto& city = Cities()[g_produce.city];
+  if (city.id != target.city_id || !!(city.workers & target.bit) != target.release ||
+      !BackgroundDesktop() || CityWindowLocked() || GameModalScreenOpen() || GameTaxWindowOpen()) return false;
+  CityPick pick;
+  HWND main = MainWindow();
+  if (!main) return false;
+  EnumChildWindows(main, PickLaborWindow, reinterpret_cast<LPARAM>(&pick));
+  RECT r{};
+  if (pick.count != 1 || !GetWindowRect(pick.only, &r)) return false;
+  POINT pt{r.left + target.x, r.top + target.y};
+  if (!ScreenToClient(pick.only, &pt) || !GetClientRect(pick.only, &r) || !PtInRect(&r, pt) ||
+      ChildWindowFromPointEx(pick.only, pt, CWP_SKIPINVISIBLE) != pick.only) return false;
+  // Both messages are delivered only to this same-thread child. No cursor
+  // movement, foreground activation, desktop input or keyboard fallback.
+  const auto point = MAKELPARAM(pt.x, pt.y);
+  if (!PostMessageA(pick.only, WM_LBUTTONDOWN, MK_LBUTTON, point)) return false;
+  g_produce.input_sent = true;
+  return PostMessageA(pick.only, WM_LBUTTONUP, 0, point) != FALSE;
+}
+
 // Opens the city window the way a click on the city does. Empty while the
 // command goes on; PollProduce finishes it.
 std::string BeginProduce(const ActArgs& a) {
@@ -112,6 +179,11 @@ std::string BeginProduce(const ActArgs& a) {
   if (!OwnCitySlot(Cities(), game->total_cities, Human(), a.city))
     return ErrJson("illegal", "该城市不可用").insert(1, "\"dispatched\":false,");
   int open = OpenCityWindow();
+  LaborTarget labor;
+  if (a.name == "labor") {
+    if (open >= 0 || CityWindowLocked() || GameTaxWindowOpen() || !(labor = PrepareLabor(a)).bit)
+      return ErrJson("illegal", "请先核实城市与可调整的工作格、娱乐人员及窗口").insert(1, "\"dispatched\":false,");
+  }
   int locked = LockedCityWindow();
   if (CityWindowLocked() && locked < 0 && !GameModalScreenOpen() && !GameMovieOpen() && !GameCouncilOpen()) {
     return std::string("{\"ok\":false,\"error\":\"modal_open\",\"reason\":") +
@@ -129,6 +201,7 @@ std::string BeginProduce(const ActArgs& a) {
   g_produce = {};
   g_produce.run = ++g_produce_runs;
   g_produce.city = a.city;
+  g_produce.labor = labor;
   g_produce.item = a.item;
   g_produce.item_id = a.item_id;
   g_produce.was_open = open == a.city;
@@ -161,6 +234,17 @@ std::string PollProduce() {
       if (dlg) return HandOffProduce();
       if (now - g_produce.at < kProduceStepMs) break;
       if (OpenCityWindow() != g_produce.city) return FinishProduce(ErrJson("game_fault", "城市窗口已经关了"));
+      if (g_produce.labor.bit) {
+        if (!PostLabor(g_produce.labor)) {
+          if (g_produce.input_sent) return FinishProduce(UnconfirmedJson("工作格点击未完整投递"));
+          g_produce.stage = ProduceStage::ClosingLabor;
+          CloseCityWindowIfOpened();
+          return FinishProduce(ErrJson("game_fault", "无法核对资源图或工作格已变化"));
+        }
+        g_produce.stage = ProduceStage::Assigned;
+        g_produce.at = now;
+        break;
+      }
       // Change runs the list's own loop; PollProduce answers it from there
       // (Picking, Picked) and the call returns once the list has closed.
       g_produce.stage = ProduceStage::Picking;
@@ -176,6 +260,23 @@ std::string PollProduce() {
       g_produce.at = now;
       break;
     }
+    case ProduceStage::Assigned: {
+      if (dlg || GameModalScreenOpen()) return HandOffProduce();
+      if (now - g_produce.at < kProduceStepMs) break;
+      if (OpenCityWindow() != g_produce.city || Cities()[g_produce.city].id != g_produce.labor.city_id ||
+          CityWindowLocked()) return FinishProduce(UnconfirmedJson("工作格窗口已变化"));
+      // The Exit handler pumps messages while hiding the window. Keep a
+      // nested poll from handling the just-closed window a second time.
+      g_produce.stage = ProduceStage::ClosingLabor;
+      const int run = g_produce.run;
+      CloseCityWindowIfOpened();
+      if (g_pending.kind != PendingKind::Produce || g_produce.run != run) return {};
+      if (OpenCityWindow() >= 0) return FinishProduce(UnconfirmedJson("工作格调整后窗口仍在"));
+      return FinishProduce(OkJson("\"city\":" + std::to_string(g_produce.city)));
+    }
+    case ProduceStage::ClosingLabor:
+      if (dlg || GameModalScreenOpen()) return HandOffProduce();
+      return {};
     case ProduceStage::Picking: {
       if (GameModalScreenOpen()) return HandOffProduce();
       if (!dlg) break;

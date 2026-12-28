@@ -5,7 +5,7 @@ import re
 
 from civ2lib.record_check import ARGUMENTS, check
 
-ORIGINS = ("end-turn", "activate", "produce", "found-city", "move", "goto", "order", "revolt")
+ORIGINS = ("end-turn", "activate", "produce", "found-city", "move", "goto", "order", "labor", "revolt")
 
 
 def _number(value, low=0):

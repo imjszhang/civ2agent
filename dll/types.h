@@ -381,8 +381,6 @@ constexpr std::uint32_t kVaTaxWindowOk = 0x0040C3A5;  // cdecl (): the OK button
 constexpr std::uint32_t kVaMenuExec = 0x0040385A;     // cdecl (menu, command), what a menu click runs
 constexpr int kMenuKingdom = 2;
 constexpr int kMenuTaxRate = 0x201;
-// Kingdom > 革命(R), shortcut Shift+R. Id read from the live menu on this exe.
-constexpr int kMenuRevolt = 222;
 
 // The Wonder video player owns a modal at +0x48. Its picture and the
 // surrounding frame both register the same end-of-film callback (0x4BBED0).

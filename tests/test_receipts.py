@@ -29,6 +29,13 @@ BUSY = dict(ok=False, error="busy", reason="拒绝")
 TIMEOUT = dict(ok=False, error="timeout")
 OK = dict(ok=True)
 
+def city_view(working=True):
+    row = dict(x=1, y=5, size=1, citizens=dict(entertainers=int(not working), taxmen=0, scientists=0),
+               worked_tiles=[dict(x=1, y=5, center=True)] + ([dict(x=3, y=5, center=False)] if working else []),
+               unworked_tiles=[] if working else [dict(x=3, y=5, outlined=False)])
+    return board(cities=[dict(CITY, size=1)], reports=dict(city_management=dict(turn=4, cities=[row])))
+
+
 # action, request fields, before, after
 CASES = (
     ("close-city", {}, board(city_window=WINDOW, dialog_id="101-1"), board()),
@@ -42,6 +49,8 @@ CASES = (
     ("order", dict(unit=0, order="fortify"), board(units=[UNIT]), board(units=[dict(UNIT, orders=2)])),
     ("produce", dict(city=2, item_id=64), board(cities=[CITY]), board(cities=[dict(CITY, building=-2)])),
     ("rates", dict(tax=5, science=5), board(civ=CIV), board(civ=dict(CIV, tax_rate=5, science_rate=5))),
+    ("labor", dict(city=2, x=3, y=5, assignment="entertain"), city_view(), city_view(False)),
+    ("labor", dict(city=2, x=3, y=5, assignment="work"), city_view(False), city_view()),
     ("revolt", {}, board(civ=CIV), board(civ=dict(CIV, government=0))),
 )
 
@@ -59,6 +68,30 @@ def check_writes(case, sent, request, count, *, window_action=True):
 
 
 class Receipts(unittest.TestCase):
+    @patch("civ2lib.receipts.time.sleep")
+    def test_zero_handle_only_waits_for_a_new_verified_dialog(self, _sleep):
+        opening = board(dialog_id="101-1", dialog=dict(DIALOG, window=0, title="", text="新发现"))
+        page = board(dialog_id="101-2", dialog=dict(via="game", kind="controls", title="知识",
+                     page_kind="pedia", text="新条目", options=[dict(index=0, text="关闭")]))
+        for changed, ok in [(page, True), (PROMPT, True), (dict(page, turn=5), False),
+                            (board(), False), (dict(page, dialog_id="101-1"), False),
+                            (dict(page, game_pid=102), False), (dict(page, desktop_paused=True), False),
+                            (dict(page, dialog=dict(page["dialog"], page_kind="other")), False), (TIMEOUT, False)]:
+            tx = Mock(side_effect=[board(), dict(MODAL, dispatched=True), opening, opening, changed])
+            result = receipts.execute("end-turn", {"op":"end_turn"}, 1, tx)
+            self.assertEqual([v.args[0]["op"] for v in tx.call_args_list],
+                             ["snapshot", "end_turn", "snapshot", "snapshot", "snapshot"])
+            self.assertEqual(result["dialog_id"], "101-2" if ok else "101-1")
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["effect"], "unknown")
+            self.assertIsNone(result["action_applied"])
+        for box in [dict(opening["dialog"], title="已知"), dict(opening["dialog"], window=False),
+                    dict(opening["dialog"], options=[dict(index=0, text="是")])]:
+            tx = Mock(side_effect=[board(), dict(MODAL, dispatched=True), dict(opening, dialog=box)])
+            receipts.execute("end-turn", {"op":"end_turn"}, 1, tx)
+            self.assertEqual(tx.call_count, 3)
+
+
     def run_action(self, name, args, replies, writes=1):
         command, params = commands.call_args(name, json.dumps(args))
         pipe = Mock(side_effect=replies)
@@ -96,6 +129,55 @@ class Receipts(unittest.TestCase):
             with self.subTest(action=name, case="pre-read-failed"):
                 result = self.run_action(name, args, [OSError()], writes=0)
                 self.assertEqual((result["effect"], result["dispatched"]), ("blocked", False))
+
+    def test_one_worker_exact_delta_and_visible_target(self):
+        args = dict(city=2, x=3, y=5, assignment="work")
+        for point in (dict(x=1), dict(x=9), dict(assignment="entertain")):
+            self.assertEqual(receipts.effect("labor", dict(args, **point), OK, city_view(False), city_view()), "unknown")
+        for change in ("outline", "expert", "turn", "citizen", "other_city", "other_tile"):
+            before, after = city_view(False), city_view()
+            old = before["reports"]["city_management"]["cities"][0]
+            new = after["reports"]["city_management"]["cities"][0]
+            if change == "outline":
+                old["unworked_tiles"][0]["outlined"] = True
+            if change == "expert":
+                old["citizens"].update(entertainers=0, scientists=1)
+            if change == "turn":
+                after["turn"] += 1
+            if change == "citizen":
+                new["citizens"]["entertainers"] = 1
+            if change == "other_city":
+                after["cities"][0]["id"] += 1
+            if change == "other_tile":
+                new["worked_tiles"][1]["x"] += 2
+            self.assertEqual(receipts.effect("labor", args, OK, before, after), "unknown", change)
+        self.assertEqual(receipts.effect("labor", args, OK, city_view(False), city_view(False)), "unchanged")
+
+    def test_rehome_and_disband_need_the_original_unit(self):
+        u = dict(UNIT, home=9)
+        before = board(units=[u], cities=[CITY], active_unit=0)
+        after = board(units=[dict(u, home=2)], cities=[CITY])
+        self.assertEqual(receipts.effect("order", dict(unit=0, order="home"), OK, before, after), "applied")
+        for field in (dict(id=9), dict(x=3), dict(home=3), dict(home=9, moves_left=0)):
+            changed = dict(after, units=[dict(after["units"][0], **field)])
+            self.assertNotEqual(receipts.effect("order", dict(unit=0, order="home"), OK, before, changed), "applied")
+        lost = dict(OK, lost=True, index=0)
+        disband = dict(unit=0, order="disband")
+        self.assertEqual(receipts.effect("order", disband, MODAL, before, before), "unknown")
+        self.assertEqual(receipts.effect("order", disband, lost, before, board(units=[])), "applied")
+        self.assertEqual(receipts.effect("order", disband, lost, before, board(units=[dict(u,index=2)])), "unknown")
+
+    def test_final_tax_acceptance_is_separate_from_the_news_dialog(self):
+        rates = dict(CIV, lux_rate=0)
+        modal = dict(MODAL, tax_accepted=True)
+        before = board(civ=rates, tax_window={**rates, "max_rate": 8}, dialog_id="101-1")
+        after = dict(PROMPT, civ=rates)
+        for raw, expected in [(MODAL,"unknown"), (modal,"applied")]:
+            r = self.run_action("rates", dict(tax=4, science=6), [before, raw, after])
+            self.assertEqual(r["effect"],expected)
+            self.assertTrue(r["window_resolved"] and r["requires_response"])
+        for row in (dict(after,turn=5), dict(after,dialog_id="101-1"), dict(after,civ=dict(rates,lux_rate=1))):
+            self.assertEqual(receipts.effect("rates",dict(tax=4,science=6),modal,before,row),"unknown")
 
     def test_ack_and_modal(self):
         result = self.run_action("end-turn", {}, [board(), dict(OK, turn=4, acknowledgement=True,

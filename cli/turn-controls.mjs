@@ -8,7 +8,12 @@ const text = x => typeof x === 'string' && x.length > 0 && x.length < 127 && !/[
 
 export function validTurnControls(board) {
   const controls = board?.turn_controls;
-  if (!exact(controls,['wait_at_turn_end','commands']) || typeof controls.wait_at_turn_end !== 'boolean') return false;
+  const fields = ['wait_at_turn_end','commands'];
+  if (controls && Object.hasOwn(controls,'revolt')) fields.push('revolt');
+  if (!exact(controls,fields) || typeof controls.wait_at_turn_end !== 'boolean') return false;
+  if (controls.revolt != null && (typeof controls.revolt !== 'boolean' || board.human_turn !== true ||
+      board.desktop_paused || board.dialog_id != null || board.dialog != null || board.city_window != null ||
+      board.tax_window != null || (controls.revolt && board.civ?.government === 0))) return false;
   const rows = controls.commands;
   if (rows === null) return true;
   const active = board.active_unit;

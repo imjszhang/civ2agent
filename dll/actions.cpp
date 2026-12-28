@@ -85,6 +85,7 @@ void SnapshotUnit() {
   g_pending.x = u.x;
   g_pending.y = u.y;
   g_pending.spent = u.move_points;
+  g_pending.home = u.home_city;
   g_pending.orders = u.orders;
   g_pending.posted = GetTickCount();
 }
@@ -111,7 +112,7 @@ bool UnitChanged() {
   if (ActiveOwnUnit() != g_pending.active) return true;
   auto& u = Units()[g_pending.unit];
   return u.x != g_pending.x || u.y != g_pending.y || u.move_points != g_pending.spent ||
-         u.orders != g_pending.orders;
+         u.orders != g_pending.orders || u.home_city != g_pending.home;
 }
 
 void KeepPumping(DWORD now) {

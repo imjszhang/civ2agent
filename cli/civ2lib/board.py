@@ -119,13 +119,20 @@ _BOARD = dict(**_MENU, player_view=int, turn=int, year=int, human=int, difficult
 
 
 _COMMAND = dict(shortcut=str, caption=str, action=(_NULL, str), enabled=bool)
-_CONTROLS = dict(wait_at_turn_end=bool, commands=(_NULL, [_COMMAND]))
+_COMMANDS = dict(wait_at_turn_end=bool, commands=(_NULL, [_COMMAND]))
+_CONTROLS = (_COMMANDS, dict(_COMMANDS, revolt=(_NULL, bool)))
 _BINDINGS = {(key, label): action for key, label, action in
              json.loads(Path(__file__).with_name("turn_commands.json").read_text(encoding="utf-8"))}
 
 
 def _consistent_controls(state):
-    rows = state.get("turn_controls", {}).get("commands")
+    controls = state.get("turn_controls", {})
+    if controls.get("revolt") is not None and (
+            not state["human_turn"] or state["desktop_paused"] or
+            any(state[k] is not None for k in ("dialog", "dialog_id", "city_window", "tax_window"))
+            or controls["revolt"] and state["civ"]["government"] == 0):
+        return False
+    rows = controls.get("commands")
     if rows is None:
         return True
     active = state["active_unit"]

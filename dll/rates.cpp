@@ -40,10 +40,13 @@ std::string FinishRates(const std::string& response) {
 }
 
 std::string HandOffRates() {
+  // A mandatory split can already equal the requested split. Only a handoff
+  // after the game's OK handler started can attest that acceptance.
+  const bool accepted = g_rates.stage == RatesStage::Closing && g_rates.refused.empty() && !TaxWindow();
   g_pending = {};
   g_rates.stage = RatesStage::Idle;
   return std::string("{\"ok\":false,\"error\":\"modal_open\",\"reason\":\"游戏弹出了对话框，先 respond\",\"tax_window\":") +
-         TaxWindowJson() + ",\"dialog\":" + DialogJson() + "}";
+         TaxWindowJson() + (accepted ? ",\"tax_accepted\":true" : "") + ",\"dialog\":" + DialogJson() + "}";
 }
 
 // The window has no Cancel: OK, Enter and Esc all keep what it shows.

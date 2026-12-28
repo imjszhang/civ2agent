@@ -201,6 +201,10 @@ def _evidence(log, source, turn, rid, result, transact=None):
                 and result.get("requires_response") is False
                 and (result.get("action_applied") is True or result.get("window_resolved") is True))
     if result.get("turn_advanced") is True or answered:
+        outstanding = record_check.unresolved(log.rows)
+        if len(outstanding) > 1:
+            modal.checkpoint_chain(log.rows, [r["request_id"] for r in outstanding],
+                                   log.session["instance_id"], log.session["game_pid"], turn, final=True)
         done = {r["request_id"] for r in log.rows if r["kind"] == "resolution" or "confirmed_by" in r}
         for r in log.rows:
             if (r["kind"] == "result" and r.get("effect") == "unknown" and r["request_id"] not in done
@@ -258,7 +262,9 @@ def pending_window(rows, pending, instance):
     """Follow only proven, same-instance responses from a pending action to the current popup."""
     if not pending or not all(r.get("requires_response") and r["instance_id"] == instance for r in pending):
         return None
-    start = pending[-1]
+    if len(pending) != 1:
+        return None  # Overlapping closes require the full checkpoint proof in act().
+    start = pending[0]
     window = start.get("dialog_id")
     intent = None
     for row in rows[start["seq"]:]:
@@ -315,6 +321,14 @@ def act(name, req, dispatch, transact, *, refused=None):
             witness = os.environ.get("CIV2_WINDOW_PROOF")
             if witness is not None:
                 modal.permit(log.rows, pending, session, json.loads(witness), name, req, before, source, rid, bad)
+            elif len(pending) > 1:
+                # The newest unknown alone cannot authorize answering the rest.
+                target = modal.checkpoint_chain(log.rows, [r["request_id"] for r in pending],
+                                                session["instance_id"], session["game_pid"], turn)
+                if (bad or source != "mcp" or session["saved_turn"] != turn-1 or name != target["action"]
+                        or name not in ("respond", "close-city") or req.get("dialog_id") != target["id"]
+                        or not modal.matches_checkpoint(target, before, session["game_pid"])):
+                    raise SessionError("record_error", "连续窗口证据不一致，停止派发", dispatched=False)
             elif pending and (bad or not (name in ("respond", "close-city", "rates", "produce")
                                 and (before.get("dialog") or before.get("city_window") or before.get("tax_window"))
                                 and before.get("dialog_id") and pending_window(
@@ -329,6 +343,8 @@ def act(name, req, dispatch, transact, *, refused=None):
                     return receipts.blocked(name, bad)
                 if previous and not bad:
                     return receipts.blocked(name, fail("stale_dialog", "已拒绝的窗口再次出现，须复核"))
+                if len(pending) > 1 and not modal.matches_checkpoint(target, full, session["game_pid"]):
+                    raise SessionError("record_error", "当前窗口发生变化，停止派发", dispatched=False)
                 before = full
             # A rejected answer must not trigger a save. The original arrival
             # can only be settled separately, after a new, authorized read.

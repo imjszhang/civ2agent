@@ -121,7 +121,7 @@ CLI 先核对活动锁、会话记录和游戏进程，向 DLL 的 `act`、`end_
 
 ### turn_controls
 
-网关 `server_info.turn_controls=1` 和客户端 2.23.0 预检中的同名标记代表支持这种读数。是否有实际证据以本次完整 `state` 或 `state --only units,turn_controls` 为准。旧快照可读，字段缺失时不能推定已启用。运行中的 DLL、Windows CLI、网关及归档客户端应成套更新。
+网关 `server_info.turn_controls=1` 和客户端 2.24.0 预检中的同名标记代表支持这种读数。是否有实际证据以本次完整 `state` 或 `state --only units,turn_controls` 为准。旧快照可读，字段缺失时不能推定已启用。运行中的 DLL、Windows CLI、网关及归档客户端应成套更新。
 
 - `wait_at_turn_end` 为当前对局“提示回合结束”的布尔值。在受支持的单机局内，通过版本及内存可读检查后读取 [MGE 当前选项字的位 14](https://github.com/FoxAhead/Civ2-UI-Additions/blob/master/src/Civ2Types.pas#L935-L954)，不输出其他标志。可用同回合 [MGE 存档头偏移 0x0F 的 0x40 位](https://2005.apolytonarchive.net/forums/thread/10364/1.html) 独立比对。默认配置和旧存档不替代当前值。DLL 不改设置。未开启时拒绝单位动作和 `end-turn`，正在进行的 `goto` 不再补下一步。存盘、退出、处理已有窗口仍遵循原授权。
 - `commands` 是这个 `active_unit` 当前可见的单位命令菜单。仅在己方行动、确认已经选中且地图没有待处理窗口时读取。无当前选择、桌面暂停、菜单不可核实时为 `null`。玩家分组读取若未同时选择 `units`，也返回 `commands=null`，避免把旧引用用于本次选择。读取不打开窗口、不切换单位、不调用鼠标。未被选中单位的可执行性未知。此列表不含方向移动与全局结束回合。
@@ -581,7 +581,9 @@ MCP 业务写入和观察页 `act` 必须传全局唯一的 `request_id`，由 1
 
 在已确认推进且仍待存盘的回合，若已派发的 `close-city` 或强制 `rates` 返回 `modal_open`、`effect=unknown`，原请求继续保持未决。网关与可信客户端核对相同授权、实例、进程、回合、执行前缀与双端记录。出现代次更高且可核实的新游戏对话框时，须重新读取 `dialog`、`read_game`，按 `window_actions` 处理。此时 `checkpoint_pending=true`，`recovery_required=true`，只允许回答该窗口。若明确的回答打开另一座可核实的城市，可关闭该新窗口。禁止重发原操作、仅凭匿名锁点城、提前存盘或结束回合。授权或证据失效则停止。
 
-中间窗口即使已关闭也不写 `resolution`。最后一次已核实的回答清空交互后，在 v2 记录中用 `evidence_request_id` 链接该回答，保留原 `effect=unknown`。必须核实该记录对应的自动存盘，才能继续普通行动。
+客户端 2.24.0 支持同一次推进中连续多次关城效果未知。第一笔和后续未决操作都必须是已派发的 `close-city`，并有 `raw_error=modal_open`、`window_resolved=false`、可核实的新对话框和下方的匿名城市锁。只有经确认的答复打开另一座可识别的城市，才可用新请求关闭这座城市。原生城市编号和名称都不得与本次处理中已关闭或尝试关闭的城市重复。强制税率仍只支持单笔未决。其他未知操作不能并入。
+
+每次写入都核对当前窗口和完整执行前缀。中间的动作只追加一对 `intent`、`result`。清屏后在最后一对记录后追加 K 条 `resolution`，K 等于未决笔数。逐条按原请求顺序写入，`evidence_request_id` 都指向本次清屏的请求，原效果始终保留 `unknown`。一次自动存盘须与最终序号及摘要吻合，双端核验完成才允许普通行动。错序、少记、重记、身份或授权变化一律停写。
 
 额外取样使用不含地图的 `snapshot` 或 `menu`。取样和动作并非原子操作。超时、断线或字段缺失时，优先按操作编号核对现场。只有针对当前窗口的必要应答可继续处理，勿将 null 当作未执行。
 

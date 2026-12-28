@@ -192,12 +192,12 @@ export function followWindowHead(dir: string, gate: Gate, prefix: CliResult, req
       last.turn === turn && last.phase === "returned" && last.command === command && last.source === "mcp" &&
       last.digest === fingerprint("mcp", command, native) && gate.durableReceipt(request));
     const follow = followWindow(previous, sample, command, result, pid, turn, true);
-    check(follow !== undefined && (previous ? last.ok === true && last.status === "completed" :
+    check(follow !== undefined && (result.effect !== "unknown" ? last.ok === true && last.status === "completed" :
       last.ok === null && last.status === "unknown"));
     const head = JSON.parse(text(path.join(dir, "executions", "head.json")));
     const seq = prefix.seq;
     check(typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 && hex.test(String(prefix.hash)) &&
-      head.seq === seq + (follow ? 2 : 3) && head.seq === result.record_seq);
+      head.seq === seq + 2 + (follow ? 0 : previous!.requests.length) && head.seq === result.record_seq);
     const suffix = rows(dir, turn, seq);
     check(suffix.length === head.seq-seq);
     let hash = prefix.hash;
@@ -207,11 +207,11 @@ export function followWindowHead(dir: string, gate: Gate, prefix: CliResult, req
       hash = r.hash;
     }
     check(hash === head.hash);
-    const [intent,row,resolution] = suffix;
+    const [intent,row,...resolutions] = suffix;
     const before = intent.snapshot as CliResult;
     check(intent.kind === "intent" && row.kind === "result" && intent.command === command &&
-      row.command === command && intent.request_id === request && row.request_id === request &&
-      before.turn === turn && before.game_pid === pid && before.in_game === true &&
+      row.command === command && intent.turn === turn && row.turn === turn &&
+      intent.request_id === request && row.request_id === request && before.turn === turn && before.game_pid === pid && before.in_game === true &&
       windowSample(before,pid,true)?.signature === sample.signature);
     const {edits,...params} = intent.args as CliResult;
     if (edits !== undefined) params.edit = edits;
@@ -223,14 +223,12 @@ export function followWindowHead(dir: string, gate: Gate, prefix: CliResult, req
     check(row.ok === result.ok && row.error === result.error && row.window_resolved === result.window_resolved &&
       !row.expired_dialog_id && !row.unidentified_modal);
     if (follow) {
-      check(windowSample(row,pid,true)?.signature === follow.target.signature &&
-        gate.pendingWindowLive(gate.epoch(),request,follow.request,follow.target.id));
+      check(windowSample(row,pid,true)?.signature === follow.target.signature);
     } else {
       check(previous && row.dialog === null && row.city_window === null && row.tax_window === null &&
-        resolution.kind === "resolution" && resolution.request_id === previous.request &&
-        resolution.evidence_request_id === request && resolution.observed_turn === turn && resolution.effect === "unknown" &&
-        gate.receiptLive(gate.epoch(),request) && gate.durableReceipt(previous.request) &&
-        gate.writeStatus(previous.request).requested_write?.resolved === true);
+        resolutions.length === previous.requests.length && resolutions.every((end,i) =>
+          end.kind === "resolution" && end.request_id === previous.requests[i] && end.turn === turn &&
+          end.evidence_request_id === request && end.observed_turn === turn && end.effect === "unknown"));
       const s = JSON.parse(text(path.join(dir,"session.json")));
       const cp = result.checkpoint as CliResult;
       check(s.id === id && s.instance_id === instance_id && s.game_pid === pid && s.status === "active" &&
@@ -238,6 +236,7 @@ export function followWindowHead(dir: string, gate: Gate, prefix: CliResult, req
         cp.id === id && cp.instance_id === instance_id && cp.latest_save === s.latest_save &&
         s.latest_save === "T"+String(turn).padStart(4,"0")+".SAV");
     }
+    check(gate.commitWindows(request,previous,follow));
     return {follow,seq:head.seq,hash:head.hash};
   } catch { return; }
 }

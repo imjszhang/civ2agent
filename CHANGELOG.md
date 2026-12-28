@@ -9,6 +9,8 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
+- Keep the original outcome of each uncertain city closure during one turn transition. Client 2.24.0 and the gateway verify every new target, then reconcile the requests in order against one automatic save. A repeated city or a missing resolution stops play.
+
 - Journal the native save and its execution head before publishing the checkpoint files. Retry Windows sharing conflicts within a bounded interval. A matching live session can finish a prepared publication without repeating native input. Incomplete checkpoints block export and slot reuse.
 
 - Add an opt-in pool of isolated Windows games, bounded admission and per-slot credentials, saves, settings and process checks. The existing single-game gateway remains available.

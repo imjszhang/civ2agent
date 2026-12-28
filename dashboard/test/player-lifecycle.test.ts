@@ -1316,11 +1316,13 @@ const city41 = (serial: number, city = 15) => ({dialog:null, tax_window:null, di
 
 async function followFixture(t:TestContext, mode:"managed"|"generic"="managed", fault="", rates=false) {
   const a = await managed(t, modal(1), {record_mode:mode});
+  const unresolved: string[] = [];
   let seq = 142, hash = sha("advance");
   const file = path.join(a.dir,"executions","T0004.jsonl");
   let data = "";
   async function step(command:string, request_id:string, before:CliResult, after:CliResult, option=1, replacement=false) {
-    const first = request_id === "uncertain";
+    const first = request_id.startsWith("uncertain");
+    if (first) unresolved.push(request_id);
     const done = after.dialog_id === null;
     const params:CliResult = {dialog_id:before.dialog_id, ...(command==="respond" && {option}),
       ...(command==="rates" && {tax:5,science:5})};
@@ -1341,7 +1343,9 @@ async function followFixture(t:TestContext, mode:"managed"|"generic"="managed", 
         ...(mode==="managed" && {action_digest:fingerprint("mcp",command,{id,instance_id,turn:4,...params})})};
       const row:CliResult = {kind:"result",command,request_id,...result};
       const list:CliResult[] = [intent,row];
-      if (done) list.push({kind:"resolution",request_id:"uncertain",effect:"unknown",observed_turn:4,
+      if (done) for (const original of fault==="reorder" ? [...unresolved].reverse() :
+          fault==="missing" ? unresolved.slice(1) : unresolved)
+        list.push({kind:"resolution",request_id:original,effect:"unknown",observed_turn:4,
         evidence_request_id:fault==="link"?"other":request_id});
       if (fault==="digest") intent.action_digest = sha("other");
       if (fault==="argument") intent.args = {dialog_id:"42-1"};
@@ -1405,6 +1409,35 @@ for (const mode of ["managed","generic"] as const) {
     assert.equal((await a.step("respond","answer",advisor41(5),clear)).ok,true);
     assert.equal(a.gate.writeStatus("uncertain").requested_write?.resolved,true);
   });
+  test(mode+" follows successive unknown closes on one arrival and resolves each exactly once",async t=>{
+    for(const count of [2,3]){
+      const a=await followFixture(t,mode);
+      let panel=a.next;
+      for(let i=1;i<count;i++){
+        const city=city41(2*i+2,6+i);
+        city.city_window.name="城市"+i;
+        assert.equal((await a.step("respond","visit"+i,panel,city,0)).ok,true);
+        panel=advisor41(2*i+3);
+        const closed=await a.step("close-city","uncertain"+i,city,panel);
+        assert.equal(closed.record_error,undefined);
+        assert.equal(closed.effect,"unknown");
+        assert.equal(a.gate.writeStatus().unresolved.length,i+1);
+        assert.deepEqual((await a.observe(2*i+3,panel)).window_actions,["respond"]);
+        assert.deepEqual((await a.observe(2*i+3,{...panel,dialog:{...panel.dialog,window:777}})).window_actions,[]);
+      }
+      const result=await a.step("respond","done",panel,clear);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      assert.equal(result.record_seq,142+5*count);
+      assert.equal(a.gate.writeStatus().unresolved.length,0);
+      for(let i=0;i<count;i++){
+        const entry=a.gate.writeStatus("uncertain"+(i||"")).requested_write!;
+        assert.equal(entry.effect,"unknown");
+        assert.equal(entry.resolved,true);
+      }
+      assert.equal(a.control("status").status,"active");
+      assert.equal((await a.observe(2*count+2,clear)).checkpoint_pending,false);
+    }
+  });
   for(const rates of [false,true]){
     test(mode+" pending "+(rates?"rates":"close-city")+" keeps a same-text list bound to its checkpoint",async t=>{
       const a=await followFixture(t,mode,"",rates);
@@ -1433,6 +1466,37 @@ for (const mode of ["managed","generic"] as const) {
     });
   }
 }
+test("a chain blocks stale reads, repeated cities, revoked permits and unlinked resolutions",async t=>{
+  for(const fault of ["reorder","missing","revisit","reused-slot","reused-name","lease","revoke","journal2","mixed"]){
+    const a=await followFixture(t,"managed",fault,fault==="mixed");
+    const second=city41(4,7), panel=advisor41(5);
+    assert.equal((await a.step("respond","visit",a.next,second,0)).ok,true);
+    const result=await a.step("close-city","uncertain2",second,panel);
+    if(fault==="mixed"){
+      assert.equal(result.record_error,"unverified_window");
+      continue;
+    }
+    assert.equal(result.record_error,undefined);
+    assert.deepEqual((await a.observe(5,panel)).window_actions,["respond"]);
+    assert.notEqual((await a.register(4,"again",{action:"close-city",parameters:{dialog_id:"42-4"}})).registered,true);
+    if(fault==="reorder" || fault==="missing"){
+      const final=await a.step("respond","finish",panel,clear);
+      assert.equal(final.record_error,"unverified_window");
+    }else if(["revoke","revisit","reused-name","reused-slot"].includes(fault)){
+      if(fault==="revoke")a.control("stop",{generation:a.g.generation});
+      else {
+        const next=city41(6,fault==="reused-name"?11:fault==="reused-slot"?7:15);
+        if(fault==="reused-slot")next.city_window.name="新名字";
+        assert.equal((await a.step("respond","again",panel,next,0)).record_error,"unverified_window");
+      }
+    }else if(fault==="lease")a.advance(60001);
+    else write(path.join(path.dirname(a.file),".operations",sha("uncertain")+".json"),{});
+    const blocked=await a.observe(5,panel);
+    if (blocked.ok) assert.deepEqual(blocked.window_actions,[],fault);
+    else assert.equal(blocked.error,"recovery_required",fault);
+    assert.equal(a.gate.writeStatus().unresolved.length,2,fault);
+  }
+});
 test("rates closing its target is not proof of the requested split", async t=>{
   const a=await followFixture(t,"managed","",true);
   assert.equal(a.reply.effect,"unknown");

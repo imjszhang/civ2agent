@@ -167,13 +167,15 @@ def _verify_window_step(rows, proof, seq, mode, session):
     """Reconcile an outstanding effect against the exact local v2 suffix.
     The final save only closes the interaction, never the original effect."""
     final, turn, pid = proof["final"], proof["turn"], proof["game_pid"]
-    root, key = proof["original"], proof["request_id"]
-    n = 3 if final else 2
+    requests, key = proof["requests"], proof["request_id"]
+    require(isinstance(requests, list) and requests, "missing pending requests")
+    n = 2 + (len(requests) if final else 0)
     require(type(final) is bool and type(pid) is int and type(turn) is int and len(rows) == seq and seq >= n + 1
             and session["status"] == "active" and session["instance_id"] == proof["instance_id"]
             and session["game_pid"] == pid and session["turn"] == session["saved_turn"] == turn - int(not final),
             "invalid window position")
     intent, result = rows[-n:][:2]
+    require(isinstance(intent.get("snapshot"), dict), "missing window snapshot")
     snap = intent["snapshot"]
     require(intent["kind"] == "intent" and result["kind"] == "result" and intent["prev"] == proof["prev"]
             and intent["source"] == result["source"] == "mcp" and intent["request_id"] == result["request_id"] == key
@@ -186,48 +188,15 @@ def _verify_window_step(rows, proof, seq, mode, session):
             and result["dispatched"] is True and result["acknowledgement"] is False
             and result["dialog_id"] == proof["dialog_id"] and result["requires_response"] is (not final)
             and not result.get("expired_dialog_id"), "window step mismatch")
-    first = root == key
-    pending = archive.record_check.unresolved(rows[:-n])
-    if first:
-        require(not final and not pending and result["command"] in ("close-city", "rates")
-                and result["ok"] is False and result["raw_ok"] is False and result["effect"] == "unknown"
-                and result["error"] == result["raw_error"] == "modal_open" and result["action_applied"] is None
-                and result["window_resolved"] is (result["command"] == "rates") and result["dialog"],
-                "missing unknown window effect")
-    else:
-        require(len(pending) == 1 and pending[0]["request_id"] == root and pending[0]["kind"] == "result"
-                and pending[0]["effect"] == "unknown" and pending[0]["command"] in ("close-city", "rates")
-                and pending[0]["instance_id"] == session["instance_id"] and pending[0]["turn"] == turn
-                and result["command"] in ("respond", "close-city")
-                and result["ok"] is True and result["action_applied"] is True
-                and result["effect"] in ("applied", "partial") and rows[-n-1]["kind"] == "result"
-                and rows[-n-1]["dialog_id"] == proof["target"], "disconnected window reply")
-    if result["command"] == "respond":
-        before = modal.prompt(snap, pid)
-        require(before == modal.prompt(rows[-n-1], pid), "changed window reply")
-        if result["dialog"] is not None:
-            require(modal.response_follows(before, modal.prompt(result, pid), result), "invalid window response")
-        else:
-            require(result["effect"] == "applied" and modal.can_leave(before)
-                    and (final or modal.arrival(before, result, pid)), "incomplete window reply")
-    elif not final:
-        require(modal.can_leave(modal.prompt(result, pid)), "unexpected palace stage")
+    modal.checkpoint_chain(rows[:seq-n+2], requests, session["instance_id"], pid, turn, final=final)
     if final:
-        end = rows[-1]
-        require(end["kind"] == "resolution" and end["request_id"] == root and end["source"] == "mcp"
-                and end["instance_id"] == session["instance_id"] and end["turn"] == end["observed_turn"] == turn
-                and end["effect"] == "unknown" and end["evidence_request_id"] == key
-                and all(result[k] is None for k in ("dialog", "dialog_id", "city_window", "tax_window"))
-                and session["saved_seq"] == seq and session["saved_hash"] == end["hash"]
+        require(all(end["kind"] == "resolution" and end["request_id"] == original and end["source"] == "mcp"
+                    and end["instance_id"] == session["instance_id"] and end["turn"] == end["observed_turn"] == turn
+                    and end["effect"] == "unknown" and end["evidence_request_id"] == key
+                    for original, end in zip(requests, rows[seq-n+2:], strict=True))
+                and session["saved_seq"] == seq and session["saved_hash"] == rows[-1]["hash"]
                 and session["latest_save"] == f"T{turn:04}.SAV" and not archive.record_check.unresolved(rows),
                 "unverified window resolution")
-    else:
-        old, new = proof["target"], result["dialog_id"]
-        require(all(isinstance(x, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", x) for x in (old, new))
-                and int(old.split("-")[1]) < int(new.split("-")[1]) <= 2**53 - 1
-                and (result.get("dialog") or (result.get("city_window") or {}).get("modal") is True)
-                and [r["request_id"] for r in archive.record_check.unresolved(rows)] == [root],
-                "window did not progress")
 
 
 def _verify_turn(rows, step, seq, mode, session):

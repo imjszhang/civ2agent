@@ -165,42 +165,54 @@ export function responsePrompt(before, next, value, native = false) {
   return replaced(before,next,native);
 }
 
-// undefined = insufficient evidence, null = terminal clear board, object =
-// exactly one new target. The earlier unknown remains pending until null.
+// undefined = insufficient evidence, null = verified terminal clear board.
+// One live target, with a list of still-unknown writes in execution order.
+// The projected city slot may be opaque or absent; the gateway and v2 archive
+// separately verify the native slot. Neither the lock nor a read is a target.
 export function followWindow(previous, before, action, result, pid, turn, native = false) {
   if (!before || before.action !== action || result.game_pid !== pid ||
       result.turn_before !== turn || result.turn_after !== turn || result.turn_advanced !== false ||
       result.dispatched !== true || result.acknowledgement !== false || result.admitted === false ||
-      result.record_error || result.unidentified_modal || result.desktop_paused || result.expired_dialog_id ||
-      typeof result.request_id !== 'string' || !result.request_id) return;
+      result.record_error || result.observation_error || result.unidentified_modal || result.desktop_paused ||
+      result.expired_dialog_id || typeof result.request_id !== 'string' || !result.request_id ||
+      previous && (previous.target.signature !== before.signature || previous.requests.includes(result.request_id))) return;
   const cp = result.checkpoint;
-  if (!previous) {
-    if (!['close-city','rates'].includes(action) || result.effect !== 'unknown' ||
+  const unknown = result.effect === 'unknown';
+  const city = result.city_window;
+  const stackable = action === 'close-city' && city?.modal === true && city.city === null && city.name === null;
+  if (unknown) {
+    if (!['close-city','rates'].includes(action) || previous && !(previous.stackable && stackable) ||
         result.action_applied !== null || result.pending_action !== action ||
         result.ok !== false || result.error !== 'modal_open' || result.raw_ok !== false ||
         result.raw_error !== 'modal_open' || result.window_resolved !== (action === 'rates')) return;
   } else {
-    if (previous.target.signature !== before.signature || previous.request === result.request_id ||
-        result.ok !== true || result.action_applied !== true || result.pending_action || result.error ||
+    if (!previous || result.ok !== true || result.action_applied !== true || result.pending_action || result.error ||
         !(result.raw_ok === true && result.raw_error === null ||
           result.raw_ok === false && result.raw_error === 'modal_open') ||
         !(result.effect === 'applied' || action === 'respond' && result.effect === 'partial') ||
         action === 'close-city' && result.window_resolved !== true) return;
-    if (canLeave(before) && result.requires_response === false && result.recovery_required === false &&
-        result.dialog_id === null && result.dialog === null && result.city_window === null &&
-        result.tax_window === null && cp?.turn === turn && cp.ok === true && cp.verified === true &&
+    if (result.effect === 'applied' && canLeave(before) && result.requires_response === false &&
+        // On the native path a group is still held until the gateway proves the
+        // saved head. The projected client must see the actual release.
+        result.recovery_required === (native && previous.requests.length > 1) &&
+        result.dialog_id === null && result.dialog === null &&
+        city === null && result.tax_window === null && cp?.turn === turn && cp.ok === true && cp.verified === true &&
         !cp.pending && !cp.redirected && !cp.error) return null;
   }
   if (result.requires_response !== true || result.recovery_required !== true ||
-      cp?.ok !== false || cp.pending !== true || cp.verified !== false ||
-      cp.turn !== turn || cp.error !== 'modal_open') return;
+      cp?.ok !== false || cp.pending !== true || cp.verified !== false || cp.save_dispatched === true ||
+      cp.redirected || cp.turn !== turn || cp.error !== 'modal_open') return;
   const target = windowSample(result, pid, native);
   if (!target) return;
   if (before.action==='respond' && target.action==='respond') {
     if (!responsePrompt(before,target,result,native)) return;
-  } else if (!newer(before,target) || !canLeave(before) || !canLeave(target)) return;
-  const original = previous?.original ?? before;
+  } else if (result.effect === 'partial' || !newer(before,target) || !canLeave(before) || !canLeave(target)) return;
+  const cities = previous?.cities ?? [];
   if (target.action !== 'respond' && !(target.action === 'close-city' && action === 'respond' &&
-      original.name !== target.name && (original.slot == null || target.slot == null || original.slot !== target.slot))) return;
-  return { request: previous?.request ?? result.request_id, original, target };
+      !cities.some(c => c.name === target.name || (c.slot != null && c.slot === target.slot)))) return;
+  return {
+    requests: unknown ? [...(previous?.requests ?? []), result.request_id] : previous.requests,
+    cities: action === 'close-city' ? [...cities, {name:before.name,slot:before.slot}] : cities,
+    stackable: previous?.stackable ?? stackable, target,
+  };
 }

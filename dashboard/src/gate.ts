@@ -1,5 +1,5 @@
 import { randomInt, randomUUID } from "node:crypto";
-import { currentPrompt, windowSample, type Sample } from "../../cli/window-follow.mjs";
+import { currentPrompt, windowSample, type Sample, type WindowFollow } from "../../cli/window-follow.mjs";
 import { turnCandidate, verifyTurnAppend, type TurnCandidate, genericAnchor, onlyConfirmation, traceModal, type Anchor, type Prompt } from "./modal-proof.js";
 import { corroborate } from "./proof.js";
 import { provesArrival } from "./arrival-proof.js";
@@ -99,6 +99,9 @@ export class Gate {
   private readonly journal?: Journal<Receipt>;
   private broken = false;
   private readonly pending = new Set<Receipt>();
+  // A shared target for overlapping closes exists only after v2 verification.
+  // Keep each original receipt intact. Restart or loss of the lease invalidates it.
+  private chain?: {epoch:string; latest:string; follow:WindowFollow};
   private readonly pendingLease = new WeakMap<Receipt, number>();
   // A modal debt is about the original write. Its current target is
   // process-local, scoped to a single lease epoch and never a new grant.
@@ -209,6 +212,7 @@ export class Gate {
   private changeHolder(next: Holder | null): void {
     const released = this.holder?.lease ?? null;
     this.holder = next;
+    this.chain = undefined;
     this.revision++;
     // On takeover the DLL must release the old lease before holding the new one.
     this.onHolder(next ? { lease: next.lease, client: next.client } : null, released);
@@ -252,17 +256,60 @@ export class Gate {
     return !this.recoveryRequired && this.latestOwned(epoch, requestId);
   }
 
-  /** Narrow exception for an answer, never a clearance to play or save. */
-  pendingWindowLive(epoch: string, latest: string, original: string, target: string): boolean {
-    const item = this.history.get(original);
-    return this.latestOwned(epoch, latest) && this.pending.size === 1 && !!item && this.pending.has(item) &&
-      this.pendingLease.get(item) === this.revision && item.source === "mcp" && item.phase === "returned" &&
-      (item.command === "close-city" || item.command === "rates") && item.status === "unknown" &&
-      item.effect === "unknown" && item.error === "modal_open" && item.raw_error === "modal_open" &&
-      item.raw_ok === false && item.dispatched === true && item.acknowledgement === false &&
-      item.requires_response === true && item.action_applied === null && !item.resolved &&
-      item.dialog_id === target && item.turn_advanced === false && item.turn === item.turn_before &&
-      item.turn === item.turn_after && this.durableReceipt(original);
+  private pendingMatches(requests: string[]) {
+    const last = this.lastWrite;
+    return !!last && requests.length > 0 && this.pending.size === requests.length &&
+      [...this.pending].every((item,i) => {
+        const key = requests[i];
+        return item.request_id === key && this.history.get(key) === item &&
+          item.id === last.id && item.instance_id === last.instance_id && item.turn === last.turn &&
+          this.pendingLease.get(item) === this.revision && item.source === "mcp" && item.phase === "returned" &&
+          (item.command === "close-city" || requests.length === 1 && item.command === "rates") &&
+          item.status === "unknown" && item.effect === "unknown" && item.error === "modal_open" &&
+          item.raw_error === "modal_open" && item.raw_ok === false && item.dispatched === true &&
+          item.acknowledgement === false && item.requires_response === true && item.action_applied === null &&
+          !item.resolved && item.turn_advanced === false && item.turn === item.turn_before &&
+          item.turn === item.turn_after && this.durableReceipt(key);
+      });
+  }
+
+  /** A single live target, even when several closes await the same final save. */
+  pendingWindowLive(epoch: string, latest: string, follow: WindowFollow): boolean {
+    return this.latestOwned(epoch,latest) && this.lastWrite?.dialog_id === follow.target.id &&
+      this.pendingMatches(follow.requests) && (follow.requests.length === 1 ?
+        this.history.get(follow.requests[0])?.dialog_id === follow.target.id :
+        this.chain?.follow === follow && this.chain.epoch === epoch && this.chain.latest === latest);
+  }
+
+  /** Called only after checking this write against the exact execution prefix.
+   * A clear screen alone must never discharge two unrelated unknown writes. */
+  commitWindows(latest: string, previous: WindowFollow | undefined, next: WindowFollow | null) {
+    const epoch = this.epoch();
+    if (!this.latestOwned(epoch,latest)) return false;
+    if (previous && previous.requests.length > 1 &&
+        (this.chain?.follow !== previous || this.chain.epoch !== this.revision + "/" + (this.writes-1))) return false;
+    if (next) {
+      if (next.requests.length > 1) {
+        if (!previous || !next.stackable || !this.pendingMatches(next.requests) ||
+            this.lastWrite?.dialog_id !== next.target.id) return false;
+        this.chain = {epoch,latest,follow:next};
+      }
+      return this.pendingWindowLive(epoch,latest,next);
+    }
+    if (!previous) return false;
+    if (previous.requests.length > 1) {
+      if (!this.pendingMatches(previous.requests)) return false;
+      try {
+        for (const item of this.pending) {
+          this.journal!.save({...item,resolved:true});
+          item.resolved = true;
+        }
+        this.pending.clear();
+        this.chain = undefined;
+      } catch { this.broken = true; return false; }
+    }
+    return this.receiptLive(epoch,latest) && previous.requests.every(key =>
+      this.history.get(key)?.resolved === true && this.durableReceipt(key));
   }
 
   trackModal(origin: Anchor, page = false) {
@@ -490,6 +537,12 @@ export class Gate {
             source === "page" && (!reply || Object.keys(reply).length !== 2 ||
               reply.dialog_id !== args.dialog_id || reply.option !== answer.option))
           return {ok:false,error:"recovery_required",reason:"需要重新核对当前对话框"};
+      } else if (this.pending.size > 1 && command !== "recover_exited") {
+        const c = this.chain;
+        if (!c || source !== "mcp" || command !== c.follow.target.action || args.dialog_id !== c.follow.target.id ||
+            this.lastWrite?.id !== args.id || this.lastWrite?.instance_id !== args.instance_id ||
+            this.lastWrite?.turn !== args.turn || !this.pendingWindowLive(c.epoch,c.latest,c.follow))
+          return {ok:false,error:"recovery_required"};
       } else if (this.recoveryRequired && ![...this.pending].every(w => w.id === args.id && w.instance_id === args.instance_id &&
           (command === "recover_exited" || (["respond", "close-city", "rates"].includes(command) &&
            args.dialog_id && w.requires_response === true && (!w.dialog_id || w.dialog_id === args.dialog_id)))))
@@ -507,6 +560,9 @@ export class Gate {
   }
 
   private resolvePending(command: string, result: CliResult, args: CliResult) {
+    // Overlapping closes are reconciled by commitWindows after the saved head
+    // and *all* resolution rows have been proved. Reads never move this cursor.
+    if (this.pending.size > 1 && command !== "recover_exited") return;
     if (command === "confirm_turn") {
       const d = this.modal, p = d?.crossing, request = this.lastWrite?.request_id;
       const item = p && this.history.get(p.request);

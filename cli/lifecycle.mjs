@@ -567,7 +567,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             }
             if (window_step) {
               checked(!refusal && phase===(window_step.final?'checkpoint':'record') && syncedHead?.pending===0 &&
-                syncedHead.seq===sequence-(window_step.final?3:2),'unverified_window_prefix');
+                syncedHead.seq===sequence-2-(window_step.final?window_step.requests.length:0),'unverified_window_prefix');
               args.window_step={...window_step,prev:syncedHead.hash};
             }
             if (modal_step) {

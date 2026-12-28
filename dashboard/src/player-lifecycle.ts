@@ -365,7 +365,7 @@ export class PlayerLifecycle {
   private checkpointLive(g: Grant, p: NonNullable<Grant["checkpoint"]>) {
     return !this.broken && !g.stopping && !g.rotating && !g.protect && this.now() < g.expires && g.scope.ownsLease() &&
       g.claimedVia === p.via && (!p.via || p.via()) && (p.follow
-        ? this.deps.gate.pendingWindowLive(p.epoch, p.request, p.follow.request, p.follow.target.id)
+        ? this.deps.gate.pendingWindowLive(p.epoch, p.request, p.follow)
         : this.deps.gate.receiptLive(p.epoch, p.request));
   }
 
@@ -478,7 +478,7 @@ export class PlayerLifecycle {
     const args = { dialog_id: target.id, city: target.city };
     const journal = this.deps.gate.writeStatus();
     if (g.task.debt && !this.modalLive(g,target.id)) return [];
-    if (journal.journal_error || !g.task.debt && journal.unresolved.some(w => w.id !== match.id ||
+    if (journal.journal_error || !g.task.debt && !g.checkpoint?.follow && journal.unresolved.some(w => w.id !== match.id ||
         w.instance_id !== match.instance_id || !w.requires_response || (w.dialog_id && w.dialog_id !== target.id))) return [];
     return [target.action, "produce"].filter(name => this.observedAction(g, name, args) &&
       g.scope.canVerifyWith(name, args) && !this.blocked(g, name, args) &&
@@ -607,7 +607,7 @@ export class PlayerLifecycle {
     const journal = gate.writeStatus(request);
     const modal = task.debt && action === "respond" && this.modalLive(g,payload.dialog_id);
     if (task.debt && !modal) return denied("recovery_required");
-    if (journal.journal_error || (!modal && journal.recovery_required && !(answer && journal.unresolved.every(w =>
+    if (journal.journal_error || (!modal && !g.checkpoint?.follow && journal.recovery_required && !(answer && journal.unresolved.every(w =>
       w.id === id && w.instance_id === instance_id && w.requires_response === true &&
       (!w.dialog_id || w.dialog_id === payload.dialog_id))))) return denied("recovery_required");
     if (journal.requested_write || this.db.controls.includes(request) ||
@@ -975,6 +975,9 @@ export class PlayerLifecycle {
                 task.record_mode === "managed", nativeResult, guard.sample, checkpoint.follow);
             if (!proof || !match)
               return { ...result, ok:false, record_error:"unverified_window", recovery_required:true };
+            // The gate defers releasing multiple receipts until the entire
+            // suffix and save have been verified by followWindowHead.
+            result.recovery_required = gate.writeStatus().recovery_required;
             g.checkpoint = proof.follow ? { arrival:checkpoint.arrival, request, epoch:gate.epoch(),
               turn:match.turn, sequence:proof.seq, latestWindow:proof.follow.target.serial, via:transportLive,
               hash:proof.hash, follow:proof.follow } : undefined;

@@ -51,7 +51,7 @@ class TestLifecycleClient(unittest.TestCase):
                  ("close-city", "new", "42-4", "42-5"), ("respond", "final", "42-5", None)]
         for command, key, old, new in steps:
             first, final = key == "old", not new
-            proof = dict(request_id=key, original="old", final=final, target=old, dialog_id=new,
+            proof = dict(request_id=key, requests=["old"], final=final, target=old, dialog_id=new,
                          turn=2, instance_id="run", game_pid=42, command=command,
                          prev=json.loads(f["executions/head.json"])["hash"])
             def advisor(number):
@@ -59,6 +59,8 @@ class TestLifecycleClient(unittest.TestCase):
                             options=[dict(index=0, text="OK")])
             append(f, 2, "intent", key, command=command, args=dict(dialog_id=old),
                    snapshot=dict(recording_board(2), game_pid=42, dialog_id=old,
+                                 city_window=None if command=="respond" else dict(city=1 if first else 9,
+                                     name="old" if first else "new", modal=True),
                                  dialog=advisor(int(old[-1])) if command == "respond" else None))
             append(f, 2, "result", key, command=command, **base, ok=not first, raw_ok=not first,
                    dialog_id=new, requires_response=not final,
@@ -66,7 +68,7 @@ class TestLifecycleClient(unittest.TestCase):
                    city_window=dict(city=9, name="new", modal=True) if key == "visit" else None,
                    tax_window=None, error="modal_open" if first else None,
                    raw_error="modal_open" if first else None, effect="unknown" if first else "applied",
-                   window_resolved=False, action_applied=None if first else True)
+                   window_resolved=key=="new", action_applied=None if first else True)
             if final:
                 append(f, 2, "resolution", "old", effect="unknown", observed_turn=2, evidence_request_id=key)
                 head = json.loads(f["executions/head.json"])
@@ -75,12 +77,65 @@ class TestLifecycleClient(unittest.TestCase):
             def verify(proof, session):
                 return client._verify_window_step(rows, proof, len(rows), "generic", session)
             verify(proof, state)
-            for change in [dict(prev="other"), dict(request_id="none"), dict(target="42-8"), dict(original="wrong")]:
+            for change in [dict(prev="other"), dict(request_id="none"), dict(target="42-8"), dict(requests=["wrong"])]:
                 with self.assertRaises(ValueError):
                     verify(dict(proof, **change), state)
             if final:
                 with self.assertRaises(ValueError):
                     verify(proof, dict(state, saved_hash="other"))
+
+    def test_overlapping_closes_replay_every_link_and_ordered_resolution(self):
+        files = pack()
+        append(files, 1, "intent", "advance", command="end-turn", args={})
+        append(files, 1, "result", "advance", command="end-turn", effect="applied", dispatched=True)
+        append(files, 2, "arrival", "advance", from_turn=1)
+        session = dict(status="active", instance_id="run", game_pid=42, turn=1, saved_turn=1)
+        before = dict(dialog=None, city_window=dict(city=3, name="first", modal=True), tax_window=None, dialog_id="42-2")
+        requests = []
+        for i in range(6):
+            close, final, key = i % 2 == 0, i == 5, f"req{i}"
+            command = "close-city" if close else "respond"
+            view = dict(dialog=None, city_window=None, tax_window=None, dialog_id=None if final else f"42-{i+3}")
+            if close:
+                requests.append(key)
+                view.update(dialog=dict(via="game", kind="list", title="advisor", text="", window=11+i, options=[dict(index=0, text="visit")]),
+                            city_window=dict(city=None, name=None, modal=True))
+            elif not final:
+                view.update(city_window=dict(city=4+i, name=f"new{i}", modal=True))
+            proof = dict(requests=requests.copy(), request_id=key, command=command, target=before["dialog_id"],
+                         dialog_id=view["dialog_id"], final=final, turn=2, game_pid=42, instance_id="run",
+                         prev=json.loads(files["executions/head.json"])["hash"])
+            append(files, 2, "intent", key, command=command, args=dict(dialog_id=proof["target"]),
+                   snapshot=dict(recording_board(2), **before, game_pid=42))
+            append(files, 2, "result", key, command=command, **view, turn_before=2, turn_after=2, turn_advanced=False,
+                   dispatched=True, acknowledgement=False, requires_response=not final, ok=not close, raw_ok=not close,
+                   window_resolved=False, error="modal_open" if close else None, raw_error="modal_open" if close else None,
+                   effect="unknown" if close else "applied", action_applied=None if close else True)
+            if final:
+                for request in requests:
+                    append(files, 2, "resolution", request, evidence_request_id=key, effect="unknown", observed_turn=2)
+                head = json.loads(files["executions/head.json"])
+                session.update(turn=2, saved_turn=2, saved_seq=head["seq"], saved_hash=head["hash"], latest_save="T0002.SAV")
+            rows = client.archive.record_check.ordered_rows(files,"sample",mode="generic")
+            def verify(data, p=proof):
+                client._verify_window_step(data,p,len(data),"generic",session)
+            verify(rows)
+            if len(requests)>1:
+                for wrong in [requests[::-1], requests[:-1], requests+[key], ["bad",*requests[1:]]]:
+                    with self.assertRaises(ValueError):
+                        verify(rows,dict(proof,requests=wrong))
+            before=view
+        for index,change in [(2,dict(source="page")), (4,dict(command="rates")), (5,dict(args=dict(dialog_id="42-88"))),
+                             (6,dict(effect="partial")), (8,dict(window_resolved=True)), (8,dict(dispatched=False)),
+                             (8,dict(turn_after=3)), (10,dict(city_window=dict(city=3,name="other",modal=True))),
+                             (12,dict(acknowledgement=True)), (-1,dict(evidence_request_id="req0")),
+                             (-2,dict(request_id="req4")), (-3,dict(effect="applied"))]:
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                altered=rows.copy()
+                altered[index]=dict(rows[index],**change)
+                verify(altered)
+        with self.assertRaises(ValueError):
+            verify(rows[:-1])
 
     def test_archive_digest_matches_player_digest_even_when_slot_spaces_overlap(self):
         board = dict(player_view=1, game_pid=42, background=True, desktop_paused=False,

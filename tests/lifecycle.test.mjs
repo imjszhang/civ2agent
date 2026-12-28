@@ -1627,6 +1627,7 @@ function pendingArrival(t,recordMode,fault='',multi=false) {
       for(let i=0;i<screens.length-1;i++){
         const first=i===0, done=i===screens.length-2;
         const before={...screens[i]},next={...screens[i+1]};
+        const unknown=first || multi==='overlap' && i===2;
         const name=before.dialog?'respond':'close-city', key=rid();
         if(first && fault==='regress')next.dialog_id='1-2';
         if(first && fault==='mixed')next.tax_window={max_rate:6};
@@ -1643,12 +1644,12 @@ function pendingArrival(t,recordMode,fault='',multi=false) {
           ...params,request_id:key,lease:'secret-lease-1'});
         if(fault==='lease')actual.lease_sha256=digest('other');
         await input.onTool(name,'started',actual);
-        r.seq+=done?3:2;
+        r.seq+=done ? (multi==='overlap' && fault!=='missing' ? 4 : 3) : 2;
         if(done)r.latest_save='T0002.SAV';
         await input.onTool(name,'completed',{...common,...next,request_id:key,turn_before:2,turn_advanced:false,
-          ok:!first,raw_ok:!first,raw_error:first?'modal_open':null,...(first&&{error:'modal_open',pending_action:name}),
-          ...(name==='close-city'&&{window_resolved:!first}),effect:first?'unknown':'applied',
-          requires_response:!done,recovery_required:!done,action_applied:first?null:true,
+          ok:!unknown,raw_ok:!unknown,raw_error:unknown?'modal_open':null,...(unknown&&{error:'modal_open',pending_action:name}),
+          ...(name==='close-city'&&{window_resolved:!unknown}),effect:unknown?'unknown':'applied',
+          requires_response:!done,recovery_required:!done,action_applied:unknown?null:true,
           record_seq:r.seq-(fault==='seq'?1:0),dispatched:fault!=='sent',
           checkpoint:done?{ok:true,verified:true,...identity(),latest_save:r.latest_save}:cp});
       }
@@ -1658,13 +1659,15 @@ function pendingArrival(t,recordMode,fault='',multi=false) {
 }
 for(const mode of ['managed','generic']){
   test(mode+' pins the pending arrival and accepts only the linked final checkpoint',async t=>{
-    for(const multi of [false,true]){
+    for(const multi of [false,true,'overlap']){
       const {config,seen}=pendingArrival(t,mode,'',multi);
       const done=await runTask(config);
       assert.equal(done.status,'paused',done.reason);
       assert.equal(done.turn,2);
       assert.equal(seen.length,multi?4:2);
-      assert.ok(seen.every((x,i)=>x.original===seen[0].request_id && x.prev===digest(String(3+2*i))));
+      assert.ok(seen.every((x,i)=>x.requests[0]===seen[0].request_id && x.prev===digest(String(3+2*i))));
+      assert.deepEqual(seen.at(-1).requests, multi==='overlap' ?
+        [seen[0].request_id,seen[2].request_id] : [seen[0].request_id]);
       const raw=readFileSync(join(config.dir,'A','events.jsonl'),'utf8');
       assert.doesNotMatch(raw,/private advisor|decline|secret-lease|dialog_id/);
       const rows=raw.trim().split('\n').map(JSON.parse);
@@ -1673,6 +1676,10 @@ for(const mode of ['managed','generic']){
     }
   });
 }
+test('one resolution cannot clear two pending closes',async t=>{
+  const {config}=pendingArrival(t,'managed','missing','overlap');
+  assert.equal((await runTask(config)).status,'recovery_required');
+});
 test('unknown window evidence cannot be guessed from a new id, unsent write or missing local archive',async t=>{
   for(const issue of ['seq','lease','regress','mixed','lock','options','changed','permissions','checkpoint','gate','sent','archive','pending']){
     const {config}=pendingArrival(t,'managed',issue);

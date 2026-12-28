@@ -271,3 +271,90 @@ def permit(rows, pending, session, proof, name, request, before, source, rid, ba
     if source == "page":
         args = {k: request[k] for k in ARGUMENTS if k in request}
         check(only_confirmation(before, args) and args["option"] == proof["option"], "choice needs strategy")
+
+def _checkpoint_target(view, pid):
+    """Identify the surface, including native slots hidden by the player projection."""
+    if view["dialog"] is not None:
+        return prompt(view, pid)
+    key, city, tax = view["dialog_id"], view["city_window"], view["tax_window"]
+    check(_number(pid, 1) and isinstance(key, str) and re.fullmatch(rf"{pid}-[1-9][0-9]{{0,15}}", key)
+          and not view.get("desktop_paused") and not view.get("unidentified_modal"), "missing window")
+    serial = int(key.split("-")[1])
+    check(_number(serial), "invalid generation")
+    if isinstance(city, dict) and city.get("modal") is True and _number(city["city"]) and _text(city["name"]) and tax is None:
+        return dict(id=key, serial=serial, action="close-city", city=city)
+    check(city is None and isinstance(tax, dict) and _number(tax["max_rate"]) and tax["max_rate"] <= 10,
+          "unidentified window")
+    return dict(id=key, serial=serial, action="rates", tax=tax)
+
+
+def checkpoint_chain(rows, requests, instance, pid, turn, *, final=False):
+    """Prove every link, not just the suffix after the most recent unknown.
+    Rows end at the current result, before any terminal resolutions."""
+    from civ2lib.record_check import unresolved
+    check(isinstance(requests, list) and requests and all(_text(key) for key in requests)
+          and [r["request_id"] for r in unresolved(rows)] == requests, "unrelated pending action")
+    first = next(r for r in rows if r["request_id"] == requests[0])
+    start = first["seq"] - 1
+    check(start > 0 and first["kind"] == "intent" and (len(rows)-start) % 2 == 0 and
+          any(r["kind"] == "arrival" and r["instance_id"] == instance and r["turn"] == turn
+              and r["source"] == "mcp" and r["from_turn"] == turn-1 for r in rows[:start]),
+          "missing pending arrival")
+    expected = None
+    unknown, names, slots, seen = [], set(), set(), set()
+    for i in range(start, len(rows), 2):
+        intent, result = rows[i:i+2]
+        key, action, snap = intent["request_id"], intent["command"], intent["snapshot"]
+        last = final and i+2 == len(rows)
+        check(intent["kind"] == "intent" and result["kind"] == "result" and key not in seen
+              and result["request_id"] == key and result["command"] == action
+              and all(r["instance_id"] == instance and r["source"] == "mcp" and r["turn"] == turn for r in (intent,result))
+              and snap["game_pid"] == pid and snap["turn"] == turn and snap["in_game"] is True and snap["ok"] is True
+              and intent["args"]["dialog_id"] == snap["dialog_id"]
+              and result["turn_before"] == result["turn_after"] == turn and result["turn_advanced"] is False
+              and result["dispatched"] is True and result["acknowledgement"] is False
+              and result["requires_response"] is (not last) and not result.get("expired_dialog_id")
+              and not result.get("observation_error"), "unverified window write")
+        seen.add(key)
+        before = _checkpoint_target(snap, pid)
+        check(before["action"] == action and (i == start or before == expected), "changed window target")
+        if action == "close-city":
+            names.add(before["city"]["name"])
+            slots.add(before["city"]["city"])
+        if result["effect"] == "unknown":
+            check(not last and action in ("close-city", "rates") and result["ok"] is result["raw_ok"] is False
+                  and result["error"] == result["raw_error"] == "modal_open" and result["action_applied"] is None
+                  and result["window_resolved"] is (action == "rates")
+                  and (len(requests) == 1 or action == "close-city"
+                       and result["city_window"] == dict(city=None, name=None, modal=True)),
+                  "invalid unknown window effect")
+            unknown.append(key)
+        else:
+            check(i > start and action in ("respond", "close-city") and result["ok"] is True
+                  and result["action_applied"] is True and not result.get("error") and
+                  (result["raw_ok"] is True and result["raw_error"] is None or
+                   result["raw_ok"] is False and result["raw_error"] == "modal_open")
+                  and (action != "close-city" or result["window_resolved"] is True)
+                  and (result["effect"] == "applied" or
+                       result["effect"] == "partial" and action == "respond" and result["dialog"] is not None),
+                  "unverified window answer")
+        if last:
+            check(all(result[k] is None for k in ("dialog", "dialog_id", "city_window", "tax_window"))
+                  and (action != "respond" or can_leave(before)), "uncleared window")
+            expected = None
+            continue
+        expected = _checkpoint_target(result, pid)
+        if action == expected["action"] == "respond":
+            check(response_follows(before, expected, result), "invalid dialog succession")
+        else:
+            check(before["serial"] < expected["serial"] and (action != "respond" or can_leave(before)) and
+                  (expected["action"] == "respond" and can_leave(expected) or
+                   expected["action"] == "close-city" and action == "respond"
+                   and expected["city"]["name"] not in names and expected["city"]["city"] not in slots),
+                  "unverified next window")
+    check(unknown == requests, "incomplete window requests")
+    return expected
+
+
+def matches_checkpoint(target, view, pid):
+    return view.get("game_pid") == pid and _checkpoint_target(view, pid) == target

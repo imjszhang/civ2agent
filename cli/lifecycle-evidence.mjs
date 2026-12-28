@@ -688,10 +688,10 @@ export function observeSegment({task, segment, stateDigest, event, archive, fail
       const next=followWindow(follow,answering?.sample,name,value,pid,arriving);
       if (next===undefined || !answering?.needsSave || !arriving || arriving!==turn+1 ||
           row.session_id!==id || row.instance_id!==instance || row.request_id!==answering.request_id ||
-          row.record_seq!==old+(next?2:3) || (next===null && (cp.id!==id || cp.instance_id!==instance)))
+          row.record_seq!==old+2+(next?0:follow.requests.length) || (next===null && (cp.id!==id || cp.instance_id!==instance)))
         return fail('unverified_window_follow');
       windowStep={request_id:row.request_id,instance_id:instance,game_pid:pid,turn:arriving,command:name,
-        original:follow?.request??row.request_id,target:answering.dialog_id,dialog_id:value.dialog_id,
+        requests:(next??follow).requests,target:answering.dialog_id,dialog_id:value.dialog_id,
         action_digest:answering.action_digest,final:next===null};
       follow=next;
       if (!follow) arriving=undefined;

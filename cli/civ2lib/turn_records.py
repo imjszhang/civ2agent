@@ -40,7 +40,22 @@ def reserve(path, session, *, closing=False):
 def locked(path, session, *, closing=False):
     with reserve(path, session, closing=closing) as current:
         require_settled(path)
-        yield Records(path, current)
+        log = Records(path, current)
+        before = log.files[record_check.EXECUTION_HEAD]
+        yield log
+        # One hint per completed transaction, not one per intent/result. The
+        # complete length vector also covers late appends to earlier turns.
+        # It is outside the game, contains no action data and is never a
+        # recovery input. A missing/stale hint costs the exporter extra stats.
+        head = log.files[record_check.EXECUTION_HEAD]
+        if before != head and current.get("record_mode") == "managed":
+            sizes = {k: len(v) for k, v in log.files.items() if k.endswith(".jsonl")}
+            hint = dict(v=1, id=path.name, head=json.loads(head), sizes=sizes)
+            try:
+                atomic.replace(path.parent / (".turn-" + path.name + ".index"), _encode(hint))
+            except OSError:
+                # A failed optimization cannot invalidate a committed action.
+                pass
 
 
 class Records:
@@ -59,13 +74,22 @@ class Records:
         # A process can die between the two atomic replaces. Finish only a
         # verified extension of this game's exact prefix, never resend an action.
         self.pending = path.parent / (".turn-" + path.name + ".pending")
+        self._verified = None
         if self.pending.exists():
             require_settled(path)
             self._install(json.loads(atomic.read(self.pending)))
-        self.rows = self._validate(self.files)
+        else:
+            self._verified = self._validate(self.files)
+
+    @property
+    def rows(self):
+        return self._verified.rows
 
     def _validate(self, files):
-        return record_check.ordered_rows(files, self.path.name, self.version, mode=self.session.get("record_mode"))
+        # Reopening a writer (including crash recovery) always starts from
+        # verified disk bytes. Never restore indices from an on-disk cache.
+        verify = self._verified.extend if self._verified is not None else record_check.ExecutionPrefix
+        return verify(files, self.path.name, self.version, mode=self.session.get("record_mode"))
 
     def _install(self, row):
         tag = f"T{row['turn']:04d}.jsonl"
@@ -76,7 +100,7 @@ class Records:
         if not body.endswith(line):
             body += line
         updated = {**self.files, key: body, head: _encode(dict(seq=row["seq"], hash=row["hash"]))}
-        rows = self._validate(updated)
+        verified = self._validate(updated)
         if head in self.files:
             old = json.loads(self.files[head])
             if old not in ({"seq": row["seq"]-1, "hash": row["prev"]},
@@ -90,12 +114,12 @@ class Records:
             if updated[name] != self.files.get(name):
                 _replace(self.path / name, updated[name], self.path.parent)
         atomic.retry(self.pending.unlink)
-        self.files, self.rows = updated, rows
+        self.files, self._verified = updated, verified
 
     def add(self, kind, source, turn, rid, **payload):
         row = dict(v=self.version, id=self.path.name, instance_id=self.session["instance_id"],
                    turn=turn, seq=len(self.rows)+1, at=now(), source=source, kind=kind,
-                   request_id=rid, prev=self.rows[-1]["hash"] if self.rows else "", **payload)
+                   request_id=rid, prev=self.rows.hash_at(len(self.rows)), **payload)
         row["hash"] = record_check.digest(row)
         self._install(row)
 
@@ -106,16 +130,19 @@ def position(path, session, turn):
 
 def check_position(rows, session, turn):
     """Verify that this save covers a real prefix of this game's executions."""
-    if any(row["turn"] > turn or (type(row.get("turn_after")) is int and row["turn_after"] > turn)
-           for row in rows):
+    indexed = type(rows) is record_check.ExecutionRows
+    if (rows.beyond(turn) if indexed else any(
+            row["turn"] > turn or (type(row.get("turn_after")) is int and row["turn_after"] > turn)
+            for row in rows)):
         raise SessionError("wrong_game", "执行记录已超过当前回合，拒绝回退")
+    hash_at = rows.hash_at if indexed else lambda n: rows[n-1]["hash"] if n else ""
     seq = session.get("saved_seq", 0)
     if (type(seq) is not int or not 0 <= seq <= len(rows)
-            or session.get("saved_hash", "") != (rows[seq-1]["hash"] if seq else "")):
+            or session.get("saved_hash", "") != hash_at(seq)):
         raise SessionError("game_fault", "上次保存时的执行记录无法核对")
-    changed = any(row["kind"] == "result" and row.get("dispatched") is True and row["turn"] == turn
-                  for row in rows[seq:])
-    head = dict(seq=len(rows), hash=rows[-1]["hash"] if rows else "")
+    changed = rows.changed(turn, seq) if indexed else any(
+        row["kind"] == "result" and row.get("dispatched") is True and row["turn"] == turn for row in rows[seq:])
+    head = dict(seq=len(rows), hash=hash_at(len(rows)))
     return head, changed, record_check.unresolved(rows)
 
 
@@ -168,11 +195,10 @@ def _evidence(log, source, turn, rid, result, transact=None):
     fields["command"] = result["command"]
     if result.get("acknowledgement"):
         # Never skip an intervening uncertain attempt to confirm an older advance.
-        attempts = {r["request_id"]: r for r in log.rows if r["kind"] == "result"}
         for row in reversed(log.rows):
             if row["kind"] != "intent" or row["command"] != "end-turn" or row["request_id"] == rid:
                 continue
-            prior = attempts.get(row["request_id"], {})
+            prior = log.rows.result(row["request_id"])
             if prior.get("acknowledgement") or prior.get("dispatched") is False:
                 continue
             if (prior.get("dispatched") is True and row["turn"] + 1 == turn
@@ -205,10 +231,8 @@ def _evidence(log, source, turn, rid, result, transact=None):
         if len(outstanding) > 1:
             modal.checkpoint_chain(log.rows, [r["request_id"] for r in outstanding],
                                    log.session["instance_id"], log.session["game_pid"], turn, final=True)
-        done = {r["request_id"] for r in log.rows if r["kind"] == "resolution" or "confirmed_by" in r}
-        for r in log.rows:
-            if (r["kind"] == "result" and r.get("effect") == "unknown" and r["request_id"] not in done
-                    and r["instance_id"] == log.session["instance_id"] and r["request_id"] != rid
+        for r in log.rows.unproven_results():
+            if (r["instance_id"] == log.session["instance_id"] and r["request_id"] != rid
                     and (r.get("requires_response") or result.get("turn_advanced"))):
                 log.add("resolution", source, r["turn"], r["request_id"], evidence_request_id=rid,
                         observed_turn=after, effect="unknown")
@@ -357,9 +381,7 @@ def act(name, req, dispatch, transact, *, refused=None):
                 return receipts.blocked(name, fail("wrong_game", "首盘已重载，请刷新实体后重新决策", checkpoint=cp), before)
             fields = _intent(log, name, req, before, source)
             if name == "end-turn" and req.get("op") in ("end_turn", "end-turn"):
-                if any(r["kind"] == "result" and r["command"] == "end-turn" and r["turn"] == turn
-                       and r["instance_id"] == session["instance_id"] and r.get("dispatched") is not False
-                       for r in log.rows):
+                if log.rows.end_requested(session["instance_id"], turn):
                     return receipts.blocked(name, fail("record_error", "本回合已发出结束请求，禁止重发"))
                 req["turn_key"] = fields["turn_key"] = record_check.turn_key(session["instance_id"], rid)
             log.add("intent", source, turn, rid, **fields)

@@ -7,9 +7,9 @@ import { runCli } from "./cli.js";
 import { FILE_TYPES, header, loginPage, loginToken, readBytes, readRaw, sendHtml, sendJson, withoutToken } from "./http.js";
 import { inspectGame } from "./recovery.js";
 import { Gate, runMutation, validRequestId } from "./gate.js";
-import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
+import { LEASE_COOKIE, PAGE_COOKIE, PAGE_COOKIE_MAX_AGE, bearerOk, cookieValue, mcpTools, pageAllowed, setCookie } from "./mcp.js";
 import { contentTypeIs, refusedOrigin } from "./origin.js";
-import { packGame, PACK_LIMIT, unpackGame } from "./pack.js";
+import { packDelta, packGame, PACK_LIMIT, unpackGame } from "./pack.js";
 import { actTimeoutMs, callArgs, type CtlTool } from "./play.js";
 import { pageRecord } from "./atlas.js";
 import { readActive } from "./follow.js";
@@ -18,6 +18,8 @@ import type { DashboardOptions } from "./server.js";
 import type { Snapshot } from "./types.js";
 
 const PAGE_TOOLS = new Set(["close-city", "respond", "end-turn", "move", "produce", "rates", "checkpoint"]);
+const DELTA = /^\/pack\/([^/]+)\/delta$/u;
+const FULL = /^\/pack\/([^/]+)$/u;
 
 export type RouteDeps = {
   slotId?: string;
@@ -44,6 +46,8 @@ export function createRouter(deps: RouteDeps) {
   const leaseCookie = LEASE_COOKIE + suffix;
   const allowed = (req: IncomingMessage) =>
     pageAllowed(header(req, "authorization"), header(req, "cookie"), options.token, pageCookie);
+  const deltaAdmin = (req: IncomingMessage) =>
+    !!options.token && bearerOk(header(req, "authorization"), options.token);
 
   function deny(req: IncomingMessage, res: ServerResponse, page: boolean): boolean {
     if (allowed(req)) return false;
@@ -271,17 +275,24 @@ export function createRouter(deps: RouteDeps) {
       },
     },
     {
-      test: (url, req) => req.method === "GET" && /^\/pack\/([^/]+)$/u.test(url.pathname),
+      test: (url, req) => (req.method === "GET" && FULL.test(url.pathname)) ||
+        (req.method === "POST" && DELTA.test(url.pathname)),
       run: async (req, res, url) => {
         if (deny(req, res, false)) return;
-        const packed = /^\/pack\/([^/]+)$/u.exec(url.pathname);
-        const found = openGame(options.gamesDir, decodeURIComponent(packed?.[1] ?? ""));
-        if (found.ok !== true) { sendJson(res, 400, found); return; }
+        const delta = req.method === "POST";
+        if (delta && !deltaAdmin(req)) return sendJson(res, 403, { ok: false, error: "forbidden" });
+        if (delta && !contentTypeIs(req, "application/json"))
+          return sendJson(res, 415, { ok: false, error: "usage", reason: "请求要用 Content-Type: application/json" });
         try {
+          const packed = (delta ? DELTA : FULL).exec(url.pathname);
+          const found = openGame(options.gamesDir, decodeURIComponent(packed?.[1] ?? ""));
+          if (found.ok !== true) { sendJson(res, 400, found); return; }
           const modes = url.searchParams.getAll("mode");
-          if (modes.length && (modes.length !== 1 || modes[0] !== "review"))
+          if (delta ? url.search : modes.length && (modes.length !== 1 || modes[0] !== "review"))
             throw Error("不支持的导出模式");
-          const archive = await packGame(found.dir, modes[0] === "review");
+          const archive = delta
+            ? await packDelta(found.dir, JSON.parse((await readBytes(req, 4 * 1024 * 1024)).toString("utf8")))
+            : await packGame(found.dir, modes[0] === "review");
           const id = path.basename(found.dir);
           const etag = '"'+archive.sha256+'"';
           if (req.headers["if-match"] && req.headers["if-match"] !== etag) {
@@ -290,9 +301,11 @@ export function createRouter(deps: RouteDeps) {
           }
           res.writeHead(200, {
             etag,
+            "X-Civ2-Pack-Ms": archive.metrics.server_total_ms.toFixed(3),
+            ...(archive.delta && deltaAdmin(req) ? { "X-Civ2-Delta": "1" } : {}),
             "content-length": archive.zip.length,
             "content-type": "application/zip",
-            "content-disposition": `attachment; filename="${id}.zip"`,
+            "content-disposition": `attachment; filename="${id}${delta ? ".delta" : ""}.zip"`,
             "cache-control": "no-store",
           });
           res.end(archive.zip);
@@ -331,9 +344,10 @@ export function createRouter(deps: RouteDeps) {
     }
     const url = new URL(req.url ?? "/", `http://${options.host}`);
     // Supervised slots have no writable web UI or browser admin cookies.
-    // The spectator forwards only authenticated reads. Player operations
-    // must go through lifecycle_control and the existing MCP scope.
+    // POST delta is a read with a manifest body, scoped to the host bearer.
+    // Player operations must use lifecycle_control and the existing MCP scope.
     if (options.pool && url.pathname !== "/mcp" &&
+        !(req.method === "POST" && DELTA.test(url.pathname) && deltaAdmin(req)) &&
         !(req.method === "GET" && (["/games", "/record", "/events"].includes(url.pathname) ||
           url.pathname.startsWith("/pack/")) && header(req, "authorization"))) {
       sendJson(res, 403, { ok: false, error: "forbidden" });

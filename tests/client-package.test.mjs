@@ -53,7 +53,7 @@ test('offline tarball installs with just the trusted client, both handbooks and 
     assert.deepEqual(pack.files.map(f=>f.path).filter(f=>!/^README[.]/.test(f)).sort(), [
       'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs','cli/window-follow.mjs',
       'cli/switch-receipts.mjs',
-      'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py',
+      'cli/civ2archive.py','cli/civ2lifecycle.py','cli/civ2lib/__init__.py','cli/civ2lib/archive_store.py',
       'cli/reports.mjs','cli/turn-controls.mjs','cli/civ2lib/turn_commands.json','cli/civ2lib/reports.py','cli/civ2lib/board.py','cli/civ2lib/record_check.py','cli/civ2lib/operations.py','cli/civ2lib/action_paths.json','cli/civ2lib/modal.py','cli/civ2lib/terminal.py',
       'skills/civ2agent/SKILL.md','skills/civ2agent/references/play.md',
     ].sort());

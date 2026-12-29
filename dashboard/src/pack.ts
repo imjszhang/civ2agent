@@ -6,10 +6,13 @@ import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises
 import path from "node:path";
 import type { CliResult } from "./cli.js";
 import { resolveGameDir } from "./session.js";
+import { canDelta, indexEntries, matches, readBase, type Base, type Generation } from "./pack-delta.js";
+import { incrementalRead, packMetrics, type PackMetrics } from "./pack-read.js";
+import * as zlib from "node:zlib";
 
 export const PACK_LIMIT = 128 * 1024 * 1024;
 
-type Entry = { name: string; data: Buffer };
+export type Entry = { name: string; data: Buffer };
 
 function unbind(session: Record<string, unknown>) {
   delete session.game_pid;
@@ -22,6 +25,8 @@ function usage(reason: string): CliResult {
 }
 
 function crc32(data: Buffer): number {
+  // Available on newer Node releases; retain Node 20 wire compatibility.
+  if (typeof zlib.crc32 === "function") return zlib.crc32(data);
   let crc = 0xffffffff;
   for (let i = 0; i < data.length; i += 1) {
     crc ^= data[i] ?? 0;
@@ -147,9 +152,10 @@ function publicFile({ name, data }: Entry) {
   return data;
 }
 
-async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
+async function filesOf(dir: string, review: boolean, metrics: PackMetrics,
+    previous?: Entry[], cached?: Generation): Promise<Entry[]> {
   const out: Entry[] = [];
-  let total = 0;
+  const names: string[] = [];
   async function walk(rel: string): Promise<void> {
     const abs = path.join(dir, rel);
     const entries = await readdir(abs, { withFileTypes: true });
@@ -163,14 +169,30 @@ async function filesOf(dir: string, review: boolean): Promise<Entry[]> {
       }
       if (!entry.isFile()) continue;
       if (review && !/^(session\.json|turns\.jsonl|snapshots\/T\d+\.json(\.gz)?)$/u.test(name)) continue;
-      let data: Buffer = await readFile(path.join(dir, name));
-      if (review) data = publicFile({ name, data });
-      total += data.length;
-      if (total > PACK_LIMIT || out.length > 8000) throw new Error("这一局太大，打不成包");
-      out.push({ name, data });
+      if (names.length > 8000) throw new Error("这一局太大，打不成包");
+      names.push(name);
     }
   }
   await walk("");
+  if (previous && (names.length !== previous.length || names.some((name, i) => name !== previous[i].name)))
+    throw new Error("对局正在更新，请重试");
+  const staged = cached ? await incrementalRead(dir,names,cached,metrics,PACK_LIMIT) : undefined;
+  // Bound concurrent disk reads, preserve ZIP order, and release the second
+  // pass one batch at a time. Never use timestamps as evidence of equality.
+  let total = 0;
+  for (let start = 0; start < names.length; start += 8) {
+    const batch = await Promise.all(names.slice(start, start + 8).map(async name => {
+      const data = staged ? await staged(name) : await readFile(path.join(dir, name));
+      if (!staged) metrics.server_read_bytes += data.length;
+      return { name, data: review ? publicFile({ name, data }) : data };
+    }));
+    for (const [offset, file] of batch.entries()) {
+      total += file.data.length;
+      if (total > PACK_LIMIT) throw new Error("这一局太大，打不成包");
+      if (!previous) out.push(file);
+      else if (!file.data.equals(previous[start + offset].data)) throw new Error("历史文件被更改或对局正在更新");
+    }
+  }
   return out;
 }
 
@@ -186,7 +208,8 @@ function supported(session: Record<string,unknown>, files: Entry[]) {
   return false;
 }
 
-export async function packGame(dir: string, review = false): Promise<{ zip: Buffer; files: number; bytes: number; sha256: string }> {
+async function exportFiles(dir: string, review: boolean, metrics: PackMetrics, cached?: Generation) {
+  const scanStart = performance.now();
   // A checkpoint publishes several files before switching session.json.
   // Even a stable double read can see a crashed writer's partial result.
   async function checkPending() {
@@ -201,19 +224,22 @@ export async function packGame(dir: string, review = false): Promise<{ zip: Buff
     }
   }
   await checkPending();
-  const files = await filesOf(dir, review);
+  const files = await filesOf(dir, review, metrics, undefined, cached);
   // reviewSession removes internal format and binding fields intentionally.
-  const session = JSON.parse((await readFile(path.join(dir,"session.json"))).toString());
+  const source = review ? await readFile(path.join(dir,"session.json")) : files.find(file => file.name === "session.json")?.data;
+  if (!source) throw new Error("缺少对局记录");
+  const session = JSON.parse(source.toString());
   if (!(isStoredGame(dir, session) || isReview(session)) ||
       !supported(review ? reviewSession(session) : session, files)) throw new Error("对局记录格式未知或混入了其他记录");
   if (session.review_only && !review) throw new Error("仅复盘包不能导出游戏原件");
-  // Recheck names and contents before publishing a live directory.
-  const check = await filesOf(dir, review);
+  const verifyStart = performance.now();
+  metrics.server_scan_ms = verifyStart - scanStart;
+  metrics.server_first_read_bytes = metrics.server_read_bytes;
+  // This pass is never staged: reopen every live file and compare the full
+  // original with the candidate, including all cached bytes and log prefixes.
+  await filesOf(dir, review, metrics, files);
   await checkPending();
-  if (check.length !== files.length || check.some((f, i) =>
-    f.name !== files[i]?.name || !f.data.equals(files[i]!.data))) {
-    throw new Error("对局正在更新，请重试");
-  }
+  metrics.server_verify_ms = performance.now() - verifyStart;
   if (!review && ("slot_id" in session || "game_created" in session)) {
     // A managed archive proves *which* process produced the recorded
     // turns. The PID alone grants no authority. Imports discard it too.
@@ -222,9 +248,51 @@ export async function packGame(dir: string, review = false): Promise<{ zip: Buff
     delete session.game_created;
     files.find(file => file.name === "session.json")!.data = Buffer.from(JSON.stringify(session));
   }
-  const bytes = files.reduce((sum, file) => sum + file.data.length, 0);
-  const zip = zipFiles(files);
-  return { zip, files: files.length, bytes, sha256: createHash("sha256").update(zip).digest("hex") };
+  return { files, session, delta: !review && canDelta(path.basename(dir), session, files) };
+}
+
+// At most one completed active generation per process. A concurrent export
+// captures its own immutable reference. A miss takes the full two-pass path.
+let active: Generation | undefined;
+
+async function pack(dir: string, review: boolean, request?: unknown) {
+  const started = performance.now();
+  const metrics = packMetrics();
+  const base: Base | undefined = request === undefined ? undefined :
+    readBase(path.basename(dir), request, PACK_LIMIT);
+  const cached = base && active && matches(active, dir, base) ? active : undefined;
+  metrics.server_cached = Number(!!cached);
+  metrics.server_delta_ms = performance.now() - started;
+  const {files, session, delta} = await exportFiles(dir,review,metrics,cached);
+  if (base && !delta) throw new Error("仅支持托管游戏原件的增量导出");
+  const indexStart = performance.now();
+  const indexed = delta && (base || session.status === "active")
+    ? indexEntries(dir,files,session,metrics,base,cached) : undefined;
+  const payload = indexed?.payload ?? files;
+  const bytes = payload.reduce((sum, file) => sum + file.data.length, 0);
+  if (bytes > PACK_LIMIT || payload.length > 8001) throw new Error("这一局太大，打不成包");
+  const zipStart = performance.now();
+  metrics.server_delta_ms += zipStart - indexStart;
+  const zip = zipFiles(payload);
+  const shaStart = performance.now();
+  metrics.server_zip_ms = shaStart - zipStart;
+  const sha256 = createHash("sha256").update(zip).digest("hex");
+  metrics.server_sha_ms = performance.now() - shaStart;
+  if (!review && (indexed || active?.dir === dir)) {
+    active = session.status === "active" ? indexed?.next : undefined;
+  }
+  metrics.server_total_ms = performance.now() - started;
+  return { zip, files:payload.length, bytes, sha256, delta, metrics };
+}
+
+export async function packGame(dir: string, review = false) {
+  return pack(dir, review);
+}
+
+/** The same stable, unbound bytes a full export would have published. */
+export async function packDelta(dir: string, request: unknown) {
+  if (request === undefined) throw Error("增量请求不符");
+  return pack(dir, false, request);
 }
 
 function rooted(files: Entry[]): Entry[] {

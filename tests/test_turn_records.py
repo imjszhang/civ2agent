@@ -809,6 +809,61 @@ class TurnRecords(unittest.TestCase):
         self.assertEqual([r["kind"] for r in self.rows()], ["intent"])
         send.assert_called_once()
 
+    def test_writer_verifies_each_append_once_and_rechecks_disk_after_unlock(self):
+        with patch.object(record_check, "_execution", wraps=record_check._execution) as checks:
+            with turn_records.locked(self.path, self.session) as log:
+                for i in range(3):
+                    log.add("intent", "mcp", 1, str(i), command="move", args={"unit": 3})
+                    log.add("result", "mcp", 1, str(i), command="move", dispatched=True, effect="applied")
+                self.assertEqual(checks.call_count, 6)
+                log.rows[0]["args"].clear()
+            with turn_records.locked(self.path, self.session) as reopened:
+                self.assertEqual(checks.call_count, 12)
+                self.assertEqual(reopened.rows[0]["args"], {"unit": 3})
+                reopened.add("intent", "mcp", 1, "last", command="move", args={})
+                self.assertEqual(checks.call_count, 13)
+        self.assertEqual(reopened.rows, self.rows())
+
+    def test_export_index_covers_all_turns_once_per_transaction_and_is_never_authority(self):
+        self.session["record_mode"] = "managed"
+        fixture.session.save(self.path, self.session)
+        index = self.path.parent / (".turn-" + self.path.name + ".index")
+        def pair(log, turn, rid):
+            log.add("intent", "mcp", turn, rid, command="move", args={}, action_digest="f"*64)
+            log.add("result", "mcp", turn, rid, command="move", dispatched=True, effect="applied")
+        with patch.object(turn_records.atomic, "replace", wraps=turn_records.atomic.replace) as publish:
+            with turn_records.locked(self.path, self.session) as log:
+                pair(log, 1, "first")
+                pair(log, 2, "second")
+                self.assertFalse(index.exists())
+            self.assertEqual(publish.call_count, 1)
+        old = index.read_bytes()
+        files = self.path / "executions"
+        self.assertEqual(json.loads(old), dict(v=1, id=self.path.name,
+            head=json.loads((files/"head.json").read_bytes()),
+            sizes={"executions/"+f.name:f.stat().st_size for f in files.glob("*.jsonl")}))
+        with patch.object(turn_records.atomic, "replace", side_effect=OSError("index unavailable")):
+            with turn_records.locked(self.path, self.session) as log:
+                pair(log, 2, "third")
+        self.assertEqual(index.read_bytes(), old)
+        with turn_records.locked(self.path, self.session) as log:
+            self.assertEqual(len(log.rows), 6)
+        self.assertFalse((self.path.parent / (".turn-" + self.path.name + ".pending")).exists())
+
+    def test_writer_does_not_publish_prefix_before_successful_install(self):
+        with turn_records.locked(self.path, self.session) as log:
+            log.add("intent", "mcp", 1, "a", command="move", args={})
+            before = log.rows[:]
+            with patch.object(turn_records, "_replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    log.add("result", "mcp", 1, "a", command="move", dispatched=True, effect="applied")
+            self.assertEqual(log.rows, before)
+            self.assertEqual(record_check.unresolved(log.rows), before)
+            self.assertEqual(self.rows(), before)
+            log.add("result", "mcp", 1, "a", command="move", dispatched=True, effect="applied")
+            self.assertFalse(record_check.unresolved(log.rows))
+            self.assertEqual(log.rows, self.rows())
+
     def test_recover_interrupted_head_without_replaying_operation(self):
         replace = turn_records._replace
         def interrupt(path, data, stage):

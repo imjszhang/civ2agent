@@ -1943,3 +1943,44 @@ test('an interface proof rejection preserves a raw tail only after revocation, n
     assert.equal(calls.filter(x=>x==='grant').length,1);
   }
 });
+
+test('a failed close sync never replaces an earlier RPC diagnosis or repeats cleanup',async t=>{
+  const {config,calls}=simulated(t);
+  const sync=config.sync,interrupt=interruptedSession({city:true}),phases=[];
+  config.recordMode='managed';
+  config.interrupt=async args=>{
+    const {input}=args,original=input.onInterruption;
+    input.onInterruption=()=>{
+      const failure=input.segment.failure='unverified_agent_tools';
+      Object.assign(input.segment.interruption,{failure,detail:'rpc_disconnected'});
+      original(failure);
+    };
+    return interrupt(args);
+  };
+  config.sync=async (args,trace)=>{
+    phases.push(args.phase);
+    if(args.phase!=='close_game')return sync(args);
+    trace({budgetMs:125000,elapsedMs:126093,stage:'readback',reason:'ArchiveTimeout',
+      steps:[{stage:'fetch',elapsedMs:12000},{stage:'readback',elapsedMs:114093}]});
+    throw Error('secret-lease');
+  };
+  const task=await runTask(config);
+  assert.equal(task.status,'recovery_required');
+  assert.equal(task.reason,'sync_failed');
+  assert.equal(task.segments[0].failure,'unverified_agent_tools');
+  assert.equal(phases.filter(p=>p==='close_game').length,1);
+  assert.ok(!phases.includes('final'));
+  for(const name of ['register','grant','stop'])assert.equal(calls.filter(p=>p===name).length,1);
+  assert.ok(calls.filter(p=>p==='revoke').length<=1);
+  const log=readFileSync(join(config.dir,'A','sync-timing-1.jsonl'),'utf8');
+  assert.doesNotMatch(log,/secret|Capital|window|task_id|request_id|action/);
+  const rows=log.trim().split('\n').map(s=>JSON.parse(s)),last=rows.at(-1);
+  assert.equal(rows.filter(r=>r.phase==='register' && r.ok).length,1);
+  assert.equal(last.phase,'close_game');
+  assert.equal(last.ok,false);
+  assert.equal(last.reason,'ArchiveTimeout');
+  assert.equal(last.stage,'readback');
+  assert.equal(last.pipeMs,126093);
+  assert.equal(last.firstFailure.reason,'unverified_agent_tools');
+  assert.equal(last.firstFailure.detail,'rpc_disconnected');
+});

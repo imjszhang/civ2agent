@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
@@ -439,14 +440,14 @@ def checked_end(files, session):
     return fact
 
 
-def sync(url, token, payload, root, host):
+def sync(url, token, payload, root, host, *, cache=None):
     gid, title = payload["id"], payload["title"]
     turn, seq = payload.get("turn", 1), payload.get("sequence", 0)
     require(title and type(turn) is int and type(seq) is int and seq >= 0, "invalid checkpoint")
     mode = _mode(payload)
     require(not {"marker", "planTurn", "decisions"}.intersection(payload), "unexpected sync fields")
 
-    def validate(s, files):
+    def validate(s, files, rows):
         _format(s, mode)
         head = json.loads(files[archive.record_check.EXECUTION_HEAD])
         require(head["seq"] >= seq, "behind executions")
@@ -454,13 +455,13 @@ def sync(url, token, payload, root, host):
             require(payload.get("phase") == "record" and s["turn"] == turn and
                     not {"exit", "refusal", "protection", "window_step", "turn_step"}.intersection(payload),
                     "invalid pending save phase")
-            _check_interface(_verify_pending_save, archive.record_check.ordered_rows(files, gid, mode=mode),
+            _check_interface(_verify_pending_save, rows,
                              payload["pending_save"], seq, mode, s, files, payload.get("modal_step"))
         if "turn_step" in payload:
             require(payload.get("phase") == "record" and head["seq"] == seq and s["turn"] == turn
                     and not {"exit", "refusal", "protection", "modal_step", "window_step"}.intersection(payload),
                     "invalid turn phase")
-            _check_interface(_verify_turn, archive.record_check.ordered_rows(files, gid, mode=mode),
+            _check_interface(_verify_turn, rows,
                              payload["turn_step"], seq, mode, s)
         if payload.get("phase") == "evidence":
             # A failed UI proof can still have a valid immutable public prefix.
@@ -480,11 +481,10 @@ def sync(url, token, payload, root, host):
         if "protection" in payload:
             require(payload["phase"] in ("protect", "close_game", "final") and s["turn"] == turn,
                     "invalid protection phase")
-            _verify_protection(archive.record_check.ordered_rows(files, gid, mode=mode), payload["protection"], s, files)
+            _verify_protection(rows, payload["protection"], s, files)
         if "refusal" in payload:
             require(payload.get("phase") == "record" and s["status"] == "active" and s["turn"] == turn
                     and s["instance_id"] == payload["refusal"]["instance_id"], "invalid refusal phase")
-            rows = archive.record_check.ordered_rows(files, gid, mode=mode)
             _check_interface(_verify_refusal, rows, payload["refusal"], seq, mode,
                              payload.get("modal_step", {}).get("request"))
             if payload["refusal"].get("command") == "labor":
@@ -492,16 +492,15 @@ def sync(url, token, payload, root, host):
         if "modal_step" in payload:
             require("window_step" not in payload and payload.get("phase") in ("record", "checkpoint")
                     and s["turn"] == turn, "invalid modal phase")
-            _check_interface(_verify_modal, archive.record_check.ordered_rows(files, gid, mode=mode),
+            _check_interface(_verify_modal, rows,
                              payload["modal_step"], seq, mode, s, "pending_save" in payload)
         if "window_step" in payload:
             step = payload["window_step"]
             require("refusal" not in payload and payload.get("phase") == ("checkpoint" if step["final"] else "record")
                     and s["turn"] == turn, "invalid window phase")
-            _check_interface(_verify_window_step, archive.record_check.ordered_rows(files, gid, mode=mode), step, seq, mode, s)
+            _check_interface(_verify_window_step, rows, step, seq, mode, s)
         # A result with an unknown effect cannot authorize handoff.
         if payload.get("phase") not in ("start_game", "record", "checkpoint"):
-            rows = archive.record_check.ordered_rows(files, gid, mode=mode)
             require(not archive.record_check.unresolved(rows), "outcome pending")
             require(all(r["turn"] <= s["turn"] for r in rows), "future execution")
             if s["status"] == "ended":
@@ -509,13 +508,21 @@ def sync(url, token, payload, root, host):
         if payload.get("phase") == "handoff":
             require(s["turn"] == turn and s["status"] == "active", "handoff not recorded")
 
-    def once():
-        meta = archive.sync(root, gid, url, token, host=host, title=title,
-                            minimum=max(1, turn), validate=validate)
-        pointer = root / "games" / gid
-        location = pointer.resolve(strict=True)
-        local, files = archive.read_version(root, gid)
+    hot = cache is not None and mode == "managed" and payload.get("phase") in ("record", "checkpoint")
+
+    # Only archive.sync may retry the same transport read. Repeating
+    # publication or final readback could conceal an invalid version.
+    meta = archive.sync(root, gid, url, token, host=host, title=title,
+                        minimum=max(1, turn), validate_rows=validate, cache=cache, incremental=hot)
+    pointer = root / "games" / gid
+    location = pointer.resolve(strict=True)
+    # Compare the published files byte-for-byte with the just-verified set.
+    # Every checkpoint is independently re-read, even after a delta.
+    known = cache._last if hot and payload["phase"] == "record" else None
+    with archive.measure("readback"):
+        local, files = archive.read_version(root, gid, _verified=known)
         require(local == meta and pointer.resolve(strict=True) == location, "archive moved during sync")
+    with archive.measure("receipt"):
         session = json.loads(files["session.json"])
         _format(session, mode)
         receipt = dict(id=gid, turn=meta["turn"], status=meta["status"], files=len(files),
@@ -552,7 +559,6 @@ def sync(url, token, payload, root, host):
         if session["status"] == "paused" or "exit" in payload:
             receipt["save_sha256"] = hashlib.sha256(files["saves/" + session["latest_save"]]).hexdigest()
         return receipt
-    return archive.retry(once)
 
 
 def _check_shutdown(rows, session, shutdown):
@@ -663,26 +669,78 @@ def _credential(path):
     return token
 
 
+def _sync_request(args, request, cache):
+    """Private pipe envelope. The legacy command still takes a bare payload."""
+    payload = request["payload"] if args.timed_sync else request
+    if cache is not None:
+        require(payload["record_mode"] == "managed", "unexpected stream mode")
+
+    def read():
+        return sync(args.url, _credential(args.credential), payload, args.root, args.host_id, cache=cache)
+
+    if not args.timed_sync:
+        return read()
+
+    # Node and Python do not promise a common monotonic epoch. Charge startup
+    # and pipe latency once, then use only the monotonic deadline. The parent
+    # independently enforces the original budget even if wall time moves.
+    sent, budget = request["sentAt"], request["budgetMs"]
+    require(type(sent) is int and type(budget) is int and 0 < budget <= 125000, "invalid sync budget")
+    remaining = budget - max(0, time.time_ns() // 1_000_000 - sent)
+    remaining -= min(500, budget / 20)  # drain a final receipt or timeout before the hard kill
+
+    def report(stage, elapsed_ms):
+        # An array is a timing frame, never a receipt. No messages or request
+        # fields are forwarded. Flush starts too, in case the read hangs.
+        print(json.dumps([stage, round(elapsed_ms, 3)]), flush=True)
+
+    try:
+        if remaining <= 0:
+            raise archive.ArchiveTimeout("startup")
+        with archive.sync_scope(remaining / 1000, report):
+            return read()
+    except Exception as exc:
+        stage = exc.stage if isinstance(exc, archive.ArchiveTimeout) else None
+        print(json.dumps(["failed", type(exc).__name__, stage]), flush=True)
+        raise
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("op", choices=("control", "sync", "preflight", "verify-local"))
+    parser.add_argument("op", choices=("control", "sync", "sync-stream", "preflight", "verify-local"))
     parser.add_argument("--url", required=True)
     parser.add_argument("--credential", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--host-id")
+    parser.add_argument("--timed-sync", action="store_true")
     args = parser.parse_args()
+    require(not args.timed_sync or args.op in ("sync", "sync-stream"), "invalid operation")
     parts = urlsplit(args.url)
     require(parts.scheme in ("http", "https") and parts.hostname and parts.username is None
             and not parts.query and not parts.fragment, "invalid endpoint")
+    if args.op == "sync-stream":
+        # Parent-owned pipe only. No listener, credential cache, or write RPCs.
+        cache = archive.SyncCache()
+        run = None
+        for line in sys.stdin.buffer:
+            require(line.endswith(b"\n"), "incomplete request")
+            request = json.loads(line)
+            payload = request["payload"] if args.timed_sync else request
+            if run != payload.get("runId"):
+                run = payload.get("runId")
+                cache = archive.SyncCache()
+            result = _sync_request(args, request, cache)
+            print(json.dumps(result, ensure_ascii=True), flush=True)
+        return
     payload = json.load(sys.stdin)
     if args.op == "verify-local":
         result = verify_local(args.root, payload, args.host_id)
+    elif args.op == "sync":
+        result = _sync_request(args, payload, None)
     else:
         token = _credential(args.credential)
-        if args.op == "sync":
-            result = sync(args.url, token, payload, args.root, args.host_id)
-        elif args.op == "preflight":
+        if args.op == "preflight":
             result = preflight(args.url, token, payload)
         else:
             result = control(args.url, token, payload)

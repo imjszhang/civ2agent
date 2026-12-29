@@ -10,6 +10,71 @@ import { createSwitches } from './switch-receipts.mjs';
 
 const realClock = {now:Date.now,setTimeout,clearTimeout};
 const read = path => JSON.parse(readFileSync(path,'utf8'));
+
+// Timing is deliberately outside the signed event/receipt streams. Each
+// segment creates a new private file, never appending to an ancestor's copy.
+// No ids, arguments, URLs, credentials or exception text are accepted.
+const phases = new Set(['register','start_game','record','checkpoint','close_game',
+  'final','handoff','preflight','evidence','interruption','failure']);
+const stages = new Set(['startup','lock','read_base','fetch','unpack','apply','validate','write',
+  'publish','readback','server_pack','retry_wait','receipt']);
+const causes = new Set(['ArchiveTimeout','InterfaceProofError','ValueError','BadZipFile','EOFError',
+  'TimeoutError','ConnectionError','ConnectionResetError','URLError','HTTPError','IncompleteRead',
+  'OSError','FileNotFoundError','PermissionError','KeyError','JSONDecodeError','UnicodeDecodeError',
+  'NodeTimeout','invalid_reply','transport','invalid_receipt','registration_unknown','registration_denied',
+  'registration_authority_lost','registration_unconfirmed','registration_failed','hard_timeout',
+  'sync_failed','unverified_interface','local_archive_failure','local_journal_failure','runtime_failed',
+  'agent_timeout','agent_failed','unverified_agent_tools','rpc_disconnected','completion_unconfirmed',
+  'bridge_timeout','bridge_closed','agent_cancelled','agent_stream_error','model_stop','invalid_decision']);
+export const knownStage = key=>stages.has(key);
+export const knownCause = key=>causes.has(key);
+const number = value=>Number.isSafeInteger(value) && value>=0 ? value : undefined;
+const elapsed = value=>Number.isFinite(value) && value>=0 ? Math.round(value*1000)/1000 : undefined;
+
+export function syncTiming(folder,segment,now=()=>performance.now()) {
+  const origin=now();
+  let fd,n=0,firstFailure;
+  try { fd=openSync(join(folder,'sync-timing-'+segment.segment+'.jsonl'),'wx',0o600); } catch {}
+  function emit(row) {
+    if (fd===undefined) return;
+    try {
+      if (!row.ok) firstFailure??={n:row.n,phase:row.phase,reason:row.reason,detail:row.detail,stage:row.stage};
+      writeFileSync(fd,JSON.stringify({...row,firstFailure})+'\n');
+    } catch { /* Diagnostics are not authorization or evidence. */ }
+  }
+  function begin(phase,turn,sequence) {
+    const start=now(),toolsBefore=number(segment.agent?.tools);
+    let trace;
+    return {
+      capture(value) { trace=value; },
+      finish(reason,detail) {
+        if (fd===undefined) return;
+        try {
+          const steps=Array.isArray(trace?.steps)?trace.steps.slice(0,256)
+            .filter(t=>knownStage(t?.stage) && elapsed(t.elapsedMs)!==undefined)
+            .map(t=>({stage:t.stage,elapsedMs:elapsed(t.elapsedMs)})):undefined;
+          emit({n:++n,phase:phases.has(phase)?phase:'other',turn:number(turn),sequence:number(sequence),
+            toolsBefore,startMs:elapsed(start-origin),elapsedMs:elapsed(now()-start),ok:!reason,
+            reason:reason?(knownCause(reason)?reason:'other'):undefined,
+            detail:knownCause(detail)?detail:undefined,stage:knownStage(trace?.stage)?trace.stage:undefined,
+            budgetMs:number(trace?.budgetMs),pipeMs:elapsed(trace?.elapsedMs),steps});
+        } catch {}
+      },
+      failed(fallback) { return knownCause(trace?.reason)?trace.reason:fallback; },
+    };
+  }
+  return {
+    begin,
+    fail(reason,detail) {
+      if (!firstFailure) begin(detail?'interruption':'failure',segment.interruption?.turn).finish(reason,detail);
+    },
+    close() {
+      try { if (fd!==undefined) closeSync(fd); } catch {}
+      fd=undefined;
+    },
+  };
+}
+
 function atomic(path, data) {
   const tmp = path + '.' + randomUUID();
   const fd = openSync(tmp,'wx',0o600);
@@ -537,6 +602,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         return line;
       }
       let error, granted, stopPromise, softTimer, hardTimer, timed, final, interruption, syncedHead;
+      const timing=syncTiming(files.root,segment);
       let queue = Promise.resolve();
       const aborter = new AbortController();
       const stop = (rotate=false) => {
@@ -544,6 +610,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           .catch(()=>{ error ??= 'stop_unconfirmed'; aborter.abort(); });
       };
       function fail(code) {
+        timing.fail(code);
         error ??= code;
         stop();
       }
@@ -553,6 +620,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
         const args = {id,title:task.title,turn,sequence,runId,phase,record_mode:recordMode};
         if(protect && task.protection && (phase==='close_game' || phase==='final'))args.protection=task.protection;
         queue = queue.then(async () => {
+          const sample=timing.begin(phase,turn,sequence);
           let receipt, valid = false, reason='sync_failed';
           try {
             if (refusal) {
@@ -581,7 +649,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 'unverified_checkpoint_prefix');
               args.pending_save={...pending_save,prev:syncedHead.hash};
             }
-            receipt = await sync(args);
+            receipt = await sync(args,sample.capture);
             const proof = receipt?.executions;
             valid = Boolean(receipt?.id===id && receipt.instance_id===instance_id && receipt.created &&
               (!previous.created || previous.created===receipt.created) && receipt.version &&
@@ -613,6 +681,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           } catch (exception) {
             if (exception?.lifecycle==='unverified_interface') reason=exception.lifecycle;
           }
+          sample.finish(valid?undefined:sample.failed(receipt?'invalid_receipt':reason));
           log('archive',{...receipt,phase,sequence,turn:receipt?.turn??turn,id:receipt?.id??id,ok:valid});
           if (!valid) fail(reason);
           else {
@@ -723,6 +792,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           const marker = audit.interrupt();
           authorized();
           interruption = failure;
+          timing.fail(failure,segment.interruption.detail);
           segment.fence = {time:now(),event_count:eventCount,...marker};
           save();
         };
@@ -735,6 +805,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
           const request = {id,instance_id,turn,action_request_id,action,parameters};
           const request_id = randomUUID();
           let failure = 'registration_unknown';
+          const sample=timing.begin('register',turn);
           try {
             checked(audit.mayRegister(request),'unsafe_shutdown');
             const action_digest = actionDigest(request);
@@ -760,6 +831,7 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                   audit.refusedWindow(request),'unconfirmed_refusal');
                 const receipt=log('registration-refusals',{...result,grant_request_id:grant.grant_request_id,
                   request_id,error:'stale_dialog',registered:false,dispatched:false});
+                sample.finish();
                 return {ok:false,action_request_id,action_digest,error:'stale_dialog',
                   registered:false,dispatched:false,receiptHash:digest(receipt.slice(0,-1))};
               }
@@ -773,8 +845,10 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
             checked(matched && ack.ok===true && ack.registered===true && !ack.error &&
               audit.registered(request),'registration_unconfirmed');
             log('registrations',result);
+            sample.finish();
             return {ok:true,action_request_id,action_digest};
-          } catch {
+          } catch (e) {
+            sample.finish(failure,e?.syncReason);
             segment.registrationFailure={code:failure,request_id,action_request_id};
             fail('registration_failed');
             checked(false,failure);
@@ -885,9 +959,10 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                 revoked.title===task.title && revoked.created && revoked.turn>0) {
               const {id,turn,game_pid,created,instance_id}=revoked;
               const sequence=Math.max(1,observed.sequence??0,syncedHead?.seq??0);
+              const sample=timing.begin('evidence',turn,sequence);
               try {
                 const raw=await sync({phase:'evidence',id,turn,sequence,instance_id,game_pid,created,
-                  title:task.title,record_mode:recordMode,runId});
+                  title:task.title,record_mode:recordMode,runId},sample.capture);
                 checked(raw?.raw_only===true && raw.id===id && raw.turn===turn && raw.created===created &&
                   raw.instance_id===instance_id && raw.game_pid===game_pid && raw.record_mode===recordMode &&
                   raw.status==='active' && raw.version && raw.executions?.format==='v2' &&
@@ -898,12 +973,14 @@ export async function runTask({dir,name,op,target,timeMs,budget,changeAt,segment
                   fact.instance_id===instance_id && fact.game_pid===game_pid && fact.sequence===raw.executions.seq &&
                   fact.hash===raw.executions.hash) segment.game_result=fact;
               } catch { segment.raw_evidence_failed=true; }
+              sample.finish(segment.raw_evidence_failed?sample.failed('sync_failed'):undefined);
               log('archive',{phase:'evidence',ok:false,raw_only:true,reason:error,id,turn,
                 captured:!!segment.raw_evidence,...segment.raw_evidence});
             }
           }
         } catch { segment.remote_unverified = true; }
       } finally {
+        timing.close();
         aborter.abort();
         clock.clearTimeout(softTimer);
         clock.clearTimeout(hardTimer);

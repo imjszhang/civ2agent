@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Updated 2026-12-16. Version 0.3.1.
+Updated 2026-12-30. Product 0.3.1 · Private client 2.28.0.
 
 civ2agent lets a program play *Sid Meier's Civilization II* Multiplayer Gold Edition the way a person does: through the game's own menus, keys, and dialogs. A small DLL is injected into `civ2.exe`. It runs each command on the game's interface thread and answers a local named pipe. The command line never reads process memory and never writes game data except by asking the game to do what a click or a key would do.
 
@@ -27,7 +27,7 @@ Memory layouts follow [FoxAhead/Civ2-UI-Additions](https://github.com/FoxAhead/C
 
 ## Version
 
-The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning; during 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
+The product version is **0.3.1**. Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Numbers follow Semantic Versioning. During 0.x, an incompatible change increments the minor version. A release is the git tag `vX.Y.Z` and the GitHub Release of the same name.
 
 The DLL and CLI use **protocol 6** with **`player_view=1`**. Update the launcher, DLL, CLI and dashboard together. A protocol number alone does not establish player visibility.
 
@@ -212,13 +212,19 @@ Locked sessions, an unavailable hotkey, a minimized game or an unresolved operat
 
 ### Continue a match across agent sessions
 
-The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.27.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
+The trusted supervisor on macOS or Linux can use the packaged v2 client without a checkout. Build the private tarball in this repository with `npm pack --offline --ignore-scripts --pack-destination "$OUT"`, then run `npm install --offline "$OUT/civ2agent-client-2.28.0.tgz"` in the consuming project. Use an existing output directory, Node.js 20+ and Python 3.9+ on PATH. The client includes the operating instructions and uses only the Python standard library.
 
-A new turn-target task may opt into `singleSession: true` with enough turn budget for its target. Segment expiry requests a pause without rotating to another player. On macOS, archive sync tries to clone unchanged files of at least 64 KiB. Every version is independently readable and verified even when a normal copy is needed.
+For a pinned player build, pass this checkout to the player’s offline setup command. It normalizes file permissions before packing, so a standalone tarball from a different checkout can have a different digest.
+
+A new turn-target task may opt into `singleSession: true` with enough turn budget for its target. Segment expiry requests a pause without rotating to another player.
+
+For managed games, client 2.28.0 uses incremental exports only after an authenticated full export advertises `X-Civ2-Delta: 1` and the local baseline matches the game. Each update verifies the reconstructed files and execution history. A failed check stops the sync. Handoff, close and final verification use full exports. Keep the entire archive root when backing up. Versions with a `storage` manifest depend on shared append-only files.
+
+The default per-sync deadline is 125 seconds. Use `syncTimeoutMs` to shorten it. The optional `sync-timing-N.jsonl` log records diagnostic timing for segment N. A timeout leaves the action outcome to be verified from the original receipts. Never replay a game action to compensate for a missed receipt. See [archive acceptance checks](docs/acceptance.md).
 
 The optional `turn_controls=1` capability describes the wire format. Verify `state.turn_controls.wait_at_turn_end` in the live match. For `order` and `found-city`, explicitly select the target and check its current command, caption and enabled state. A null menu or an unsupported action cannot authorize a click. See [the protocol](protocol.md#turn_controls).
 
-The 2.27.0 client requires `action_paths=1` and `lease_timing=1`. See [action dispatch and evidence](protocol.md#action_paths) for the per-command routes and labor receipt v2. Upgrade the DLL, CLI, gateway and client together for new matches. The holder can read the remaining lease and grant times without renewing either. The client checks the restricted player capability before claiming the game. Read the current `dialog.window_actions` before each response, including changes within a turn. Discard an obsolete reply only after verifying a refusal before registration, or a matching pre-dispatch refusal in the gateway journal and the synchronized v2 execution log. The second case consumes the request and requires exactly one intent and one blocked result. Re-read the window and ownership before a new decision. Stop on missing or ambiguous evidence. If a window disappears while the new turn still awaits a save, the authorized player may use `settle_checkpoint` once for that exact arrival. Reads never save a game. After a production prompt, a named city can remain open with `modal: false`. Use the current window permissions and its bound city reference before closing it.
+The 2.28.0 client requires `action_paths=1` and `lease_timing=1`. See [action dispatch and evidence](protocol.md#action_paths) for the per-command routes and labor receipt v2. Upgrade the DLL, CLI, gateway and client together for new matches. The holder can read the remaining lease and grant times without renewing either. The client checks the restricted player capability before claiming the game. Read the current `dialog.window_actions` before each response, including changes within a turn. Discard an obsolete reply only after verifying a refusal before registration, or a matching pre-dispatch refusal in the gateway journal and the synchronized v2 execution log. The second case consumes the request and requires exactly one intent and one blocked result. Re-read the window and ownership before a new decision. Stop on missing or ambiguous evidence. If a window disappears while the new turn still awaits a save, the authorized player may use `settle_checkpoint` once for that exact arrival. Reads never save a game. After a production prompt, a named city can remain open with `modal: false`. Use the current window permissions and its bound city reference before closing it.
 
 Pass a `verifyPrivate(task)` callback to managed `runTask` calls. Check the local decisions against the final archive and throw on a mismatch. The bundled `skillText()` describes the player API. Supply player instructions for v2. See the [protocol](protocol.md#独立执行记录-v2).
 

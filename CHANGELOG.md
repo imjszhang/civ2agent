@@ -9,18 +9,20 @@ This number is not the DLL/CLI protocol. That contract is protocol 6.
 
 ## [Unreleased]
 
+- Private client 2.28.0 adds verified incremental exports for managed games. Match the Windows gateway and client to the same source revision. Archive backups must include the shared files used by intermediate versions. Handoff, close and final verification still use full exports.
+- Apply one 125-second default deadline across each archive sync. Report stage timings separately from execution evidence. See [archive acceptance](docs/acceptance.md) and the [offline T100 analysis](tests/bench/T100.md).
 - Route movement and city labor through game handlers. Bind modal actions to their live owners and guard nested callbacks. Verify research selection and use the actual page close handler.
-- Bind each write to a call ID and a supported action path. Labor attempt v2 distinguishes no call, entered and returned. Verify no-call refusals against a complete post-close observation. Client 2.27.0, CLI, gateway and DLL ship together for new games.
+- Bind each write to a call ID and a supported action path. Labor attempt v2 distinguishes no call, entered and returned. Verify no-call refusals against a complete post-close observation.
 
-- Expose the verified revolution menu, a city labor command and two exact unit orders for rehoming and disbanding. Check the selected target, visible resource map and actual outcome. Client 2.25.0, gateway, CLI and DLL ship together.
+- Expose the verified revolution menu, a city labor command and two exact unit orders for rehoming and disbanding. Check the selected target, visible resource map and actual outcome.
 
-- Keep the original outcome of each uncertain city closure during one turn transition. Client 2.24.0 and the gateway verify every new target, then reconcile the requests in order against one automatic save. A repeated city or a missing resolution stops play.
+- Keep the original outcome of each uncertain city closure during one turn transition. The client and gateway verify every new target, then reconcile the requests in order against one automatic save. A repeated city or a missing resolution stops play.
 
 - Journal the native save and its execution head before publishing the checkpoint files. Retry Windows sharing conflicts within a bounded interval. A matching live session can finish a prepared publication without repeating native input. Incomplete checkpoints block export and slot reuse.
 
 - Add an opt-in pool of isolated Windows games, bounded admission and per-slot credentials, saves, settings and process checks. The existing single-game gateway remains available.
 - Give authorized player status checks a separate read path during slow operations. Validate ownership on both sides of the read. A status read cannot renew a lease or replay an action.
-- Add a read-only spectator overview with simultaneous maps and per-game navigation. Pair the gateway, DLL and command-line tools with client 2.23.0 for turn controls and pooled sessions.
+- Add a read-only spectator overview with simultaneous maps and per-game navigation.
 - A verified turn advance can now stay pending across a city or mandatory tax prompt that opens a different dialog. The gateway and Mac client verify each new target and the final automatic save. The original effect stays unknown, and the player cannot repeat the unresolved command.
 
 - Add an opt-in Windows desktop visit with local approval, a return button, Ctrl+Alt+F11 and an independent watchdog. During a visit the gateway, CLI and DLL pause game writes. Resuming requires a new lease and a live readback. The experimental feature is disabled by default until attended verification.

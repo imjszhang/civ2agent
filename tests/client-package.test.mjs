@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -50,6 +50,13 @@ test('offline tarball installs with just the trusted client, both handbooks and 
       ['pack','--json','--offline','--ignore-scripts','--pack-destination',dir],
       {cwd:repo,encoding:'utf8'}));
     assert.equal(pack.name, 'civ2agent-client');
+    const read = path => readFileSync(join(repo, path), 'utf8');
+    const {version} = JSON.parse(read('package.json'));
+    assert.equal(pack.version, version);
+    assert.equal(pack.filename, 'civ2agent-client-'+version+'.tgz');
+    for (const file of ['README.md','README.zh-CN.md']) {
+      assert.ok(read(file).includes(pack.filename), file+' must reference the current client');
+    }
     assert.deepEqual(pack.files.map(f=>f.path).filter(f=>!/^README[.]/.test(f)).sort(), [
       'package.json','cli/client.mjs','cli/player-transport.mjs','cli/lifecycle.mjs','cli/lifecycle-evidence.mjs','cli/window-follow.mjs',
       'cli/switch-receipts.mjs',
@@ -60,6 +67,9 @@ test('offline tarball installs with just the trusted client, both handbooks and 
     writeFileSync(join(dir,'package.json'), '{"private":true}');
     execFileSync('npm', ['install','--offline','--no-fund','--no-audit','--ignore-scripts',
       '--no-package-lock',join(dir,pack.filename)], {cwd:dir});
+    for (const {path} of pack.files) {
+      assert.deepEqual(readFileSync(join(dir,'node_modules',pack.name,path)), readFileSync(join(repo,path)), path);
+    }
     writeFileSync(join(dir,'probe.mjs'), `
       import assert from 'node:assert/strict';
       import {runTask,inspectTask,stateDigest,skillText,createClient,openPlayer,inspectReceipt,verifySwitches} from 'civ2agent-client';
